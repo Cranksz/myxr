@@ -1,16 +1,15 @@
 # ======================================================================
-# ai_mode.txt — Pure AI 4-View + Color + Relation Sculpting Engine (v2)
+# ai_mode.txt — Fast AI 4-View + Rational Context + Region Engine (v3)
 #   - NO GLB spawning! 100% AI analysis, PBR shaders & procedural 3D
-#   - Reads & writes ALL training rules & memory to sculpt_training.txt
-#     (also supports sclupt_training.txt filename automatically)
-#   - Extracts 10-slice silhouette profile + head/torso/limb ratios +
-#     spatial color zones for accurate character/animal/object detection
-#   - Shared 4-view renderers, callAI, PBR textures & scene relations
+#   - Fast 96x96 4-view rendering + slim single-pass prompts
+#   - analyzeCharacterRegions(): exact head/eye/chin/crown/torso bounds
+#     (ignores T-pose arms & prevents giant glasses / floating hats!)
+#   - enforceRationalContext(): prevents teapots on heads / giant toys
 # ======================================================================
 
 @ability: sculpt_ai_mode_core
 @autorun
-@desc: Pure AI 3D recognition & photorealistic sculpting (no GLB), 10-slice/color-zone geometry analysis, 4-view renderers, and sculpt_training.txt memory.
+@desc: Fast AI 3D recognition & sculpting with rational spatial context, character anatomy region solver, and sculpt_training.txt memory.
 @match: sculpt ai mode | ai mode core
 @code:
 (function () {
@@ -39,22 +38,15 @@
 
   function getRawTrainingText() {
     try {
-      for (const fn of TRAIN_FILES) {
-        if (APP.modules?.[fn]) return APP.modules[fn];
-      }
-      for (const fn of TRAIN_FILES) {
-        const ls = localStorage.getItem('APP_CACHE_' + fn);
-        if (ls) return ls;
-      }
-      if (APP.modules?.['learning.txt']) return APP.modules['learning.txt'];
-      return localStorage.getItem('APP_CACHE_learning.txt') || '';
+      for (const fn of TRAIN_FILES) if (APP.modules?.[fn]) return APP.modules[fn];
+      for (const fn of TRAIN_FILES) { const ls = localStorage.getItem('APP_CACHE_' + fn); if (ls) return ls; }
+      return APP.modules?.['learning.txt'] || localStorage.getItem('APP_CACHE_learning.txt') || '';
     } catch (_) { return ''; }
   }
 
   function saveRawTrainingText(txt) {
     try {
-      const clipped = String(txt || '').slice(-32000);
-      const fn = activeTrainFilename();
+      const clipped = String(txt || '').slice(-32000), fn = activeTrainFilename();
       if (APP.modules) APP.modules[fn] = clipped;
       localStorage.setItem('APP_CACHE_' + fn, clipped);
     } catch (_) {}
@@ -64,109 +56,66 @@
     try {
       const raw = getRawTrainingText();
       if (!raw) return '';
-      const nonSigLines = raw.split(/\r?\n/).filter((l) => l && !l.startsWith('[SHAPE_SIG]'));
-      // Keep static training rules at top + recent learned entries at bottom
-      if (nonSigLines.length <= 60) return nonSigLines.join('\n').slice(0, 3200);
-      const head = nonSigLines.slice(0, 34).join('\n');
-      const tail = nonSigLines.slice(-24).join('\n');
-      return (head + '\n...\n' + tail).slice(0, 3200);
+      const lines = raw.split(/\r?\n/).filter((l) => l && !l.startsWith('[SHAPE_SIG]'));
+      if (lines.length <= 44) return lines.join('\n').slice(0, 2200);
+      return (lines.slice(0, 26).join('\n') + '\n...\n' + lines.slice(-16).join('\n')).slice(0, 2200);
     } catch (_) { return ''; }
   }
 
   function extractColorProfile(strokes, base, yawQ, fallbackColor) {
     const inv = (yawQ || new THREE.Quaternion()).clone().invert();
-    const bmin = [Infinity, Infinity, Infinity], bmax = [-Infinity, -Infinity, -Infinity];
-    const tmp = new V3();
-    for (const s of strokes) {
-      for (const p of s.pts) {
-        tmp.copy(p).applyQuaternion(inv);
-        if (tmp.x < bmin[0]) bmin[0] = tmp.x; if (tmp.x > bmax[0]) bmax[0] = tmp.x;
-        if (tmp.y < bmin[1]) bmin[1] = tmp.y; if (tmp.y > bmax[1]) bmax[1] = tmp.y;
-        if (tmp.z < bmin[2]) bmin[2] = tmp.z; if (tmp.z > bmax[2]) bmax[2] = tmp.z;
-      }
+    const bmin = [Infinity, Infinity, Infinity], bmax = [-Infinity, -Infinity, -Infinity], tmp = new V3();
+    for (const s of strokes) for (const p of s.pts) {
+      tmp.copy(p).applyQuaternion(inv);
+      if (tmp.x < bmin[0]) bmin[0] = tmp.x; if (tmp.x > bmax[0]) bmax[0] = tmp.x;
+      if (tmp.y < bmin[1]) bmin[1] = tmp.y; if (tmp.y > bmax[1]) bmax[1] = tmp.y;
+      if (tmp.z < bmin[2]) bmin[2] = tmp.z; if (tmp.z > bmax[2]) bmax[2] = tmp.z;
     }
-    const spanY = Math.max(bmax[1] - bmin[1], 1e-4);
-    const spanZ = Math.max(bmax[2] - bmin[2], 1e-4);
-    const defHex = fallbackColor?.hex || '#111827';
-    const defName = fallbackColor?.name || 'Custom';
-
-    const byCol = new Map();
-    let totalLen = 0;
+    const spanY = Math.max(bmax[1] - bmin[1], 1e-4), spanZ = Math.max(bmax[2] - bmin[2], 1e-4);
+    const defHex = fallbackColor?.hex || '#111827', defName = fallbackColor?.name || 'Custom';
+    const byCol = new Map(); let totalLen = 0;
     for (const s of strokes) {
-      const hex = String(s.color || defHex).toLowerCase();
-      const cName = s.colorName || defName;
+      const hex = String(s.color || defHex).toLowerCase(), cName = s.colorName || defName;
       let len = 0, sumY = 0, sumZ = 0, nPts = 0;
       for (let i = 0; i < s.pts.length; i++) {
         tmp.copy(s.pts[i]).applyQuaternion(inv);
-        sumY += (tmp.y - bmin[1]) / spanY;
-        sumZ += (tmp.z - bmin[2]) / spanZ;
-        nPts++;
+        sumY += (tmp.y - bmin[1]) / spanY; sumZ += (tmp.z - bmin[2]) / spanZ; nPts++;
         if (i > 0) len += s.pts[i].distanceTo(s.pts[i - 1]);
       }
-      len = Math.max(len, 0.01);
-      totalLen += len;
+      len = Math.max(len, 0.01); totalLen += len;
       const cur = byCol.get(hex) || { name: cName, hex, len: 0, ySum: 0, zSum: 0, cnt: 0 };
-      cur.len += len; cur.ySum += sumY; cur.zSum += sumZ; cur.cnt += nPts;
-      byCol.set(hex, cur);
+      cur.len += len; cur.ySum += sumY; cur.zSum += sumZ; cur.cnt += nPts; byCol.set(hex, cur);
     }
-
-    const palette = Array.from(byCol.values())
-      .map((c) => {
-        const ratio = c.len / Math.max(totalLen, 1e-4);
-        const avgY = c.ySum / Math.max(c.cnt, 1);
-        const avgZ = c.zSum / Math.max(c.cnt, 1);
-        const yZone = avgY > 0.66 ? 'top' : (avgY < 0.34 ? 'bottom' : 'middle');
-        const zZone = avgZ > 0.62 ? '-front' : (avgZ < 0.38 ? '-back' : '');
-        return { name: c.name, hex: c.hex, ratio: +ratio.toFixed(2), avgY: +avgY.toFixed(2), zone: yZone + zZone };
-      })
-      .sort((a, b) => b.ratio - a.ratio);
-
+    const palette = Array.from(byCol.values()).map((c) => {
+      const ratio = c.len / Math.max(totalLen, 1e-4), avgY = c.ySum / Math.max(c.cnt, 1), avgZ = c.zSum / Math.max(c.cnt, 1);
+      return { name: c.name, hex: c.hex, ratio: +ratio.toFixed(2), avgY: +avgY.toFixed(2), zone: (avgY > 0.66 ? 'top' : (avgY < 0.34 ? 'bottom' : 'middle')) + (avgZ > 0.62 ? '-front' : (avgZ < 0.38 ? '-back' : '')) };
+    }).sort((a, b) => b.ratio - a.ratio);
     const dominant = palette[0] || { name: defName, hex: defHex, ratio: 1, avgY: 0.5, zone: 'middle' };
     const tc = new THREE.Color(dominant.hex);
-    const colorVec = [+tc.r.toFixed(3), +tc.g.toFixed(3), +tc.b.toFixed(3)];
-    const summary = palette.map((p) => `${p.name} (${p.hex}, ${Math.round(p.ratio * 100)}%, ${p.zone})`).join('; ');
-    return { dominant, palette, colorVec, summary };
+    return { dominant, palette, colorVec: [+tc.r.toFixed(3), +tc.g.toFixed(3), +tc.b.toFixed(3)], summary: palette.map((p) => `${p.name}(${p.hex},${Math.round(p.ratio * 100)}%,${p.zone})`).join('; ') };
   }
 
   function extractShapeFeatures(base, strokes) {
-    const sz = base.bbox.size;
-    const h = Math.max(sz[1], 1e-4), w = Math.max(sz[0], 1e-4), d = Math.max(sz[2], 1e-4);
-    const pe = base.pca?.extents || [w, h, d];
-    const elong = pe[0] / Math.max(pe[1], 1e-4);
-    const bendMag = base.pca?.bend?.mag || 0;
+    const sz = base.bbox.size, h = Math.max(sz[1], 1e-4), w = Math.max(sz[0], 1e-4), d = Math.max(sz[2], 1e-4);
+    const pe = base.pca?.extents || [w, h, d], elong = pe[0] / Math.max(pe[1], 1e-4), bendMag = base.pca?.bend?.mag || 0;
     let closedCnt = 0;
-    for (const s of strokes) {
-      if (s.pts.length >= 3) {
-        const b = new THREE.Box3().setFromPoints(s.pts);
-        const diag = b.getSize(new V3()).length();
-        if (s.pts[0].distanceTo(s.pts[s.pts.length - 1]) < Math.max(0.08, diag * 0.28)) closedCnt++;
-      }
+    for (const s of strokes) if (s.pts.length >= 3) {
+      const b = new THREE.Box3().setFromPoints(s.pts), diag = b.getSize(new V3()).length();
+      if (s.pts[0].distanceTo(s.pts[s.pts.length - 1]) < Math.max(0.08, diag * 0.28)) closedCnt++;
     }
-    const sy = base.sliceY || [];
-    const topW = sy.length >= 8 ? sy[sy.length - 2].w : 0.5;
-    const botW = sy.length >= 8 ? sy[1].w : 0.5;
-    const taper = clamp((topW - botW) + 0.5, 0, 1);
-    return [
-      clamp(w / h, 0.05, 8), clamp(d / h, 0.05, 8),
-      clamp(base.symmetry.mirrorX, 0, 1), clamp(base.symmetry.radialY, 0, 1),
-      clamp(elong, 1, 10), clamp(strokes.length / 8, 0.1, 1),
-      closedCnt / Math.max(1, strokes.length), clamp(bendMag * 3, 0, 1), taper
-    ];
+    const sy = base.sliceY || [], topW = sy.length >= 8 ? sy[sy.length - 2].w : 0.5, botW = sy.length >= 8 ? sy[1].w : 0.5;
+    return [clamp(w / h, 0.05, 8), clamp(d / h, 0.05, 8), clamp(base.symmetry.mirrorX, 0, 1), clamp(base.symmetry.radialY, 0, 1), clamp(elong, 1, 10), clamp(strokes.length / 8, 0.1, 1), closedCnt / Math.max(1, strokes.length), clamp(bendMag * 3, 0, 1), clamp((topW - botW) + 0.5, 0, 1)];
   }
 
   function hydrateTraining() {
     learnedSigs.length = 0;
-    const raw = getRawTrainingText();
-    for (const ln of raw.split(/\r?\n/)) {
+    for (const ln of getRawTrainingText().split(/\r?\n/)) {
       if (!ln.startsWith('[SHAPE_SIG]')) continue;
       try { const j = JSON.parse(ln.slice(11).trim()); if (j && j.label && Array.isArray(j.vec)) learnedSigs.push(j); } catch (_) {}
     }
     try {
       const rawBp = localStorage.getItem(BLUEPRINT_KEY) || localStorage.getItem('APP_CACHE_SCULPT_BLUEPRINTS_V13');
-      if (rawBp) {
-        const obj = JSON.parse(rawBp);
-        for (const [k, v] of Object.entries(obj)) if (v && typeof v.code === 'string') blueprintCache.set(k, v);
-      }
+      if (rawBp) for (const [k, v] of Object.entries(JSON.parse(rawBp))) if (v && typeof v.code === 'string') blueprintCache.set(k, v);
     } catch (_) {}
   }
   hydrateTraining();
@@ -174,81 +123,52 @@
   function recordLesson(type, text) {
     try {
       if (APP.learning?.record) APP.learning.record(type, text);
-      let cur = getRawTrainingText();
-      const entry = `[${type}] ${text}`;
+      const cur = getRawTrainingText(), entry = `[${type}] ${text}`;
       if (!cur.includes(text)) saveRawTrainingText(cur.trim() + '\n' + entry + '\n');
     } catch (_) {}
   }
 
   function persistLearnedSigs() {
     const nonSig = getRawTrainingText().split(/\r?\n/).filter((l) => l && !l.startsWith('[SHAPE_SIG]'));
-    const sigLines = learnedSigs.map((s) => '[SHAPE_SIG] ' + JSON.stringify(s));
-    saveRawTrainingText(nonSig.concat(sigLines).join('\n') + '\n');
+    saveRawTrainingText(nonSig.concat(learnedSigs.map((s) => '[SHAPE_SIG] ' + JSON.stringify(s))).join('\n') + '\n');
   }
 
   function trainShapeSignature(spec, base, strokes, colorProf, relationInfo) {
     if (!spec || !spec.label || spec.label === 'sculpted object') return;
     const vec = extractShapeFeatures(base, strokes).map((x) => +x.toFixed(3));
-    const cVec = colorProf?.colorVec || [0.5, 0.5, 0.5];
-    const relKey = relationInfo?.zoneKey || 'none';
-    const entry = {
-      label: spec.label.toLowerCase(),
-      material: spec.material || 'organic',
-      c1: '#' + spec.c1.getHexString(), c2: '#' + spec.c2.getHexString(),
-      keywords: spec.keywords || [spec.label.toLowerCase()],
-      catalogMatch: spec.catalogMatch || '',
-      vec, cVec, colName: colorProf?.dominant?.name || '', relKey, hits: 1, verified: !!spec.verified
-    };
-    const existing = learnedSigs.find((s) =>
-      s.label === entry.label && s.vec.length === vec.length &&
-      (s.relKey || 'none') === relKey && s.vec.every((v, i) => Math.abs(v - vec[i]) < 0.22)
-    );
+    const cVec = colorProf?.colorVec || [0.5, 0.5, 0.5], relKey = relationInfo?.zoneKey || 'none';
+    const entry = { label: spec.label.toLowerCase(), material: spec.material || 'organic', c1: '#' + spec.c1.getHexString(), c2: '#' + spec.c2.getHexString(), keywords: spec.keywords || [spec.label.toLowerCase()], catalogMatch: spec.catalogMatch || '', vec, cVec, colName: colorProf?.dominant?.name || '', relKey, hits: 1, verified: !!spec.verified };
+    const existing = learnedSigs.find((s) => s.label === entry.label && s.vec.length === vec.length && (s.relKey || 'none') === relKey && s.vec.every((v, i) => Math.abs(v - vec[i]) < 0.22));
     if (existing) {
       for (let i = 0; i < vec.length; i++) existing.vec[i] = +(existing.vec[i] * 0.65 + vec[i] * 0.35).toFixed(3);
-      if (Array.isArray(existing.cVec)) { for (let i = 0; i < 3; i++) existing.cVec[i] = +(existing.cVec[i] * 0.65 + cVec[i] * 0.35).toFixed(3); }
+      if (Array.isArray(existing.cVec)) for (let i = 0; i < 3; i++) existing.cVec[i] = +(existing.cVec[i] * 0.65 + cVec[i] * 0.35).toFixed(3);
       else existing.cVec = cVec;
       existing.hits = (existing.hits || 1) + 1;
       if (spec.catalogMatch) existing.catalogMatch = spec.catalogMatch;
       if (spec.verified) existing.verified = true;
       persistLearnedSigs();
     } else {
-      learnedSigs.push(entry);
-      if (learnedSigs.length > 96) learnedSigs.shift();
-      let cur = getRawTrainingText();
-      saveRawTrainingText(cur.trim() + '\n[SHAPE_SIG] ' + JSON.stringify(entry) + '\n');
+      learnedSigs.push(entry); if (learnedSigs.length > 96) learnedSigs.shift();
+      saveRawTrainingText(getRawTrainingText().trim() + '\n[SHAPE_SIG] ' + JSON.stringify(entry) + '\n');
     }
   }
 
   function matchLearnedShape(base, strokes, colorProf, relationInfo, customColorPicked, fallbackHex) {
     if (!learnedSigs.length) return null;
-    const v = extractShapeFeatures(base, strokes);
-    const cv = colorProf?.colorVec || null;
-    const relKey = relationInfo?.zoneKey || 'none';
+    const v = extractShapeFeatures(base, strokes), cv = colorProf?.colorVec || null, relKey = relationInfo?.zoneKey || 'none';
     let best = null, bestDist = Infinity;
     for (const item of learnedSigs) {
-      if (!item.verified || (item.hits || 1) < 2) continue;
-      if (!item.vec || item.vec.length !== v.length) continue;
+      if (!item.verified || (item.hits || 1) < 2 || !item.vec || item.vec.length !== v.length) continue;
       if ((item.relKey || 'none') !== 'none' && relKey !== 'none' && item.relKey !== relKey) continue;
-      let d2 = 0;
-      const wts = [1.5, 1.2, 1.2, 1.0, 1.3, 0.8, 1.1, 1.4, 1.1];
+      let d2 = 0; const wts = [1.5, 1.2, 1.2, 1.0, 1.3, 0.8, 1.1, 1.4, 1.1];
       for (let i = 0; i < v.length; i++) d2 += (wts[i] || 1) * Math.pow(v[i] - item.vec[i], 2);
-      if (cv && Array.isArray(item.cVec) && item.cVec.length === 3) {
-        let cd2 = 0; for (let i = 0; i < 3; i++) cd2 += Math.pow(cv[i] - item.cVec[i], 2);
-        d2 += cd2 * 0.85;
-      }
+      if (cv && Array.isArray(item.cVec) && item.cVec.length === 3) { let cd2 = 0; for (let i = 0; i < 3; i++) cd2 += Math.pow(cv[i] - item.cVec[i], 2); d2 += cd2 * 0.85; }
       if (relKey !== 'none' && item.relKey === relKey) d2 *= 0.65;
       const d = Math.sqrt(d2);
       if (d < bestDist) { bestDist = d; best = item; }
     }
     if (best && bestDist < 0.19) {
-      return {
-        label: best.label, rawVoice: '', material: best.material || 'organic',
-        c1: new THREE.Color(customColorPicked ? (fallbackHex || '#b89c72') : (best.c1 || '#b89c72')),
-        c2: new THREE.Color(best.c2 || '#4d3d2b'),
-        keywords: best.keywords || [best.label],
-        catalogMatch: best.catalogMatch || '',
-        fromMemory: true
-      };
+      return { label: best.label, rawVoice: '', material: best.material || 'organic', c1: new THREE.Color(customColorPicked ? (fallbackHex || '#b89c72') : (best.c1 || '#b89c72')), c2: new THREE.Color(best.c2 || '#4d3d2b'), keywords: best.keywords || [best.label], catalogMatch: best.catalogMatch || '', fromMemory: true };
     }
     return null;
   }
@@ -259,40 +179,29 @@
     const prev = blueprintCache.get(key);
     blueprintCache.set(key, { label: key, material, code, hits: (prev?.hits || 0) + 1, verified: verified || !!prev?.verified, ts: Date.now() });
     if (blueprintCache.size > 60) blueprintCache.delete(blueprintCache.keys().next().value);
-    try {
-      const obj = {}; blueprintCache.forEach((v, k) => { obj[k] = v; });
-      localStorage.setItem(BLUEPRINT_KEY, JSON.stringify(obj));
-    } catch (_) {}
+    try { const obj = {}; blueprintCache.forEach((v, k) => { obj[k] = v; }); localStorage.setItem(BLUEPRINT_KEY, JSON.stringify(obj)); } catch (_) {}
   }
-
   function getLearnedBlueprint(label) { return blueprintCache.get(String(label || '').toLowerCase().trim()) || null; }
-
   function verifyLearnedRecord(rec) {
     if (!rec || rec.cancelled || !rec.label || rec.verified) return;
     rec.verified = true;
-    const key = rec.label.toLowerCase().trim();
-    const bp = blueprintCache.get(key);
-    if (bp) {
-      bp.verified = true; bp.hits = (bp.hits || 1) + 1;
-      try { const obj = {}; blueprintCache.forEach((v, k) => { obj[k] = v; }); localStorage.setItem(BLUEPRINT_KEY, JSON.stringify(obj)); } catch (_) {}
-    }
+    const key = rec.label.toLowerCase().trim(), bp = blueprintCache.get(key);
+    if (bp) { bp.verified = true; bp.hits = (bp.hits || 1) + 1; try { const obj = {}; blueprintCache.forEach((v, k) => { obj[k] = v; }); localStorage.setItem(BLUEPRINT_KEY, JSON.stringify(obj)); } catch (_) {} }
     const sig = learnedSigs.find((s) => s.label === key);
     if (sig) { sig.verified = true; sig.hits = (sig.hits || 1) + 1; persistLearnedSigs(); }
     recordLesson('TRAIN_VERIFIED', `Confirmed "${rec.label}" (${rec.material || 'pbr'})`);
   }
-
   function penalizeLearnedLabel(label) {
-    const key = String(label || '').toLowerCase().trim();
-    if (!key) return;
+    const key = String(label || '').toLowerCase().trim(); if (!key) return;
     blueprintCache.delete(key);
     try { const obj = {}; blueprintCache.forEach((v, k) => { obj[k] = v; }); localStorage.setItem(BLUEPRINT_KEY, JSON.stringify(obj)); } catch (_) {}
     for (let i = learnedSigs.length - 1; i >= 0; i--) if (learnedSigs[i].label === key) learnedSigs.splice(i, 1);
     persistLearnedSigs();
   }
 
-  // ------------------------------------------------------------------ 4-View Colored Renderers
+  // ------------------------------------------------------------------ Fast 96x96 4-View Renderers (2x faster VLM!)
   function render3Views(out, strokes, yawQ, fallbackColor) {
-    const PW = 128, cv = document.createElement('canvas'); cv.width = PW * 4; cv.height = PW;
+    const PW = 96, cv = document.createElement('canvas'); cv.width = PW * 4; cv.height = PW;
     const c = cv.getContext('2d'), Pp = out.positions, I = out.indices, nT = I.length / 3, nV = Pp.length / 3;
     const az = 0.62, el = 0.44;
     const views = [
@@ -304,13 +213,11 @@
 
     const colSamples = [];
     if (Array.isArray(strokes) && strokes.length) {
-      const inv = (yawQ || new THREE.Quaternion()).clone().invert();
-      const bc = out.bbox?.center || [0, 0, 0];
-      const tmp = new V3(), tc = new THREE.Color();
+      const inv = (yawQ || new THREE.Quaternion()).clone().invert(), bc = out.bbox?.center || [0, 0, 0], tmp = new V3(), tc = new THREE.Color();
       for (const s of strokes) {
         tc.set(s.color || fallbackColor?.hex || '#38bdf8');
         const cr = Math.round(tc.r * 255), cg = Math.round(tc.g * 255), cb = Math.round(tc.b * 255);
-        const step = Math.max(1, Math.floor(s.pts.length / 28));
+        const step = Math.max(1, Math.floor(s.pts.length / 22));
         for (let i = 0; i < s.pts.length; i += step) {
           tmp.copy(s.pts[i]).applyQuaternion(inv);
           colSamples.push(tmp.x - bc[0], tmp.y - bc[1], tmp.z - bc[2], cr, cg, cb);
@@ -321,8 +228,7 @@
     const sx = new Float32Array(nV), sy = new Float32Array(nV), sd = new Float32Array(nV);
     let scale = 1e9;
     views.forEach((v) => {
-      v.r = new V3().crossVectors(v.f, v.up).normalize();
-      v.u = new V3().crossVectors(v.r, v.f).normalize();
+      v.r = new V3().crossVectors(v.f, v.up).normalize(); v.u = new V3().crossVectors(v.r, v.f).normalize();
       let a0 = 1e9, a1 = -1e9, b0 = 1e9, b1 = -1e9;
       for (let i = 0; i < nV; i++) {
         const x = Pp[i * 3], y = Pp[i * 3 + 1], z = Pp[i * 3 + 2];
@@ -334,18 +240,16 @@
     });
 
     c.fillStyle = '#253244'; c.fillRect(0, 0, PW * 4, PW);
-    const stride = Math.max(1, Math.ceil(nT / 3200));
+    const stride = Math.max(1, Math.ceil(nT / 1800));
     views.forEach((v) => {
-      const ox = v.ox;
-      c.save(); c.beginPath(); c.rect(ox, 0, PW, PW); c.clip();
+      const ox = v.ox; c.save(); c.beginPath(); c.rect(ox, 0, PW, PW); c.clip();
       for (let i = 0; i < nV; i++) {
         const x = Pp[i * 3], y = Pp[i * 3 + 1], z = Pp[i * 3 + 2];
         sx[i] = ox + PW / 2 + ((x * v.r.x + y * v.r.y + z * v.r.z) - v.cx) * scale;
         sy[i] = PW / 2 - ((x * v.u.x + y * v.u.y + z * v.u.z) - v.cy) * scale;
         sd[i] = x * v.f.x + y * v.f.y + z * v.f.z;
       }
-      const L = new V3().copy(v.f).multiplyScalar(-0.7).addScaledVector(v.r, -0.45).addScaledVector(v.u, 0.58).normalize();
-      const list = [];
+      const L = new V3().copy(v.f).multiplyScalar(-0.7).addScaledVector(v.r, -0.45).addScaledVector(v.u, 0.58).normalize(), list = [];
       for (let t = 0; t < nT; t += stride) {
         const a = I[t * 3], b = I[t * 3 + 1], d = I[t * 3 + 2];
         const e1x = Pp[b * 3] - Pp[a * 3], e1y = Pp[b * 3 + 1] - Pp[a * 3 + 1], e1z = Pp[b * 3 + 2] - Pp[a * 3 + 2];
@@ -354,12 +258,9 @@
         const nl = Math.hypot(nx, ny, nz) || 1; nx /= nl; ny /= nl; nz /= nl;
         if (nx * v.f.x + ny * v.f.y + nz * v.f.z > 0) continue;
         const lam = Math.max(0, nx * L.x + ny * L.y + nz * L.z);
-
         let cr = 200, cg = 220, cb = 240;
         if (colSamples.length >= 6) {
-          const mx = (Pp[a * 3] + Pp[b * 3] + Pp[d * 3]) / 3;
-          const my = (Pp[a * 3 + 1] + Pp[b * 3 + 1] + Pp[d * 3 + 1]) / 3;
-          const mz = (Pp[a * 3 + 2] + Pp[b * 3 + 2] + Pp[d * 3 + 2]) / 3;
+          const mx = (Pp[a * 3] + Pp[b * 3] + Pp[d * 3]) / 3, my = (Pp[a * 3 + 1] + Pp[b * 3 + 1] + Pp[d * 3 + 1]) / 3, mz = (Pp[a * 3 + 2] + Pp[b * 3 + 2] + Pp[d * 3 + 2]) / 3;
           let bestD2 = Infinity, bestK = 0;
           for (let k = 0; k < colSamples.length; k += 6) {
             const d2 = (mx - colSamples[k]) ** 2 + (my - colSamples[k + 1]) ** 2 + (mz - colSamples[k + 2]) ** 2;
@@ -370,63 +271,46 @@
         const sh = 0.36 + lam * 0.64, rim = lam < 0.25 ? 20 : 0;
         list.push([(sd[a] + sd[b] + sd[d]) / 3, a, b, d, Math.min(255, (cr * sh + rim) | 0), Math.min(255, (cg * sh + rim) | 0), Math.min(255, (cb * sh + rim) | 0)]);
       }
-      list.sort((p, q) => q[0] - p[0]);
-      c.lineWidth = 0.8; c.lineJoin = 'round';
+      list.sort((p, q) => q[0] - p[0]); c.lineWidth = 0.7; c.lineJoin = 'round';
       for (const t of list) {
-        const col = `rgb(${t[4]},${t[5]},${t[6]})`;
-        c.fillStyle = col; c.strokeStyle = col;
-        c.beginPath(); c.moveTo(sx[t[1]], sy[t[1]]); c.lineTo(sx[t[2]], sy[t[2]]); c.lineTo(sx[t[3]], sy[t[3]]); c.closePath();
-        c.fill(); c.stroke();
+        const col = `rgb(${t[4]},${t[5]},${t[6]})`; c.fillStyle = col; c.strokeStyle = col;
+        c.beginPath(); c.moveTo(sx[t[1]], sy[t[1]]); c.lineTo(sx[t[2]], sy[t[2]]); c.lineTo(sx[t[3]], sy[t[3]]); c.closePath(); c.fill(); c.stroke();
       }
-      c.fillStyle = '#7dd3fc'; c.font = 'bold 11px sans-serif'; c.fillText(v.n, ox + 6, 14);
+      c.fillStyle = '#7dd3fc'; c.font = 'bold 10px sans-serif'; c.fillText(v.n, ox + 5, 12);
       c.restore(); c.strokeStyle = '#64748b'; c.strokeRect(ox + 0.5, 0.5, PW - 1, PW - 1);
     });
-    return cv.toDataURL('image/jpeg', 0.85).split(',')[1];
+    return cv.toDataURL('image/jpeg', 0.80).split(',')[1];
   }
 
   function renderObjectViews(rootObj, opts = {}) {
     if (!rootObj) return null;
     rootObj.updateMatrixWorld(true);
-    rootObj.traverse((m) => { if (m.isSkinnedMesh) m.skeleton?.update?.(); });
-    const PW = 128, cv = document.createElement('canvas'); cv.width = PW * 4; cv.height = PW;
-    const c = cv.getContext('2d');
-    const tris = [], bounds = new THREE.Box3();
+    rootObj.traverse((m) => { if (m.isSkinnedMesh) { try { m.skeleton?.update?.(); } catch (_) {} } });
+    const PW = 96, cv = document.createElement('canvas'); cv.width = PW * 4; cv.height = PW;
+    const c = cv.getContext('2d'), tris = [], bounds = new THREE.Box3();
     const va = new V3(), vb = new V3(), vc = new V3(), e1 = new V3(), e2 = new V3(), nrm = new V3();
 
     rootObj.traverse((m) => {
       if (!m.isMesh || !m.geometry?.attributes?.position) return;
-      const g = m.geometry, pos = g.attributes.position, idx = g.index;
-      const paintAttr = g.attributes.aPaintRGBA || null;
+      const g = m.geometry, pos = g.attributes.position, idx = g.index, paintAttr = g.attributes.aPaintRGBA || null;
       const matObj = Array.isArray(m.material) ? m.material[0] : m.material;
       const baseHex = matObj?.color ? [matObj.color.r * 210, matObj.color.g * 210, matObj.color.b * 210] : [175, 185, 198];
-      const triCount = idx ? idx.count / 3 : pos.count / 3;
-      const stride = Math.max(1, Math.ceil(triCount / 850));
-
+      const triCount = idx ? idx.count / 3 : pos.count / 3, stride = Math.max(1, Math.ceil(triCount / 450));
       const readV = (vi, out) => {
-        if (m.isSkinnedMesh && typeof m.getVertexPosition === 'function') m.getVertexPosition(vi, out);
-        else out.fromBufferAttribute(pos, vi);
+        if (m.isSkinnedMesh && typeof m.getVertexPosition === 'function' && !m.userData._skipSkinEval) {
+          try { m.getVertexPosition(vi, out); } catch (_) { m.userData._skipSkinEval = true; out.fromBufferAttribute(pos, vi); }
+        } else out.fromBufferAttribute(pos, vi);
         return out.applyMatrix4(m.matrixWorld);
       };
-
       for (let t = 0; t < triCount; t += stride) {
         const ia = idx ? idx.getX(t * 3) : t * 3, ib = idx ? idx.getX(t * 3 + 1) : t * 3 + 1, ic = idx ? idx.getX(t * 3 + 2) : t * 3 + 2;
         readV(ia, va); readV(ib, vb); readV(ic, vc);
         if (!Number.isFinite(va.x) || !Number.isFinite(vb.x) || !Number.isFinite(vc.x)) continue;
         bounds.expandByPoint(va); bounds.expandByPoint(vb); bounds.expandByPoint(vc);
-
-        e1.subVectors(vb, va); e2.subVectors(vc, va);
-        nrm.crossVectors(e1, e2).normalize();
+        e1.subVectors(vb, va); e2.subVectors(vc, va); nrm.crossVectors(e1, e2).normalize();
         let r = baseHex[0], gg = baseHex[1], b = baseHex[2];
-
-        if (typeof opts.triColorFn === 'function') {
-          const custom = opts.triColorFn(m, ia, ib, ic, va, vb, vc);
-          if (custom) { r = custom[0]; gg = custom[1]; b = custom[2]; }
-        } else if (paintAttr && paintAttr.getW(ia) > 0.08) {
-          const a = clamp(paintAttr.getW(ia), 0, 1);
-          r = r * (1 - a) + paintAttr.getX(ia) * 255 * a;
-          gg = gg * (1 - a) + paintAttr.getY(ia) * 255 * a;
-          b = b * (1 - a) + paintAttr.getZ(ia) * 255 * a;
-        }
+        if (typeof opts.triColorFn === 'function') { const cu = opts.triColorFn(m, ia, ib, ic, va, vb, vc); if (cu) { r = cu[0]; gg = cu[1]; b = cu[2]; } }
+        else if (paintAttr && paintAttr.getW(ia) > 0.08) { const a = clamp(paintAttr.getW(ia), 0, 1); r = r * (1 - a) + paintAttr.getX(ia) * 255 * a; gg = gg * (1 - a) + paintAttr.getY(ia) * 255 * a; b = b * (1 - a) + paintAttr.getZ(ia) * 255 * a; }
         tris.push({ ax: va.x, ay: va.y, az: va.z, bx: vb.x, by: vb.y, bz: vb.z, cx: vc.x, cy: vc.y, cz: vc.z, nx: nrm.x, ny: nrm.y, nz: nrm.z, r: clamp(r, 20, 255), g: clamp(gg, 20, 255), b: clamp(b, 20, 255) });
       }
     });
@@ -439,132 +323,61 @@
     const fwdWorld = new V3(0, 0, 1).applyQuaternion(rootQ).setY(0);
     if (fwdWorld.lengthSq() < 1e-4) fwdWorld.set(0, 0, 1); else fwdWorld.normalize();
     const sideWorld = new V3().crossVectors(UP, fwdWorld).normalize();
-
     const views = [
-      { n: 'FRONT', ox: 0,      f: fwdWorld.clone().negate(), up: UP },
-      { n: 'SIDE',  ox: PW,     f: sideWorld.clone().negate(), up: UP },
-      { n: 'TOP',   ox: PW * 2, f: new V3(0, -1, 0), up: fwdWorld.clone().negate() },
-      { n: '3/4',   ox: PW * 3, f: fwdWorld.clone().multiplyScalar(-0.78).addScaledVector(sideWorld, -0.45).addScaledVector(UP, -0.42).normalize(), up: UP }
+      { n: 'FRONT', ox: 0, f: fwdWorld.clone().negate(), up: UP },
+      { n: 'SIDE', ox: PW, f: sideWorld.clone().negate(), up: UP },
+      { n: 'TOP', ox: PW * 2, f: new V3(0, -1, 0), up: fwdWorld.clone().negate() },
+      { n: '3/4', ox: PW * 3, f: fwdWorld.clone().multiplyScalar(-0.78).addScaledVector(sideWorld, -0.45).addScaledVector(UP, -0.42).normalize(), up: UP }
     ];
-
-    const ctr = bounds.getCenter(new V3());
-    let scale = 1e9;
+    const ctr = bounds.getCenter(new V3()); let scale = 1e9;
     views.forEach((v) => {
-      v.r = new V3().crossVectors(v.f, v.up).normalize();
-      v.u = new V3().crossVectors(v.r, v.f).normalize();
+      v.r = new V3().crossVectors(v.f, v.up).normalize(); v.u = new V3().crossVectors(v.r, v.f).normalize();
       let a0 = 1e9, a1 = -1e9, b0 = 1e9, b1 = -1e9;
-      const bPts = [bounds.min, bounds.max,
-        new V3(bounds.min.x, bounds.min.y, bounds.max.z), new V3(bounds.max.x, bounds.min.y, bounds.min.z),
-        new V3(bounds.min.x, bounds.max.y, bounds.min.z), new V3(bounds.max.x, bounds.max.y, bounds.min.z),
-        new V3(bounds.min.x, bounds.max.y, bounds.max.z), new V3(bounds.max.x, bounds.min.y, bounds.max.z)
-      ];
-      for (const p of bPts) {
-        const dx = p.x - ctr.x, dy = p.y - ctr.y, dz = p.z - ctr.z;
-        const u = dx * v.r.x + dy * v.r.y + dz * v.r.z, w = dx * v.u.x + dy * v.u.y + dz * v.u.z;
-        if (u < a0) a0 = u; if (u > a1) a1 = u; if (w < b0) b0 = w; if (w > b1) b1 = w;
-      }
+      const bPts = [bounds.min, bounds.max, new V3(bounds.min.x, bounds.min.y, bounds.max.z), new V3(bounds.max.x, bounds.min.y, bounds.min.z), new V3(bounds.min.x, bounds.max.y, bounds.min.z), new V3(bounds.max.x, bounds.max.y, bounds.min.z), new V3(bounds.min.x, bounds.max.y, bounds.max.z), new V3(bounds.max.x, bounds.min.y, bounds.max.z)];
+      for (const p of bPts) { const dx = p.x - ctr.x, dy = p.y - ctr.y, dz = p.z - ctr.z, u = dx * v.r.x + dy * v.r.y + dz * v.r.z, w = dx * v.u.x + dy * v.u.y + dz * v.u.z; if (u < a0) a0 = u; if (u > a1) a1 = u; if (w < b0) b0 = w; if (w > b1) b1 = w; }
       scale = Math.min(scale, PW * 0.80 / Math.max(a1 - a0, b1 - b0, 1e-4));
     });
-
     c.fillStyle = '#1e293b'; c.fillRect(0, 0, PW * 4, PW);
-    const proj = (px, py, pz, v) => {
-      const dx = px - ctr.x, dy = py - ctr.y, dz = pz - ctr.z;
-      return [v.ox + PW / 2 + (dx * v.r.x + dy * v.r.y + dz * v.r.z) * scale, PW / 2 - (dx * v.u.x + dy * v.u.y + dz * v.u.z) * scale, dx * v.f.x + dy * v.f.y + dz * v.f.z];
-    };
-
+    const proj = (px, py, pz, v) => { const dx = px - ctr.x, dy = py - ctr.y, dz = pz - ctr.z; return [v.ox + PW / 2 + (dx * v.r.x + dy * v.r.y + dz * v.r.z) * scale, PW / 2 - (dx * v.u.x + dy * v.u.y + dz * v.u.z) * scale, dx * v.f.x + dy * v.f.y + dz * v.f.z]; };
     views.forEach((v) => {
       c.save(); c.beginPath(); c.rect(v.ox, 0, PW, PW); c.clip();
-      const L = new V3().copy(v.f).multiplyScalar(-0.7).addScaledVector(v.r, -0.4).addScaledVector(v.u, 0.55).normalize();
-      const drawList = [];
+      const L = new V3().copy(v.f).multiplyScalar(-0.7).addScaledVector(v.r, -0.4).addScaledVector(v.u, 0.55).normalize(), drawList = [];
       for (const t of tris) {
         const pa = proj(t.ax, t.ay, t.az, v), pb = proj(t.bx, t.by, t.bz, v), pc = proj(t.cx, t.cy, t.cz, v);
-        const lam = Math.abs(t.nx * L.x + t.ny * L.y + t.nz * L.z);
-        const sh = 0.40 + lam * 0.60;
+        const sh = 0.40 + Math.abs(t.nx * L.x + t.ny * L.y + t.nz * L.z) * 0.60;
         drawList.push([(pa[2] + pb[2] + pc[2]) / 3, pa, pb, pc, (t.r * sh) | 0, (t.g * sh) | 0, (t.b * sh) | 0]);
       }
       drawList.sort((p, q) => q[0] - p[0]);
       for (const t of drawList) {
-        const col = `rgb(${t[4]},${t[5]},${t[6]})`;
-        c.fillStyle = col; c.strokeStyle = col; c.lineWidth = 0.7;
-        c.beginPath(); c.moveTo(t[1][0], t[1][1]); c.lineTo(t[2][0], t[2][1]); c.lineTo(t[3][0], t[3][1]); c.closePath();
-        c.fill(); c.stroke();
+        const col = `rgb(${t[4]},${t[5]},${t[6]})`; c.fillStyle = col; c.strokeStyle = col; c.lineWidth = 0.6;
+        c.beginPath(); c.moveTo(t[1][0], t[1][1]); c.lineTo(t[2][0], t[2][1]); c.lineTo(t[3][0], t[3][1]); c.closePath(); c.fill(); c.stroke();
       }
       for (const s of strokes) {
-        if (s.pts.length < 2) continue;
-        c.strokeStyle = '#00f5ff'; c.lineWidth = 3.2; c.lineCap = 'round'; c.lineJoin = 'round';
-        c.beginPath();
-        s.pts.forEach((pt, idx) => { const pp = proj(pt.x, pt.y, pt.z, v); if (idx === 0) c.moveTo(pp[0], pp[1]); else c.lineTo(pp[0], pp[1]); });
-        c.stroke();
+        if (s.pts.length < 2) continue; c.strokeStyle = '#00f5ff'; c.lineWidth = 2.8; c.lineCap = 'round'; c.lineJoin = 'round'; c.beginPath();
+        s.pts.forEach((pt, idx) => { const pp = proj(pt.x, pt.y, pt.z, v); if (idx === 0) c.moveTo(pp[0], pp[1]); else c.lineTo(pp[0], pp[1]); }); c.stroke();
       }
-      c.fillStyle = '#7dd3fc'; c.font = 'bold 11px sans-serif'; c.fillText(v.n, v.ox + 6, 14);
+      c.fillStyle = '#7dd3fc'; c.font = 'bold 10px sans-serif'; c.fillText(v.n, v.ox + 5, 12);
       c.restore(); c.strokeStyle = '#64748b'; c.strokeRect(v.ox + 0.5, 0.5, PW - 1, PW - 1);
     });
-    return cv.toDataURL('image/jpeg', 0.85).split(',')[1];
+    return cv.toDataURL('image/jpeg', 0.80).split(',')[1];
   }
 
-  // ------------------------------------------------------------------ Photorealistic PBR Textures & Helpers
+  // ------------------------------------------------------------------ PBR Textures & Procedural Helpers
   const hash2 = (x, y) => { const h = Math.sin(x * 127.1 + y * 311.7) * 43758.5453; return h - Math.floor(h); };
-  function vnoise(x, y) { const xi = Math.floor(x), yi = Math.floor(y), xf = x - xi, yf = y - yi, u = xf * xf * (3 - 2 * xf), v = yf * yf * (3 - 2 * yf); const a = hash2(xi, yi), b = hash2(xi + 1, yi), c = hash2(xi, yi + 1), d = hash2(xi + 1, yi + 1); return a + (b - a) * u + (c - a) * v + (a - b - c + d) * u * v; }
+  function vnoise(x, y) { const xi = Math.floor(x), yi = Math.floor(y), xf = x - xi, yf = y - yi, u = xf * xf * (3 - 2 * xf), v = yf * yf * (3 - 2 * yf); return hash2(xi, yi) + (hash2(xi + 1, yi) - hash2(xi, yi)) * u + (hash2(xi, yi + 1) - hash2(xi, yi)) * v + (hash2(xi, yi) - hash2(xi + 1, yi) - hash2(xi, yi + 1) + hash2(xi + 1, yi + 1)) * u * v; }
   function fbm(x, y, o) { let s = 0, a = 0.5; for (let i = 0; i < (o || 5); i++) { s += a * vnoise(x, y); x *= 2.04; y *= 2.04; a *= 0.5; } return s; }
   function smoothstep(a, b, x) { const t = clamp((x - a) / (b - a), 0, 1); return t * t * (3 - 2 * t); }
 
   function patternDetail(kind, u, v, o) {
     switch (kind) {
-      case 'wood': case 'bark': {
-        const knot = Math.exp(-Math.pow((u - 0.35) * 4.5, 2) - Math.pow((v - 0.55) * 3.0, 2)) * 2.4;
-        const g = u * (kind === 'bark' ? 22 : 13) + fbm(u * 4, v * 0.9, 5) * 5.8 + knot;
-        const ring = 0.5 + 0.5 * Math.sin(g * 6.2832), micro = fbm(u * 78, v * 6, 3);
-        o[0] = ring * 0.54 + micro * 0.36 + knot * 0.22; o[1] = clamp(ring * 0.82 + micro * 0.28, 0, 1); o[2] = (kind === 'bark' ? 0.82 : 0.42) + 0.24 * micro;
-        break;
-      }
-      case 'hair': case 'fur': {
-        const strand = fbm(u * 165, v * 7.5 + fbm(u * 14, v * 4, 2) * 1.4, 4);
-        const wave = 0.5 + 0.5 * Math.sin((u * 40 + fbm(u * 8, v * 6, 3) * 3.2) * Math.PI);
-        o[0] = strand * 0.72 + wave * 0.28; o[1] = clamp(strand * 0.78 + wave * 0.22, 0, 1); o[2] = 0.50 + 0.26 * strand;
-        break;
-      }
-      case 'chrome': case 'gold': case 'copper': case 'brass': case 'metal': case 'brushed_metal': {
-        const isPol = (kind === 'chrome' || kind === 'gold');
-        const streak = fbm(u * (isPol ? 1.5 : 2.8), v * (isPol ? 120 : 220), 3);
-        const scratch = Math.abs(Math.sin((u * 19 + v * 27 + fbm(u * 9, v * 9, 2)) * 9)) > 0.992 ? 0.34 : 0;
-        const patina = fbm(u * 11, v * 11, 3) * (isPol ? 0.10 : 0.24);
-        o[0] = streak * 0.24 + scratch * 0.36 + patina * 0.2; o[1] = clamp(streak * 0.46 + patina + scratch * 0.45, 0, 1);
-        o[2] = (isPol ? 0.08 : 0.20) + 0.16 * streak + scratch * 0.22 + patina * 0.26;
-        break;
-      }
-      case 'rusted_metal': {
-        const rust = fbm(u * 9, v * 9, 5), pit = fbm(u * 46, v * 46, 3);
-        o[0] = rust * 0.65 + pit * 0.35; o[1] = smoothstep(0.40, 0.76, rust); o[2] = 0.28 + 0.64 * smoothstep(0.38, 0.78, rust);
-        break;
-      }
-      case 'stone': case 'marble': case 'bone': case 'clay': {
-        const n = fbm(u * 8, v * 8, 5);
-        const vein = kind === 'marble' ? Math.pow(1 - Math.abs(Math.sin((u * 5 + v * 3 + n * 4.5) * 3.14)), 6) : fbm(u * 38, v * 38, 3) * 0.48;
-        const speck = hash2(Math.floor(u * 260), Math.floor(v * 260)) > 0.955 ? 0.38 : 0;
-        o[0] = n * 0.55 + vein * 0.35 + speck * 0.22; o[1] = clamp(n * 0.65 + vein * 0.62, 0, 1);
-        o[2] = (kind === 'marble' ? 0.18 : (kind === 'bone' ? 0.46 : 0.74)) + 0.18 * n;
-        break;
-      }
-      case 'ceramic': {
-        const glaze = fbm(u * 5, v * 5, 4), speck = hash2(Math.floor(u * 220), Math.floor(v * 220)) > 0.988 ? 0.95 : 0;
-        o[0] = 0.10 + 0.08 * glaze + speck * 0.15; o[1] = clamp(glaze * 0.25 + speck, 0, 1); o[2] = 0.12 + 0.10 * glaze + speck * 0.2;
-        break;
-      }
-      case 'organic': case 'skin': case 'foliage': {
-        const macro = fbm(u * 6, v * 6, 5), pores = fbm(u * 56, v * 56, 3), vein = Math.pow(1 - Math.abs(Math.sin((u * 4 + macro * 3.2) * 3.14)), 5) * 0.45;
-        o[0] = macro * 0.46 + pores * 0.38 + vein * 0.25; o[1] = clamp(macro * 0.74 + vein * 0.5, 0, 1); o[2] = (kind === 'skin' ? 0.46 : 0.50) + 0.22 * pores;
-        break;
-      }
-      case 'fabric': case 'leather': {
-        if (kind === 'leather') {
-          const cell = fbm(u * 34, v * 34, 4), crease = Math.abs(Math.sin((u * 12 + cell * 4) * 3.14)) * 0.26;
-          o[0] = cell * 0.7 + crease * 0.3; o[1] = clamp(cell * 0.82, 0, 1); o[2] = 0.42 + 0.26 * cell;
-        } else {
-          const wx = Math.sin(u * 460), wy = Math.sin(v * 460), weave = 0.5 + 0.25 * wx + 0.25 * wy, m = fbm(u * 8, v * 8, 3);
-          o[0] = weave * 0.65 + m * 0.2; o[1] = clamp(m * 0.7 + weave * 0.2, 0, 1); o[2] = 0.84 + 0.1 * weave;
-        }
-        break;
-      }
+      case 'wood': case 'bark': { const knot = Math.exp(-Math.pow((u - 0.35) * 4.5, 2) - Math.pow((v - 0.55) * 3.0, 2)) * 2.4, g = u * (kind === 'bark' ? 22 : 13) + fbm(u * 4, v * 0.9, 5) * 5.8 + knot, ring = 0.5 + 0.5 * Math.sin(g * 6.2832), micro = fbm(u * 78, v * 6, 3); o[0] = ring * 0.54 + micro * 0.36 + knot * 0.22; o[1] = clamp(ring * 0.82 + micro * 0.28, 0, 1); o[2] = (kind === 'bark' ? 0.82 : 0.42) + 0.24 * micro; break; }
+      case 'hair': case 'fur': { const strand = fbm(u * 165, v * 7.5 + fbm(u * 14, v * 4, 2) * 1.4, 4), wave = 0.5 + 0.5 * Math.sin((u * 40 + fbm(u * 8, v * 6, 3) * 3.2) * Math.PI); o[0] = strand * 0.72 + wave * 0.28; o[1] = clamp(strand * 0.78 + wave * 0.22, 0, 1); o[2] = 0.50 + 0.26 * strand; break; }
+      case 'chrome': case 'gold': case 'copper': case 'brass': case 'metal': case 'brushed_metal': { const isPol = (kind === 'chrome' || kind === 'gold'), streak = fbm(u * (isPol ? 1.5 : 2.8), v * (isPol ? 120 : 220), 3), scratch = Math.abs(Math.sin((u * 19 + v * 27 + fbm(u * 9, v * 9, 2)) * 9)) > 0.992 ? 0.34 : 0, patina = fbm(u * 11, v * 11, 3) * (isPol ? 0.10 : 0.24); o[0] = streak * 0.24 + scratch * 0.36 + patina * 0.2; o[1] = clamp(streak * 0.46 + patina + scratch * 0.45, 0, 1); o[2] = (isPol ? 0.08 : 0.20) + 0.16 * streak + scratch * 0.22 + patina * 0.26; break; }
+      case 'rusted_metal': { const rust = fbm(u * 9, v * 9, 5), pit = fbm(u * 46, v * 46, 3); o[0] = rust * 0.65 + pit * 0.35; o[1] = smoothstep(0.40, 0.76, rust); o[2] = 0.28 + 0.64 * smoothstep(0.38, 0.78, rust); break; }
+      case 'stone': case 'marble': case 'bone': case 'clay': { const n = fbm(u * 8, v * 8, 5), vein = kind === 'marble' ? Math.pow(1 - Math.abs(Math.sin((u * 5 + v * 3 + n * 4.5) * 3.14)), 6) : fbm(u * 38, v * 38, 3) * 0.48, speck = hash2(Math.floor(u * 260), Math.floor(v * 260)) > 0.955 ? 0.38 : 0; o[0] = n * 0.55 + vein * 0.35 + speck * 0.22; o[1] = clamp(n * 0.65 + vein * 0.62, 0, 1); o[2] = (kind === 'marble' ? 0.18 : (kind === 'bone' ? 0.46 : 0.74)) + 0.18 * n; break; }
+      case 'ceramic': { const glaze = fbm(u * 5, v * 5, 4), speck = hash2(Math.floor(u * 220), Math.floor(v * 220)) > 0.988 ? 0.95 : 0; o[0] = 0.10 + 0.08 * glaze + speck * 0.15; o[1] = clamp(glaze * 0.25 + speck, 0, 1); o[2] = 0.12 + 0.10 * glaze + speck * 0.2; break; }
+      case 'organic': case 'skin': case 'foliage': { const macro = fbm(u * 6, v * 6, 5), pores = fbm(u * 56, v * 56, 3), vein = Math.pow(1 - Math.abs(Math.sin((u * 4 + macro * 3.2) * 3.14)), 5) * 0.45; o[0] = macro * 0.46 + pores * 0.38 + vein * 0.25; o[1] = clamp(macro * 0.74 + vein * 0.5, 0, 1); o[2] = (kind === 'skin' ? 0.46 : 0.50) + 0.22 * pores; break; }
+      case 'fabric': case 'leather': { if (kind === 'leather') { const cell = fbm(u * 34, v * 34, 4), crease = Math.abs(Math.sin((u * 12 + cell * 4) * 3.14)) * 0.26; o[0] = cell * 0.7 + crease * 0.3; o[1] = clamp(cell * 0.82, 0, 1); o[2] = 0.42 + 0.26 * cell; } else { const wx = Math.sin(u * 460), wy = Math.sin(v * 460), weave = 0.5 + 0.25 * wx + 0.25 * wy, m = fbm(u * 8, v * 8, 3); o[0] = weave * 0.65 + m * 0.2; o[1] = clamp(m * 0.7 + weave * 0.2, 0, 1); o[2] = 0.84 + 0.1 * weave; } break; }
       case 'rubber': { const g = fbm(u * 64, v * 64, 3); o[0] = g * 0.45; o[1] = g * 0.35; o[2] = 0.84 + 0.12 * g; break; }
       case 'glass': case 'crystal': case 'ice': o[0] = 0.45; o[1] = 0.05; o[2] = kind === 'ice' ? 0.14 : 0.05; break;
       default: { const g = fbm(u * 18, v * 18, 4); o[0] = g * 0.42; o[1] = g * 0.62; o[2] = 0.46 + 0.18 * g; }
@@ -586,77 +399,37 @@
       const A = [(h1 >> 16) & 255, (h1 >> 8) & 255, h1 & 255], B = [(h2 >> 16) & 255, (h2 >> 8) & 255, h2 & 255];
       for (let y = 0; y < N; y++) for (let x = 0; x < N; x++) {
         patternDetail(kind, x / N, y / N, o);
-        const i = y * N + x, m = clamp(o[1], 0, 1), sh = 0.78 + 0.26 * clamp(o[0], 0, 1);
-        H[i] = o[0];
-        ia.data[i * 4] = clamp((A[0] + (B[0] - A[0]) * m) * sh, 0, 255);
-        ia.data[i * 4 + 1] = clamp((A[1] + (B[1] - A[1]) * m) * sh, 0, 255);
-        ia.data[i * 4 + 2] = clamp((A[2] + (B[2] - A[2]) * m) * sh, 0, 255);
-        ia.data[i * 4 + 3] = 255;
-        const rr = clamp(o[2], 0.06, 1) * 255;
-        ir.data[i * 4] = ir.data[i * 4 + 1] = ir.data[i * 4 + 2] = rr; ir.data[i * 4 + 3] = 255;
+        const i = y * N + x, m = clamp(o[1], 0, 1), sh = 0.78 + 0.26 * clamp(o[0], 0, 1); H[i] = o[0];
+        ia.data[i * 4] = clamp((A[0] + (B[0] - A[0]) * m) * sh, 0, 255); ia.data[i * 4 + 1] = clamp((A[1] + (B[1] - A[1]) * m) * sh, 0, 255); ia.data[i * 4 + 2] = clamp((A[2] + (B[2] - A[2]) * m) * sh, 0, 255); ia.data[i * 4 + 3] = 255;
+        ir.data[i * 4] = ir.data[i * 4 + 1] = ir.data[i * 4 + 2] = clamp(o[2], 0.06, 1) * 255; ir.data[i * 4 + 3] = 255;
       }
       const str = { stone: 6.4, bark: 6.8, wood: 4.0, hair: 5.8, fur: 5.8, metal: 2.2, brushed_metal: 2.6, chrome: 1.0, gold: 1.2, copper: 1.8, brass: 1.8, rusted_metal: 5.4, organic: 4.0, skin: 2.6, foliage: 4.2, fabric: 5.0, leather: 4.6, ceramic: 1.3, bone: 3.4, clay: 3.6, rubber: 3.4, glass: 0, crystal: 0.6, ice: 1.8 }[kind] || 2.8;
       const hh = (x, y) => H[((y + N) % N) * N + ((x + N) % N)];
       for (let y = 0; y < N; y++) for (let x = 0; x < N; x++) {
         const gx = (hh(x + 1, y - 1) + 2 * hh(x + 1, y) + hh(x + 1, y + 1)) - (hh(x - 1, y - 1) + 2 * hh(x - 1, y) + hh(x - 1, y + 1));
         const gy = (hh(x - 1, y + 1) + 2 * hh(x, y + 1) + hh(x + 1, y + 1)) - (hh(x - 1, y - 1) + 2 * hh(x, y - 1) + hh(x + 1, y - 1));
-        let nx = -gx * str * 0.25, ny = gy * str * 0.25, nz = 1; const l = Math.hypot(nx, ny, nz); const i = (y * N + x) * 4;
+        let nx = -gx * str * 0.25, ny = gy * str * 0.25, nz = 1; const l = Math.hypot(nx, ny, nz), i = (y * N + x) * 4;
         inn.data[i] = (nx / l * 0.5 + 0.5) * 255; inn.data[i + 1] = (ny / l * 0.5 + 0.5) * 255; inn.data[i + 2] = (nz / l * 0.5 + 0.5) * 255; inn.data[i + 3] = 255;
       }
       ca.getContext('2d').putImageData(ia, 0, 0); cn.getContext('2d').putImageData(inn, 0, 0); cr.getContext('2d').putImageData(ir, 0, 0);
-      cvSet = { ca, cn, cr };
-      if (pbrCanvasCache.size > 64) pbrCanvasCache.clear();
-      pbrCanvasCache.set(key, cvSet);
+      cvSet = { ca, cn, cr }; if (pbrCanvasCache.size > 64) pbrCanvasCache.clear(); pbrCanvasCache.set(key, cvSet);
     }
-    const wrap = (cv, srgb) => {
-      const t = new THREE.CanvasTexture(cv);
-      t.wrapS = t.wrapT = THREE.RepeatWrapping; t.repeat.set(2, 2); t.anisotropy = 4;
-      if (srgb && THREE.SRGBColorSpace) t.colorSpace = THREE.SRGBColorSpace;
-      t.needsUpdate = true; return t;
-    };
+    const wrap = (cv, srgb) => { const t = new THREE.CanvasTexture(cv); t.wrapS = t.wrapT = THREE.RepeatWrapping; t.repeat.set(2, 2); t.anisotropy = 4; if (srgb && THREE.SRGBColorSpace) t.colorSpace = THREE.SRGBColorSpace; t.needsUpdate = true; return t; };
     return { map: wrap(cvSet.ca, true), normalMap: wrap(cvSet.cn, false), roughnessMap: wrap(cvSet.cr, false) };
   }
 
   function makeDetailedPBRMaterial(kind, primaryHex, secondaryHex, opts = {}) {
-    const k = String(kind || 'organic').toLowerCase();
-    const t = bakePBRTextures(k, primaryHex, secondaryHex);
-    const env = APP.roomEnvTexture || APP.scene.environment || null;
+    const k = String(kind || 'organic').toLowerCase(), t = bakePBRTextures(k, primaryHex, secondaryHex), env = APP.roomEnvTexture || APP.scene.environment || null;
     if (k === 'glass' || k === 'crystal' || k === 'ice') {
-      return new THREE.MeshPhysicalMaterial(Object.assign({
-        color: new THREE.Color(primaryHex != null ? primaryHex : (k === 'ice' ? '#d8f3ff' : '#cceeff')),
-        map: t.map, normalMap: t.normalMap,
-        roughness: k === 'ice' ? 0.14 : 0.05, metalness: 0.0,
-        transmission: k === 'crystal' ? 0.92 : 0.88,
-        ior: k === 'crystal' ? 1.75 : (k === 'ice' ? 1.31 : 1.5),
-        thickness: 0.24, clearcoat: 1.0,
-        envMap: env, envMapIntensity: 1.5, side: THREE.DoubleSide
-      }, opts));
+      return new THREE.MeshPhysicalMaterial(Object.assign({ color: new THREE.Color(primaryHex != null ? primaryHex : (k === 'ice' ? '#d8f3ff' : '#cceeff')), map: t.map, normalMap: t.normalMap, roughness: k === 'ice' ? 0.14 : 0.05, metalness: 0.0, transmission: k === 'crystal' ? 0.92 : 0.88, ior: k === 'crystal' ? 1.75 : (k === 'ice' ? 1.31 : 1.5), thickness: 0.24, clearcoat: 1.0, envMap: env, envMapIntensity: 1.5, side: THREE.DoubleSide }, opts));
     }
-    const isMetal = ['metal', 'brushed_metal', 'rusted_metal', 'chrome', 'gold', 'copper', 'brass'].includes(k);
-    const isGlossy = k === 'ceramic' || k === 'car_paint' || opts.clearcoat;
-    const isHair = k === 'hair' || k === 'fur' || k === 'fabric';
-    const isSkin = k === 'skin' || k === 'organic';
+    const isMetal = ['metal', 'brushed_metal', 'rusted_metal', 'chrome', 'gold', 'copper', 'brass'].includes(k), isGlossy = k === 'ceramic' || k === 'car_paint' || opts.clearcoat, isHair = k === 'hair' || k === 'fur' || k === 'fabric', isSkin = k === 'skin' || k === 'organic';
     const MatCls = (isGlossy || isHair || isSkin) && THREE.MeshPhysicalMaterial ? THREE.MeshPhysicalMaterial : THREE.MeshStandardMaterial;
-    const mat = new MatCls(Object.assign({
-      map: t.map, normalMap: t.normalMap,
-      normalScale: new THREE.Vector2(isHair ? 1.6 : 1.35, isHair ? 1.6 : 1.35),
-      roughnessMap: t.roughnessMap, roughness: 1.0,
-      metalness: isMetal ? (k === 'rusted_metal' ? 0.52 : (k === 'chrome' || k === 'gold' ? 0.92 : 0.82)) : 0.04,
-      envMap: env, envMapIntensity: isMetal ? 1.6 : (isHair ? 0.82 : 1.12),
-      clearcoat: isGlossy ? 0.88 : (isSkin ? 0.12 : 0.0),
-      clearcoatRoughness: isGlossy ? 0.10 : 0.45,
-      sheen: isHair ? 0.42 : (isSkin ? 0.18 : 0.0),
-      sheenRoughness: isHair ? 0.52 : 0.72
-    }, opts));
-
+    const mat = new MatCls(Object.assign({ map: t.map, normalMap: t.normalMap, normalScale: new THREE.Vector2(isHair ? 1.6 : 1.35, isHair ? 1.6 : 1.35), roughnessMap: t.roughnessMap, roughness: 1.0, metalness: isMetal ? (k === 'rusted_metal' ? 0.52 : (k === 'chrome' || k === 'gold' ? 0.92 : 0.82)) : 0.04, envMap: env, envMapIntensity: isMetal ? 1.6 : (isHair ? 0.82 : 1.12), clearcoat: isGlossy ? 0.88 : (isSkin ? 0.12 : 0.0), clearcoatRoughness: isGlossy ? 0.10 : 0.45, sheen: isHair ? 0.42 : (isSkin ? 0.18 : 0.0), sheenRoughness: isHair ? 0.52 : 0.72 }, opts));
     mat.customProgramCacheKey = () => 'nxr_real_pbr_v14';
     mat.onBeforeCompile = (shader) => {
-      shader.vertexShader = shader.vertexShader
-        .replace('#include <common>', '#include <common>\nvarying vec3 vLocalPos;\nvarying vec3 vLocalNorm;')
-        .replace('#include <begin_vertex>', '#include <begin_vertex>\nvLocalPos = position;\nvLocalNorm = normal;');
-      shader.fragmentShader = shader.fragmentShader
-        .replace('#include <common>', '#include <common>\nvarying vec3 vLocalPos;\nvarying vec3 vLocalNorm;')
-        .replace('#include <color_fragment>', '#include <color_fragment>\nfloat cavity = 0.82 + 0.18 * clamp(vLocalPos.y * 2.8 + 0.55, 0.0, 1.0);\nfloat upLight = 0.90 + 0.10 * clamp(vLocalNorm.y * 0.5 + 0.5, 0.0, 1.0);\nfloat micro = 0.94 + 0.06 * sin(vLocalPos.x * 85.0 + vLocalPos.z * 73.0);\ndiffuseColor.rgb *= cavity * upLight * micro;');
+      shader.vertexShader = shader.vertexShader.replace('#include <common>', '#include <common>\nvarying vec3 vLocalPos;\nvarying vec3 vLocalNorm;').replace('#include <begin_vertex>', '#include <begin_vertex>\nvLocalPos = position;\nvLocalNorm = normal;');
+      shader.fragmentShader = shader.fragmentShader.replace('#include <common>', '#include <common>\nvarying vec3 vLocalPos;\nvarying vec3 vLocalNorm;').replace('#include <color_fragment>', '#include <color_fragment>\nfloat cavity = 0.82 + 0.18 * clamp(vLocalPos.y * 2.8 + 0.55, 0.0, 1.0);\nfloat upLight = 0.90 + 0.10 * clamp(vLocalNorm.y * 0.5 + 0.5, 0.0, 1.0);\nfloat micro = 0.94 + 0.06 * sin(vLocalPos.x * 85.0 + vLocalPos.z * 73.0);\ndiffuseColor.rgb *= cavity * upLight * micro;');
     };
     return mat;
   }
@@ -665,125 +438,240 @@
     const C = APP.craft || {};
     const hObj = {
       pbrMat: (kind, hex1, hex2, opts) => makeDetailedPBRMaterial(kind, hex1, hex2, opts),
-      mat: (c, o) => {
-        const k = o?.kind || (o?.metalness > 0.5 ? 'brushed_metal' : (o?.transmission > 0.3 ? 'glass' : (o?.roughness < 0.28 ? 'ceramic' : 'organic')));
-        return makeDetailedPBRMaterial(k, c, o?.secondaryColor, o);
-      },
-      bevelBox: (w, h, d, r, s) => {
-        const ww = Math.max(0.004, w || 0.1), hh = Math.max(0.004, h || 0.1), dd = Math.max(0.004, d || 0.1);
-        const rr = Math.min(r || 0.008, Math.min(ww, hh, dd) * 0.45);
-        return C.bevelBox ? C.bevelBox(ww, hh, dd, rr, s || 3) : new THREE.BoxGeometry(ww, hh, dd);
-      },
+      mat: (c, o) => makeDetailedPBRMaterial(o?.kind || (o?.metalness > 0.5 ? 'brushed_metal' : (o?.transmission > 0.3 ? 'glass' : (o?.roughness < 0.28 ? 'ceramic' : 'organic'))), c, o?.secondaryColor, o),
+      bevelBox: (w, h, d, r, s) => { const ww = Math.max(0.004, w || 0.1), hh = Math.max(0.004, h || 0.1), dd = Math.max(0.004, d || 0.1), rr = Math.min(r || 0.008, Math.min(ww, hh, dd) * 0.45); return C.bevelBox ? C.bevelBox(ww, hh, dd, rr, s || 3) : new THREE.BoxGeometry(ww, hh, dd); },
       roundedBox: (w, h, d, r, s) => hObj.bevelBox(w, h, d, r, s),
       lathe: (pts, segs) => new THREE.LatheGeometry((pts || []).map((p) => (p.isVector2 ? p : new THREE.Vector2(Math.max(0, p[0]), p[1]))), segs || 36),
-      shell: (outerPts, thickness = 0.008, segs = 36) => {
-        const o2 = (outerPts || []).map((p) => (p.isVector2 ? p : new THREE.Vector2(Math.max(0.0001, p[0]), p[1])));
-        if (o2.length < 2) return new THREE.LatheGeometry(o2, segs);
-        const inner = [];
-        for (let i = o2.length - 1; i >= 0; i--) { const p = o2[i]; inner.push(new THREE.Vector2(Math.max(0.0005, p.x - thickness), i === 0 ? p.y + thickness : p.y)); }
-        return new THREE.LatheGeometry(o2.concat(inner), segs);
-      },
-      revolve: (pts, segs = 36, noiseAmp = 0.022) => {
-        const v2 = (pts || []).map((p) => (p.isVector2 ? p : new THREE.Vector2(Math.max(0, p[0]), p[1])));
-        const g = new THREE.LatheGeometry(v2, segs);
-        if (noiseAmp > 0) {
-          const pos = g.attributes.position, v = new V3();
-          for (let i = 0; i < pos.count; i++) {
-            v.fromBufferAttribute(pos, i);
-            const ang = Math.atan2(v.z, v.x), n = Math.sin(ang * 5 + v.y * 18) * 0.5 + Math.cos(ang * 9 - v.y * 12) * 0.5;
-            v.x *= 1 + n * noiseAmp; v.z *= 1 + n * noiseAmp; pos.setXYZ(i, v.x, v.y, v.z);
-          }
-          g.computeVertexNormals();
-        }
-        return g;
-      },
+      shell: (outerPts, thickness = 0.008, segs = 36) => { const o2 = (outerPts || []).map((p) => (p.isVector2 ? p : new THREE.Vector2(Math.max(0.0001, p[0]), p[1]))); if (o2.length < 2) return new THREE.LatheGeometry(o2, segs); const inner = []; for (let i = o2.length - 1; i >= 0; i--) { const p = o2[i]; inner.push(new THREE.Vector2(Math.max(0.0005, p.x - thickness), i === 0 ? p.y + thickness : p.y)); } return new THREE.LatheGeometry(o2.concat(inner), segs); },
+      revolve: (pts, segs = 36, noiseAmp = 0.022) => { const g = hObj.lathe(pts, segs); if (noiseAmp > 0) { const pos = g.attributes.position, v = new V3(); for (let i = 0; i < pos.count; i++) { v.fromBufferAttribute(pos, i); const ang = Math.atan2(v.z, v.x), n = Math.sin(ang * 5 + v.y * 18) * 0.5 + Math.cos(ang * 9 - v.y * 12) * 0.5; v.x *= 1 + n * noiseAmp; v.z *= 1 + n * noiseAmp; pos.setXYZ(i, v.x, v.y, v.z); } g.computeVertexNormals(); } return g; },
       loft: (rings, radialSegs = 28, closedEnds = true) => {
-        const sts = (rings || []).map((r) => Array.isArray(r) ? { y: r[0], rx: r[1], rz: r[2] ?? r[1], cx: r[3] || 0, cz: r[4] || 0 } : r);
-        const pos = [], uvs = [], idx = [], R = Math.max(8, radialSegs);
-        for (let i = 0; i < sts.length; i++) {
-          const st = sts[i], vCoord = i / Math.max(1, sts.length - 1);
-          for (let k = 0; k <= R; k++) {
-            const a = (k / R) * Math.PI * 2;
-            pos.push((st.cx || 0) + Math.cos(a) * Math.max(0.0005, st.rx), st.y, (st.cz || 0) + Math.sin(a) * Math.max(0.0005, st.rz ?? st.rx));
-            uvs.push(k / R, vCoord);
-          }
-        }
-        const stride = R + 1;
-        for (let i = 0; i < sts.length - 1; i++) for (let k = 0; k < R; k++) {
-          const a = i * stride + k, b = a + 1, c = (i + 1) * stride + k, d = c + 1; idx.push(a, c, b, b, c, d);
-        }
-        if (closedEnds && sts.length >= 2) {
-          const c0 = pos.length / 3; pos.push(sts[0].cx || 0, sts[0].y, sts[0].cz || 0); uvs.push(0.5, 0);
-          const c1 = c0 + 1; pos.push(sts[sts.length - 1].cx || 0, sts[sts.length - 1].y, sts[sts.length - 1].cz || 0); uvs.push(0.5, 1);
-          const topBase = (sts.length - 1) * stride;
-          for (let k = 0; k < R; k++) { idx.push(c0, k, k + 1); idx.push(c1, topBase + k + 1, topBase + k); }
-        }
-        const g = new THREE.BufferGeometry();
-        g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
-        g.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
-        g.setIndex(idx); g.computeVertexNormals(); return g;
+        const sts = (rings || []).map((r) => Array.isArray(r) ? { y: r[0], rx: r[1], rz: r[2] ?? r[1], cx: r[3] || 0, cz: r[4] || 0 } : r), pos = [], uvs = [], idx = [], R = Math.max(8, radialSegs);
+        for (let i = 0; i < sts.length; i++) { const st = sts[i], vC = i / Math.max(1, sts.length - 1); for (let k = 0; k <= R; k++) { const a = (k / R) * Math.PI * 2; pos.push((st.cx || 0) + Math.cos(a) * Math.max(0.0005, st.rx), st.y, (st.cz || 0) + Math.sin(a) * Math.max(0.0005, st.rz ?? st.rx)); uvs.push(k / R, vC); } }
+        const stride = R + 1; for (let i = 0; i < sts.length - 1; i++) for (let k = 0; k < R; k++) { const a = i * stride + k, b = a + 1, c = (i + 1) * stride + k, d = c + 1; idx.push(a, c, b, b, c, d); }
+        if (closedEnds && sts.length >= 2) { const c0 = pos.length / 3; pos.push(sts[0].cx || 0, sts[0].y, sts[0].cz || 0); uvs.push(0.5, 0); const c1 = c0 + 1; pos.push(sts[sts.length - 1].cx || 0, sts[sts.length - 1].y, sts[sts.length - 1].cz || 0); uvs.push(0.5, 1); const tb = (sts.length - 1) * stride; for (let k = 0; k < R; k++) { idx.push(c0, k, k + 1); idx.push(c1, tb + k + 1, tb + k); } }
+        const g = new THREE.BufferGeometry(); g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3)); g.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2)); g.setIndex(idx); g.computeVertexNormals(); return g;
       },
       tube: (pts, r, ts, rs, closed, taperFn) => {
-        const v3s = (pts || []).map((p) => (p.isVector3 ? p : new THREE.Vector3(p[0], p[1], p[2])));
-        const curve = new THREE.CatmullRomCurve3(v3s, !!closed);
-        const geo = new THREE.TubeGeometry(curve, ts || 32, r || 0.02, rs || 12, !!closed);
-        if (typeof taperFn === 'function') {
-          const pos = geo.attributes.position, rSegs = rs || 12, tSegs = ts || 32, cp = new V3(), rad = new V3();
-          for (let i = 0; i < pos.count; i++) {
-            const ring = Math.floor(i / (rSegs + 1)), t = clamp(ring / tSegs, 0, 1);
-            curve.getPoint(t, cp); rad.fromBufferAttribute(pos, i).sub(cp).multiplyScalar(Math.max(0.04, taperFn(t))).add(cp);
-            pos.setXYZ(i, rad.x, rad.y, rad.z);
-          }
-          geo.computeVertexNormals();
-        }
+        const curve = new THREE.CatmullRomCurve3((pts || []).map((p) => (p.isVector3 ? p : new THREE.Vector3(p[0], p[1], p[2]))), !!closed), geo = new THREE.TubeGeometry(curve, ts || 32, r || 0.02, rs || 12, !!closed);
+        if (typeof taperFn === 'function') { const pos = geo.attributes.position, rSegs = rs || 12, tSegs = ts || 32, cp = new V3(), rad = new V3(); for (let i = 0; i < pos.count; i++) { const t = clamp(Math.floor(i / (rSegs + 1)) / tSegs, 0, 1); curve.getPoint(t, cp); rad.fromBufferAttribute(pos, i).sub(cp).multiplyScalar(Math.max(0.04, taperFn(t))).add(cp); pos.setXYZ(i, rad.x, rad.y, rad.z); } geo.computeVertexNormals(); }
         return geo;
       },
       sweep: (pts, rOrFn, ts = 32, rs = 14, closed = false) => hObj.tube(pts, typeof rOrFn === 'number' ? rOrFn : 0.02, ts, rs, closed, typeof rOrFn === 'function' ? rOrFn : null),
-      hairLock: (pts, rBase = 0.015, curlAmp = 0.0) => {
-        const v3s = (pts || []).map((p, idx) => { const v = p.isVector3 ? p.clone() : new THREE.Vector3(p[0], p[1], p[2]); if (curlAmp > 0) v.x += Math.sin(idx * 1.4) * curlAmp; return v; });
-        return hObj.tube(v3s, rBase, 24, 10, false, (t) => Math.max(0.05, Math.sin((1 - t * 0.85) * Math.PI * 0.5) * (1 - t * 0.72)));
-      },
-      arch: (w = 0.14, h = 0.06, thick = 0.01, segs = 24) => {
-        const pts = []; for (let i = 0; i <= segs; i++) { const t = i / segs; pts.push(new V3((t - 0.5) * w, Math.sin(t * Math.PI) * h, 0)); }
-        return hObj.tube(pts, thick, segs, 10, false);
-      },
-      extrude: (pts2D, depth = 0.04, bevel = 0.008) => {
-        const shape = new THREE.Shape();
-        pts2D.forEach((p, idx) => { const x = p.x ?? p[0], y = p.y ?? p[1]; if (idx === 0) shape.moveTo(x, y); else shape.lineTo(x, y); });
-        shape.closePath();
-        const g = new THREE.ExtrudeGeometry(shape, { depth, bevelEnabled: bevel > 0, bevelThickness: bevel, bevelSize: bevel, bevelSegments: 3 });
-        g.translate(0, 0, -depth * 0.5); return g;
-      },
-      organic: (rx = 0.1, ry = 0.1, rz = 0.1, detail = 32, amp = 0.08, seed = 1) => {
-        const g = new THREE.SphereGeometry(1, detail, detail);
-        const pos = g.attributes.position, v = new V3();
-        for (let i = 0; i < pos.count; i++) {
-          v.fromBufferAttribute(pos, i);
-          const n = Math.sin(v.x * 5.1 + seed) * Math.cos(v.y * 4.7 - seed) * Math.sin(v.z * 6.3 + seed) + 0.45 * Math.sin(v.x * 11.3 - v.z * 9.7);
-          v.multiplyScalar(1 + n * amp); pos.setXYZ(i, v.x * rx, v.y * ry, v.z * rz);
-        }
-        g.computeVertexNormals(); return g;
-      }
+      hairLock: (pts, rBase = 0.015, curlAmp = 0.0) => hObj.tube((pts || []).map((p, idx) => { const v = p.isVector3 ? p.clone() : new THREE.Vector3(p[0], p[1], p[2]); if (curlAmp > 0) v.x += Math.sin(idx * 1.4) * curlAmp; return v; }), rBase, 24, 10, false, (t) => Math.max(0.05, Math.sin((1 - t * 0.85) * Math.PI * 0.5) * (1 - t * 0.72))),
+      arch: (w = 0.14, h = 0.06, thick = 0.01, segs = 24) => { const pts = []; for (let i = 0; i <= segs; i++) { const t = i / segs; pts.push(new V3((t - 0.5) * w, Math.sin(t * Math.PI) * h, 0)); } return hObj.tube(pts, thick, segs, 10, false); },
+      extrude: (pts2D, depth = 0.04, bevel = 0.008) => { const shape = new THREE.Shape(); pts2D.forEach((p, idx) => { const x = p.x ?? p[0], y = p.y ?? p[1]; if (idx === 0) shape.moveTo(x, y); else shape.lineTo(x, y); }); shape.closePath(); const g = new THREE.ExtrudeGeometry(shape, { depth, bevelEnabled: bevel > 0, bevelThickness: bevel, bevelSize: bevel, bevelSegments: 3 }); g.translate(0, 0, -depth * 0.5); return g; },
+      organic: (rx = 0.1, ry = 0.1, rz = 0.1, detail = 32, amp = 0.08, seed = 1) => { const g = new THREE.SphereGeometry(1, detail, detail), pos = g.attributes.position, v = new V3(); for (let i = 0; i < pos.count; i++) { v.fromBufferAttribute(pos, i); v.multiplyScalar(1 + (Math.sin(v.x * 5.1 + seed) * Math.cos(v.y * 4.7 - seed) * Math.sin(v.z * 6.3 + seed) + 0.45 * Math.sin(v.x * 11.3 - v.z * 9.7)) * amp); pos.setXYZ(i, v.x * rx, v.y * ry, v.z * rz); } g.computeVertexNormals(); return g; }
     };
     return hObj;
   }
 
-  // ------------------------------------------------------------------ Scene Spatial Relation & Auto-Snap
-  const FACE_PARENT_RE = /\b(face|head|human|person|man|guy|woman|girl|boy|skull|robot|cat|dog|snowman|mask|figure|character|avatar|bust|alien|gorilla)\b/i;
+  // ------------------------------------------------------------------ Shared Anatomy & Character Region Analyzer
+  // Solves full-body vs head-bust sizing & prevents giant glasses / misplaced hats!
+  const FACE_PARENT_RE = /\b(face|head|human|person|man|guy|woman|girl|boy|skull|robot|cat|dog|snowman|mask|figure|character|avatar|bust|alien|gorilla|hero|npc|male|female)\b/i;
   const SURFACE_PARENT_RE = /\b(table|desk|shelf|bench|counter|chair|pedestal|stand)\b/i;
+
+  function safeReadVert(m, posAttr, i, out) {
+    if (m.isSkinnedMesh && typeof m.getVertexPosition === 'function' && !m.userData._skipSkinEval) {
+      try { m.getVertexPosition(i, out); if (Number.isFinite(out.x)) return out; }
+      catch (_) { m.userData._skipSkinEval = true; }
+    }
+    return out.fromBufferAttribute(posAttr, i);
+  }
 
   function computeLocalMeshBox(rootObj) {
     rootObj.updateMatrixWorld(true);
-    const invP = rootObj.matrixWorld.clone().invert();
-    const box = new THREE.Box3();
+    rootObj.traverse((m) => { if (m.isSkinnedMesh) { try { m.skeleton?.update?.(); } catch (_) {} } });
+    const invP = rootObj.matrixWorld.clone().invert(), box = new THREE.Box3(), v = new V3();
     rootObj.traverse((m) => {
-      if (m.isMesh && m.geometry) {
-        m.geometry.computeBoundingBox();
-        if (m.geometry.boundingBox) box.union(m.geometry.boundingBox.clone().applyMatrix4(invP.clone().multiply(m.matrixWorld)));
+      if (!m.isMesh || !m.geometry?.attributes?.position) return;
+      const pos = m.geometry.attributes.position, step = Math.max(1, Math.floor(pos.count / 450));
+      for (let i = 0; i < pos.count; i += step) {
+        safeReadVert(m, pos, i, v).applyMatrix4(m.matrixWorld).applyMatrix4(invP);
+        if (Number.isFinite(v.x) && Number.isFinite(v.y) && Number.isFinite(v.z)) box.expandByPoint(v);
       }
     });
     if (box.isEmpty()) box.setFromObject(rootObj);
     return box;
+  }
+
+  function analyzeCharacterRegions(rootObj) {
+    rootObj.updateMatrixWorld(true);
+    rootObj.traverse((m) => { if (m.isSkinnedMesh) { try { m.skeleton?.update?.(); } catch (_) {} } });
+    const invRoot = rootObj.matrixWorld.clone().invert(), vTmp = new V3();
+    const fullBox = computeLocalMeshBox(rootObj), fullSz = fullBox.getSize(new V3()), fullCtr = fullBox.getCenter(new V3());
+
+    let hasBodyBones = false, hasHeadBone = false;
+    rootObj.traverse((n) => {
+      if (n.isBone) {
+        const nm = (n.name || '').toLowerCase();
+        if (/leg|thigh|calf|foot|hips|pelvis|spine|knee/.test(nm)) hasBodyBones = true;
+        if (/head|skull|cranium/.test(nm)) hasHeadBone = true;
+      }
+    });
+    const isFullBody = hasBodyBones || fullSz.y > fullSz.x * 1.38 || fullSz.y > fullSz.z * 1.65;
+
+    const headPts = [], torsoPts = [];
+    rootObj.traverse((m) => {
+      if (!m.isMesh || !m.geometry?.attributes?.position) return;
+      const g = m.geometry, pos = g.attributes.position, si = g.attributes.skinIndex, sw = g.attributes.skinWeight;
+      const bones = m.isSkinnedMesh ? m.skeleton?.bones : null;
+      const step = Math.max(1, Math.floor(pos.count / 900));
+
+      for (let i = 0; i < pos.count; i += step) {
+        let boneName = '';
+        if (bones && si && sw) {
+          let bestK = 0, bestW = -1;
+          for (let k = 0; k < 4; k++) { const w = sw.getComponent(i, k); if (w > bestW) { bestW = w; bestK = k; } }
+          boneName = (bones[si.getComponent(i, bestK)]?.name || '').toLowerCase();
+        }
+        safeReadVert(m, pos, i, vTmp).applyMatrix4(m.matrixWorld).applyMatrix4(invRoot);
+        if (!Number.isFinite(vTmp.x)) continue;
+
+        const ny = (vTmp.y - fullBox.min.y) / Math.max(fullSz.y, 1e-4);
+        const nxAbs = Math.abs(vTmp.x - fullCtr.x);
+
+        if (boneName) {
+          if (/head|jaw|skull|cranium|face/.test(boneName)) headPts.push(vTmp.clone());
+          else if (/spine|chest|torso|hips|pelvis|rib/.test(boneName)) torsoPts.push(vTmp.clone());
+        } else {
+          if (!isFullBody || (ny >= 0.81 && nxAbs <= Math.min(fullSz.x * 0.24, fullSz.y * 0.16))) headPts.push(vTmp.clone());
+          if (isFullBody && ny >= 0.45 && ny <= 0.79 && nxAbs <= Math.min(fullSz.x * 0.28, fullSz.y * 0.22)) torsoPts.push(vTmp.clone());
+        }
+      }
+    });
+
+    // Build tight headBox
+    let headBox;
+    if (headPts.length >= 8) {
+      headBox = new THREE.Box3().setFromPoints(headPts);
+    } else if (isFullBody) {
+      const estW = clamp(fullSz.y * 0.16, 0.08, fullSz.x * 0.42);
+      headBox = new THREE.Box3(
+        new V3(fullCtr.x - estW * 0.5, fullBox.min.y + fullSz.y * 0.82, fullCtr.z - estW * 0.55),
+        new V3(fullCtr.x + estW * 0.5, fullBox.max.y, fullCtr.z + estW * 0.55)
+      );
+    } else {
+      headBox = fullBox.clone();
+    }
+
+    const headSz = headBox.getSize(new V3()), headCtr = headBox.getCenter(new V3());
+    // Sanity guard on skull width (prevents giant glasses even if model has weird spiky hair or wings!)
+    const maxAllowedHeadW = isFullBody ? Math.max(0.08, fullSz.y * 0.24) : headSz.x;
+    const rawSkullW = Math.min(headSz.x, maxAllowedHeadW);
+
+    // Sample brow/temple width & crown peak inside headPts
+    let bx0 = Infinity, bx1 = -Infinity, bz0 = Infinity, bz1 = -Infinity, bCnt = 0;
+    let crownY = headBox.max.y, crownXSum = 0, crownZSum = 0, crownCnt = 0;
+    for (const p of headPts) {
+      const ry = (p.y - headBox.min.y) / Math.max(headSz.y, 1e-4);
+      if (ry >= 0.54 && ry <= 0.82) {
+        if (Math.abs(p.x - headCtr.x) <= maxAllowedHeadW * 0.6) {
+          if (p.x < bx0) bx0 = p.x; if (p.x > bx1) bx1 = p.x;
+          if (p.z < bz0) bz0 = p.z; if (p.z > bz1) bz1 = p.z;
+          bCnt++;
+        }
+      }
+      if (ry >= 0.90) { if (p.y > crownY) crownY = p.y; crownXSum += p.x; crownZSum += p.z; crownCnt++; }
+    }
+
+    const skullW = clamp(bCnt >= 4 ? (bx1 - bx0) : rawSkullW, rawSkullW * 0.65, maxAllowedHeadW);
+    const skullD = clamp(bCnt >= 4 ? (bz1 - bz0) : headSz.z, skullW * 0.65, skullW * 1.45);
+    const crownXZ = crownCnt > 0 ? new V3(crownXSum / crownCnt, crownY, crownZSum / crownCnt) : new V3(headCtr.x, crownY, headCtr.z);
+
+    let torsoBox;
+    if (torsoPts.length >= 8) torsoBox = new THREE.Box3().setFromPoints(torsoPts);
+    else {
+      const tw = isFullBody ? fullSz.y * 0.28 : fullSz.x * 0.85;
+      torsoBox = new THREE.Box3(
+        new V3(fullCtr.x - tw * 0.5, fullBox.min.y + fullSz.y * 0.46, fullCtr.z - tw * 0.32),
+        new V3(fullCtr.x + tw * 0.5, fullBox.min.y + fullSz.y * 0.80, fullCtr.z + tw * 0.32)
+      );
+    }
+
+    return {
+      isFullBody, hasHeadBone, fullBox, fullSize: fullSz, fullCenter: fullCtr,
+      headBox, headSize: headSz, headCenter: headCtr,
+      skullW, skullD, crownY, crownXZ,
+      eyeY: headBox.min.y + headSz.y * 0.59,
+      mustacheY: headBox.min.y + headSz.y * 0.37,
+      chinY: headBox.min.y + headSz.y * 0.17,
+      faceFrontZ: headBox.max.z,
+      torsoBox
+    };
+  }
+
+  function classifyZoneOnCharacter(regions, localPt) {
+    const hb = regions.headBox, hSz = regions.headSize, hCtr = regions.headCenter;
+    const fBox = regions.fullBox, fSz = regions.fullSize, fCtr = regions.fullCenter;
+    const rxFull = (localPt.x - fCtr.x) / Math.max(fSz.x * 0.5, 1e-4);
+    const ryFull = (localPt.y - fBox.min.y) / Math.max(fSz.y, 1e-4);
+
+    // Check head sub-zones using actual headBox!
+    if (localPt.y >= hb.min.y - hSz.y * 0.15) {
+      const hy = (localPt.y - hb.min.y) / Math.max(hSz.y, 1e-4);
+      const hx = (localPt.x - hCtr.x) / Math.max(regions.skullW * 0.5, 1e-4);
+      const hz = (localPt.z - hCtr.z) / Math.max(regions.skullD * 0.5, 1e-4);
+      if (hy >= 0.74) return { zone: 'top-of-head / scalp / crown', zoneKey: 'face:top_head', anchor: 'top_head' };
+      if (hy >= 0.48 && hy < 0.74 && hz >= -0.25) return { zone: 'eye / brow / bridge area', zoneKey: 'face:eyes', anchor: 'eyes' };
+      if (hy >= 0.30 && hy < 0.48 && hz >= 0.15 && Math.abs(hx) <= 0.75) return { zone: 'upper-lip / nose / mustache area', zoneKey: 'face:mustache', anchor: 'mustache' };
+      if (hy < 0.36 && hz >= -0.05) return { zone: 'lower-front / chin-jaw area', zoneKey: 'face:chin', anchor: 'chin' };
+      if (Math.abs(hx) >= 0.78 && hy >= 0.25 && hy <= 0.75) return { zone: 'side-of-head / ear area', zoneKey: 'face:ears', anchor: 'ears' };
+      return { zone: 'around face/head', zoneKey: 'face:top_head', anchor: 'top_head' };
+    }
+
+    if (ryFull >= 0.50 && Math.abs(rxFull) <= 0.55) return { zone: 'upper torso / chest', zoneKey: 'body:torso', anchor: 'torso' };
+    if (ryFull >= 0.38 && ryFull < 0.52) return { zone: 'waist / hips', zoneKey: 'body:waist', anchor: 'waist' };
+    if (ryFull >= 0.42 && rxFull < -0.55) return { zone: 'right arm', zoneKey: 'body:right_arm', anchor: 'right_arm' };
+    if (ryFull >= 0.42 && rxFull > 0.55) return { zone: 'left arm', zoneKey: 'body:left_arm', anchor: 'left_arm' };
+    if (ryFull < 0.42 && rxFull < -0.05) return { zone: 'right leg', zoneKey: 'body:right_leg', anchor: 'right_leg' };
+    if (ryFull < 0.42 && rxFull > 0.05) return { zone: 'left leg', zoneKey: 'body:left_leg', anchor: 'left_leg' };
+    return { zone: 'nearby', zoneKey: 'none', anchor: 'custom' };
+  }
+
+  // ------------------------------------------------------------------ Rational Context Filter (Blocks Teapots on Heads!)
+  const RATIONAL_ZONES = {
+    top_head: {
+      allowed: /\b(hat|cap|beanie|fedora|cowboy|sombrero|helmet|crown|tiara|beret|hair|wig|afro|mohawk|headphone|headphones|headband|mask|horn|horns|ear|ears|halo|bow|turban|hood|headgear)\b/i,
+      forbidden: /\b(teapot|kettle|mug|cup|bowl|pot|pan|plate|bottle|jar|vase|chair|table|desk|sofa|bed|lamp|car|truck|plane|bicycle|toilet|shoe|boot|banana|apple|bread|cake|mushroom|bell|ufo|bucket|barrel|spoon|fork|knife|sword)\b/i,
+      fallbackLabel: 'hat', fallbackMat: 'fabric', hintPrompt: 'MUST be headwear/hair/mask (hat, cap, crown, helmet, hair, mask, headphones, horns). NEVER kitchenware like teapot/cup/bowl!'
+    },
+    eyes: {
+      allowed: /\b(glasses|sunglasses|eyeglass|eyeglasses|goggles|spectacles|visor|monocle|eyepatch|mask|eyewear|eyebrow|eyebrows)\b/i,
+      forbidden: /\b(bicycle|bike|dumbbell|barbell|scissors|bowtie|key|car|teapot|mug|cup|phone|hat|cap|helmet|headphones)\b/i,
+      fallbackLabel: 'glasses', fallbackMat: 'brushed_metal', hintPrompt: 'MUST be eyewear/face item (glasses, sunglasses, goggles, visor, mask). NEVER bicycle, barbell, or hat!'
+    },
+    chin: {
+      allowed: /\b(beard|goatee|chinstrap|facial hair|whiskers|scarf|mask|jaw)\b/i,
+      forbidden: /\b(banana|cloud|bush|tree|rock|stone|leaf|boomerang|teapot|cup|hat)\b/i,
+      fallbackLabel: 'beard', fallbackMat: 'hair', hintPrompt: 'MUST be chin/jaw feature (beard, goatee, mask, scarf).'
+    },
+    mustache: {
+      allowed: /\b(mustache|moustache|stache|smile|mouth|lips|mask|pipe|cigar)\b/i,
+      forbidden: /\b(banana|boomerang|crescent|cloud|bird|wings|hat|glasses|teapot)\b/i,
+      fallbackLabel: 'mustache', fallbackMat: 'hair', hintPrompt: 'MUST be upper-lip feature (mustache, smile, pipe, mask).'
+    },
+    torso: {
+      allowed: /\b(shirt|t-shirt|jacket|coat|hoodie|vest|sweater|armor|dress|cape|wings|backpack|tie|scarf|necklace|clothes|outfit|robe|suit)\b/i,
+      forbidden: /\b(teapot|car|chair|table|tree|banana)\b/i,
+      fallbackLabel: 'jacket', fallbackMat: 'fabric', hintPrompt: 'MUST be upper-body clothing/wearable (shirt, jacket, hoodie, armor, cape, wings, backpack).'
+    }
+  };
+
+  function enforceRationalContext(label, anchorZone, base, colorHex) {
+    const rule = RATIONAL_ZONES[anchorZone];
+    if (!rule) return { label, overridden: false };
+    const low = String(label || '').toLowerCase();
+    if (rule.allowed.test(low)) return { label, overridden: false };
+    if (rule.forbidden.test(low) || !low || low === 'sculpted object') {
+      let replacement = rule.fallbackLabel;
+      if (anchorZone === 'eyes' && colorHex && ['#111827', '#1c1917', '#000000'].includes(colorHex.toLowerCase())) replacement = 'sunglasses';
+      if (anchorZone === 'top_head' && base) {
+        const w = base.bbox?.size?.[0] || 0.2, h = base.bbox?.size?.[1] || 0.1;
+        if (w / Math.max(h, 1e-4) > 2.2 && (base.sliceY?.[0]?.w || 0) > 0.7) replacement = 'cap';
+      }
+      return { label: replacement, material: rule.fallbackMat, overridden: true };
+    }
+    return { label, overridden: false };
   }
 
   function getNearbySceneObjects(refWorldCenter, undoList = [], activeRec = null, rawGroup = null) {
@@ -799,32 +687,26 @@
       const center = box.getCenter(new V3()), size = box.getSize(new V3()), dist = center.distanceTo(refWorldCenter);
       if (dist > Math.max(size.length() * 2.2, 1.15)) return;
 
-      const localBox = computeLocalMeshBox(root), pSz = localBox.getSize(new V3()), pCtr = localBox.getCenter(new V3());
+      const regions = FACE_PARENT_RE.test(lbl) ? analyzeCharacterRegions(root) : null;
+      const localBox = regions ? regions.fullBox : computeLocalMeshBox(root);
       const localPt = refWorldCenter.clone().applyMatrix4(root.matrixWorld.clone().invert());
+      const pSz = localBox.getSize(new V3()), pCtr = localBox.getCenter(new V3());
       const rx = (localPt.x - pCtr.x) / Math.max(pSz.x * 0.5, 1e-4);
       const ry = (localPt.y - localBox.min.y) / Math.max(pSz.y, 1e-4);
       const rz = (localPt.z - pCtr.z) / Math.max(pSz.z * 0.5, 1e-4);
 
-      let zone = 'nearby', zoneKey = 'none';
-      if (FACE_PARENT_RE.test(lbl)) {
-        if (ry <= 0.36 && rz >= 0.02) { zone = 'lower-front / chin-jaw area'; zoneKey = 'face:chin'; }
-        else if (ry > 0.30 && ry <= 0.50 && rz >= 0.18 && Math.abs(rx) <= 0.65) { zone = 'upper-lip / mouth / nose area'; zoneKey = 'face:mustache'; }
-        else if (ry >= 0.44 && ry <= 0.78 && rz >= -0.10) { zone = 'eye / brow / bridge area'; zoneKey = 'face:eyes'; }
-        else if (ry >= 0.76) { zone = 'top-of-head / scalp / crown area'; zoneKey = 'face:top_head'; }
-        else if (Math.abs(rx) >= 0.68 && ry >= 0.28 && ry <= 0.74) { zone = 'side-of-head / ear area'; zoneKey = 'face:ears'; }
-        else { zone = 'around face/head'; zoneKey = 'face:near'; }
-      } else if (SURFACE_PARENT_RE.test(lbl)) {
-        if (ry >= 0.78) { zone = 'resting on top surface'; zoneKey = 'surface:top'; }
-      } else {
-        if (ry >= 0.84) { zone = 'on top'; zoneKey = 'obj:top'; }
-        else if (ry <= 0.25) { zone = 'at base/bottom'; zoneKey = 'obj:bottom'; }
-        else if (rz >= 0.40) { zone = 'on front'; zoneKey = 'obj:front'; }
+      let zone = 'nearby', zoneKey = 'none', anchor = 'custom';
+      if (regions) {
+        const zc = classifyZoneOnCharacter(regions, localPt);
+        zone = zc.zone; zoneKey = zc.zoneKey; anchor = zc.anchor;
+      } else if (SURFACE_PARENT_RE.test(lbl) && ry >= 0.78) {
+        zone = 'resting on top surface'; zoneKey = 'surface:top'; anchor = 'surface_top';
       }
 
       out.push({
         idx: out.length, rec: rec || null, root, label: lbl.toLowerCase(),
-        box, localBox, center, size, quat: root.getWorldQuaternion(new THREE.Quaternion()),
-        dist, rx: +rx.toFixed(2), ry: +ry.toFixed(2), rz: +rz.toFixed(2), zone, zoneKey
+        box, localBox, regions, center, size, quat: root.getWorldQuaternion(new THREE.Quaternion()),
+        dist, rx: +rx.toFixed(2), ry: +ry.toFixed(2), rz: +rz.toFixed(2), zone, zoneKey, anchor
       });
     };
 
@@ -839,7 +721,7 @@
       if (e.group === rawGroup) continue;
       addCandidate(e.group, e.name, null);
     }
-    return out.sort((a, b) => a.dist - b.dist).slice(0, 5).map((it, idx) => Object.assign(it, { idx }));
+    return out.sort((a, b) => a.dist - b.dist).slice(0, 4).map((it, idx) => Object.assign(it, { idx }));
   }
 
   const RELATION_RULES = [
@@ -864,65 +746,74 @@
     }
     if (aiRelation && typeof aiRelation.targetIdx === 'number' && nearby[aiRelation.targetIdx]) {
       const anchor = String(aiRelation.anchor || '').toLowerCase();
-      if (['chin', 'mustache', 'eyes', 'top_head', 'front_face', 'ears', 'surface_top'].includes(anchor)) {
-        return { target: nearby[aiRelation.targetIdx], anchor };
-      }
+      if (['chin', 'mustache', 'eyes', 'top_head', 'front_face', 'ears', 'surface_top'].includes(anchor)) return { target: nearby[aiRelation.targetIdx], anchor };
     }
     return null;
   }
 
+  // Exact proportional snapping using headBox / skullW (NEVER full-body armspan!)
   function applyRelationSnap(holder, childLabel, origCenterWorld, origYawQ, nearby, aiRelation) {
     const rel = resolveRelationAnchor(childLabel, nearby, aiRelation);
     if (!rel) return { centerWorld: origCenterWorld, yawQ: origYawQ, snappedTo: null, anchor: null, wearable: false };
 
     const { target, anchor } = rel;
     const pRoot = target.root;
-    const pLocalBox = target.localBox || computeLocalMeshBox(pRoot);
-    const pSz = pLocalBox.getSize(new V3()), pCtr = pLocalBox.getCenter(new V3());
+    const reg = target.regions || (FACE_PARENT_RE.test(target.label) ? analyzeCharacterRegions(pRoot) : null);
 
     holder.updateMatrixWorld(true);
     const cBox = new THREE.Box3().setFromObject(holder), cSz = cBox.getSize(new V3());
-    const localTarget = new V3(pCtr.x, pCtr.y, pCtr.z);
+    const localTarget = new V3();
     let desiredScale = 1.0;
 
-    if (anchor === 'chin') {
-      const idealW = pSz.x * 0.84;
-      if (cSz.x > 1e-4 && (cSz.x < idealW * 0.55 || cSz.x > idealW * 1.55)) desiredScale = clamp(idealW / cSz.x, 0.35, 2.6);
-      localTarget.set(pCtr.x, pLocalBox.min.y + pSz.y * 0.16, pLocalBox.max.z - (cSz.z * desiredScale) * 0.16);
-    } else if (anchor === 'mustache') {
-      const idealW = pSz.x * 0.46;
-      if (cSz.x > 1e-4 && (cSz.x < idealW * 0.55 || cSz.x > idealW * 1.65)) desiredScale = clamp(idealW / cSz.x, 0.35, 2.5);
-      localTarget.set(pCtr.x, pLocalBox.min.y + pSz.y * 0.37, pLocalBox.max.z + (cSz.z * desiredScale) * 0.08);
-    } else if (anchor === 'eyes') {
-      const idealW = pSz.x * 0.96;
-      if (cSz.x > 1e-4 && (cSz.x < idealW * 0.55 || cSz.x > idealW * 1.65)) desiredScale = clamp(idealW / cSz.x, 0.35, 2.6);
-      localTarget.set(pCtr.x, pLocalBox.min.y + pSz.y * 0.58, pLocalBox.max.z - (cSz.z * desiredScale) * 0.24);
-    } else if (anchor === 'top_head') {
-      const isHairOrHelmet = /\b(hair|wig|hairstyle|helmet|afro|mohawk)\b/i.test(childLabel || '');
-      const idealW = pSz.x * (isHairOrHelmet ? 1.08 : 1.04);
-      if (cSz.x > 1e-4 && (cSz.x < idealW * 0.55 || cSz.x > idealW * 1.65)) desiredScale = clamp(idealW / cSz.x, 0.35, 2.5);
-      localTarget.set(pCtr.x, pLocalBox.max.y + (cSz.y * desiredScale) * (isHairOrHelmet ? -0.10 : 0.24), pCtr.z);
-    } else if (anchor === 'ears') {
-      const idealW = pSz.x * 1.08;
-      if (cSz.x > 1e-4 && (cSz.x < idealW * 0.55 || cSz.x > idealW * 1.65)) desiredScale = clamp(idealW / cSz.x, 0.35, 2.5);
-      localTarget.set(pCtr.x, pLocalBox.min.y + pSz.y * 0.50, pCtr.z);
-    } else if (anchor === 'front_face') {
-      localTarget.set(pCtr.x, pLocalBox.min.y + pSz.y * 0.36, pLocalBox.max.z + cSz.z * 0.20);
+    if (reg && ['chin', 'mustache', 'eyes', 'top_head', 'front_face', 'ears'].includes(anchor)) {
+      const hBox = reg.headBox, hSz = reg.headSize, hCtr = reg.headCenter;
+      const skullW = reg.skullW;
+
+      if (anchor === 'eyes') {
+        const idealW = skullW * 1.04;
+        if (cSz.x > 1e-4) desiredScale = clamp(idealW / cSz.x, 0.05, 12.0);
+        localTarget.set(hCtr.x, reg.eyeY, hBox.max.z - (cSz.z * desiredScale) * 0.34);
+      } else if (anchor === 'top_head') {
+        const isHair = /\b(hair|wig|hairstyle|afro|mohawk)\b/i.test(childLabel || '');
+        const idealW = skullW * (isHair ? 1.12 : 1.16);
+        if (cSz.x > 1e-4) desiredScale = clamp(idealW / cSz.x, 0.05, 12.0);
+        const scaledH = cSz.y * desiredScale;
+        const browY = hBox.min.y + hSz.y * 0.77;
+        const finalY = isHair ? (reg.crownY - scaledH * 0.14) : Math.max(browY + scaledH * 0.34, (reg.crownY + 0.004) - scaledH * 0.42);
+        localTarget.set(reg.crownXZ.x, finalY, reg.crownXZ.z);
+      } else if (anchor === 'chin') {
+        const idealW = skullW * 0.90;
+        if (cSz.x > 1e-4) desiredScale = clamp(idealW / cSz.x, 0.05, 12.0);
+        localTarget.set(hCtr.x, reg.chinY, hBox.max.z - (cSz.z * desiredScale) * 0.28);
+      } else if (anchor === 'mustache') {
+        const idealW = skullW * 0.48;
+        if (cSz.x > 1e-4) desiredScale = clamp(idealW / cSz.x, 0.05, 12.0);
+        localTarget.set(hCtr.x, reg.mustacheY, hBox.max.z - (cSz.z * desiredScale) * 0.12);
+      } else if (anchor === 'ears') {
+        const idealW = skullW * 1.12;
+        if (cSz.x > 1e-4) desiredScale = clamp(idealW / cSz.x, 0.05, 12.0);
+        localTarget.set(hCtr.x, hBox.min.y + hSz.y * 0.50, hCtr.z);
+      } else {
+        localTarget.set(hCtr.x, hBox.min.y + hSz.y * 0.40, hBox.max.z + cSz.z * 0.12);
+      }
     } else if (anchor === 'surface_top') {
+      const pLocalBox = target.localBox || computeLocalMeshBox(pRoot), pSz = pLocalBox.getSize(new V3()), pCtr = pLocalBox.getCenter(new V3());
       localTarget.set(pCtr.x, pLocalBox.max.y + cSz.y * 0.50, pCtr.z);
       const userLocal = origCenterWorld.clone().applyMatrix4(pRoot.matrixWorld.clone().invert());
       if (Math.abs(userLocal.x - pCtr.x) < pSz.x * 0.45 && Math.abs(userLocal.z - pCtr.z) < pSz.z * 0.45) {
         localTarget.x = userLocal.x; localTarget.z = userLocal.z;
       }
+    } else {
+      return { centerWorld: origCenterWorld, yawQ: origYawQ, snappedTo: null, anchor: null, wearable: false };
     }
 
-    if (Math.abs(desiredScale - 1.0) > 0.05) holder.scale.multiplyScalar(desiredScale);
+    if (Math.abs(desiredScale - 1.0) > 0.03) holder.scale.multiplyScalar(desiredScale);
     const worldPos = localTarget.applyMatrix4(pRoot.matrixWorld);
     const wearable = ['chin', 'mustache', 'eyes', 'top_head', 'front_face', 'ears'].includes(anchor);
     return { centerWorld: worldPos, yawQ: target.quat.clone(), snappedTo: target.label, anchor, wearable };
   }
 
-  // ------------------------------------------------------------------ AI Core Call & Rich 10-Slice Geometry Descriptor
+  // ------------------------------------------------------------------ AI Call & Fast Geometry Descriptor
   function stripThinking(t) { return String(t || '').replace(/<think>[\s\S]*?<\/think>/gi, '').trim(); }
   function extractJSON(t) {
     const raw = stripThinking(t).replace(/```(?:json)?/gi, '').replace(/```/g, '').trim();
@@ -959,47 +850,31 @@
     if (!APP.ai) throw new Error('APP.ai not loaded');
     const aiCaller = (APP.ai?.isLiveModelSelected?.() && APP.ai?.chatWithBuilder) ? APP.ai.chatWithBuilder : APP.ai.chat;
     const res = await withTimeout(aiCaller.call(APP.ai, {
-      systemPrompt,
-      messages: [{ role: 'user', content: userPrompt }],
-      prompt: userPrompt,
-      imageB64: imageB64 || undefined,
-      maxSteps: 1
-    }), 65000, 'AI timeout');
+      systemPrompt, messages: [{ role: 'user', content: userPrompt }], prompt: userPrompt,
+      imageB64: imageB64 || undefined, maxSteps: 1
+    }), 55000, 'AI timeout');
     if (res && res.ok === false) throw new Error(res.error || 'AI error');
     return String(res?.text || res?.content || '');
   }
 
   function describeGeometry(base, strokes, colorProf, nearby) {
-    const strokeInfo = strokes.map((s, idx) => {
-      const b = new THREE.Box3().setFromPoints(s.pts), sz = b.getSize(new V3());
-      const closed = s.pts[0].distanceTo(s.pts[s.pts.length - 1]) < Math.max(0.06, sz.length() * 0.22);
-      const colTxt = s.colorName ? `${s.colorName}(${s.color})` : (s.color || '');
-      return `#${idx + 1}[${colTxt}]: len=${strokeLen(s).toFixed(2)}m span=[${sz.x.toFixed(2)},${sz.y.toFixed(2)},${sz.z.toFixed(2)}] ${closed ? 'closed' : 'open'}`;
-    }).join('; ');
-
     const nearText = nearby?.length
-      ? nearby.map((n) => `[${n.idx}] "${n.label}" (zone="${n.zone}", rx=${n.rx}, ry=${n.ry}, rz=${n.rz})`).join(' | ')
+      ? nearby.slice(0, 2).map((n) => `[${n.idx}] "${n.label}" (zone="${n.zone}", anchor="${n.anchor}")`).join(' | ')
       : '';
-
     const sy = base.sliceY || [];
     const sliceWidths = sy.map((s) => +s.w.toFixed(2));
-    const sliceDepths = sy.map((s) => +s.d.toFixed(2));
-    const topAvg = sy.length >= 10 ? ((sy[8].w + sy[9].w) * 0.5) : 0.5;
-    const midAvg = sy.length >= 10 ? ((sy[4].w + sy[5].w + sy[6].w + sy[7].w) * 0.25) : 0.5;
-    const botAvg = sy.length >= 10 ? ((sy[0].w + sy[1].w + sy[2].w) / 3) : 0.5;
-    const headVsMid = +(topAvg / Math.max(midAvg, 0.05)).toFixed(2);
-    const upperVsLower = +(((topAvg + midAvg) * 0.5) / Math.max(botAvg, 0.05)).toFixed(2);
-
+    const topAvg = sy.length >= 10 ? ((sy[8].w + sy[9].w) * 0.5) : 0.5, midAvg = sy.length >= 10 ? ((sy[4].w + sy[5].w + sy[6].w + sy[7].w) * 0.25) : 0.5;
     return {
       size_m: r3(base.bbox.size),
       aspect: { w_h: +(base.bbox.size[0] / Math.max(base.bbox.size[1], 1e-4)).toFixed(2), d_h: +(base.bbox.size[2] / Math.max(base.bbox.size[1], 1e-4)).toFixed(2) },
-      sym: { mirrorX: +base.symmetry.mirrorX.toFixed(2), radialY: +base.symmetry.radialY.toFixed(2) },
+      sym: { mirrorX: +base.symmetry.mirrorX.toFixed(2) },
       bend: +(base.pca?.bend?.mag || 0).toFixed(2),
-      sliceWidths, sliceDepths,
-      proportions: `headVsMid=${headVsMid}, upperVsLower=${upperVsLower}`,
+      sliceWidths,
+      headVsMid: +(topAvg / Math.max(midAvg, 0.05)).toFixed(2),
       colorSummary: colorProf?.summary || '',
-      nearText, strokeInfo,
-      asciiFront: base.ascii?.front || '', asciiSide: base.ascii?.side || '', asciiTop: base.ascii?.top || ''
+      nearText,
+      strokesCnt: strokes.length,
+      asciiFront: base.ascii?.front || ''
     };
   }
 
@@ -1037,79 +912,80 @@
   }
 
   const REALISM_RULES = [
-    '- CLEAN, ORGANIZED, PHOTOREALISTIC PROPORTIONS & SILHOUETTES ONLY (NO messy scribbles, NO crude primitive toys, NO single bare spheres/boxes).',
-    '- Orient cleanly with front facing +Z, top facing +Y, and bilateral symmetry centered on X=0.',
-    '- Use `helpers.loft(rings,28,true)` for organic/tapered/anatomical forms, `helpers.shell(outerPts,thick,32)` for hollow cups/bowls/hats/helmets, `helpers.revolve(pts2D,36,0.02)` for turned vessels/fruits, `helpers.sweep(pts3D,rOrFn,28,12)` & `helpers.hairLock(pts,r,curl)` for curved hair locks/frames/handles/branches, `helpers.arch(w,h,t)` for bridges/arches, `helpers.extrude(pts2D,depth,0.006)` for blades/trim, `helpers.roundedBox` for precision hardware.',
-    '- Build 12 to 22 cleanly organized, layered, interlocking sub-parts with realistic recessed seams, collars, rims, rivets/fasteners, and realistic contrast between matte, glossy, metallic, hair/fur, leather, and glass finishes.',
-    '- Use `helpers.pbrMat(kind, hex1, hex2, opts)` with natural realistic colors matching drawn color intent. Kinds: "wood","hair","fur","metal","brushed_metal","chrome","gold","copper","brass","rusted_metal","stone","marble","bone","clay","ceramic","organic","skin","foliage","bark","fabric","leather","glass","crystal","ice","rubber".',
-    '- If building an accessory/wearable (beard, mustache, glasses, hat, hair, clothes), make its back (-Z) gently concave/hollow so it wraps cleanly onto a body/face/head!'
+    '- CLEAN, ORGANIZED, PHOTOREALISTIC PROPORTIONS ONLY (front +Z, top +Y, centered X=0).',
+    '- Use helpers.loft, helpers.shell, helpers.revolve, helpers.sweep, helpers.hairLock, helpers.arch, helpers.extrude, helpers.roundedBox & helpers.pbrMat(kind, hex1, hex2).',
+    '- Build 10–18 clean interlocking sub-parts matching drawn colors. Wearables/clothes: curve/hollow back (-Z) to fit cleanly.'
   ].join('\n');
 
   async function recognizeFast(snap, base, strokes, nearby, colorProf, opts = {}) {
     const d = describeGeometry(base, strokes, colorProf, nearby);
     const training = getTrainingContext();
+    const nearAnchor = nearby?.[0]?.anchor || '';
+    const rationalHint = RATIONAL_ZONES[nearAnchor]?.hintPrompt || '';
+
     const sys = [
-      'You are an intelligent 3D sketch analyzer combining ALL 4 cues: (1) 4-view colored silhouette (FRONT, SIDE, TOP, 3/4) + ASCII, (2) 10-slice vertical proportions & limb ratios, (3) drawn colors by spatial zone (top/middle/bottom), and (4) relation to nearby models.',
-      training ? `Training Rules & Memory (from sculpt_training.txt):\n${training}` : '',
-      opts.catalogHint ? `Available Repository GLB Catalog:\n${opts.catalogHint}` : '',
-      opts.forceCatalogPick
-        ? 'IMPORTANT: Pick the single CLOSEST real GLB filename from the catalog in "catalogMatch" (do not invent non-existent filenames). Set "category" to its folder.'
-        : '',
-      'Reply ONLY with 1 compact JSON line: {"label":"exact noun","details":"observed anatomical/color details","category":"characters|animals|objects|food|art|scenes|other","material":"hair|wood|metal|brushed_metal|chrome|gold|stone|ceramic|organic|skin|foliage|fabric|leather|glass|rubber","color":"#rrggbb","color2":"#rrggbb","keywords":["k1","k2"],"catalogMatch":"","relation":{"targetIdx":0,"anchor":"chin|mustache|eyes|top_head|front_face|ears|surface_top|none"}}'
+      'Fast 3D sketch classifier. Use 4-view colored silhouette, 10-slice widths, colors by zone, and nearby model context.',
+      rationalHint ? `STRICT RATIONAL CONSTRAINT: Drawing is at "${nearAnchor}" of "${nearby[0].label}". ${rationalHint}` : '',
+      training ? `Rules:\n${training}` : '',
+      opts.catalogHint ? `GLB Catalog:\n${opts.catalogHint}` : '',
+      opts.forceCatalogPick ? 'Pick the SINGLE CLOSEST real GLB filename from Catalog in "catalogMatch" (do not invent filenames).' : '',
+      'Reply ONLY 1 JSON line: {"label":"noun","details":"short proportions/colors","category":"characters|animals|objects|food|art|scenes|other","material":"hair|wood|metal|brushed_metal|chrome|gold|stone|ceramic|organic|skin|foliage|fabric|leather|glass|rubber","color":"#rrggbb","color2":"#rrggbb","keywords":["k1"],"catalogMatch":"","relation":{"targetIdx":0,"anchor":"chin|mustache|eyes|top_head|front_face|ears|surface_top|none"}}'
     ].filter(Boolean).join('\n');
 
     const usr = [
-      d.nearText ? `Nearby Models & Zones: ${d.nearText}` : '',
-      d.colorSummary ? `Drawn Colors by Zone: ${d.colorSummary}` : '',
-      `Size=${JSON.stringify(d.size_m)}, wh=${d.aspect.w_h}, dh=${d.aspect.d_h}, symX=${d.sym.mirrorX}, radY=${d.sym.radialY}, bend=${d.bend}`,
-      `Proportions(${d.proportions}) · 10-Slice Widths(bot->top)=${JSON.stringify(d.sliceWidths)} · Depths=${JSON.stringify(d.sliceDepths)}`,
-      `Strokes(${strokes.length}): ${d.strokeInfo}`,
-      `FRONT:\n${d.asciiFront}\nSIDE:\n${d.asciiSide}\nTOP:\n${d.asciiTop}`
+      d.nearText ? `Context: ${d.nearText}` : '',
+      d.colorSummary ? `Colors: ${d.colorSummary}` : '',
+      `wh=${d.aspect.w_h}, dh=${d.aspect.d_h}, symX=${d.sym.mirrorX}, bend=${d.bend}, headVsMid=${d.headVsMid}, slices=${JSON.stringify(d.sliceWidths)}, strokes=${d.strokesCnt}`,
+      `FRONT:\n${d.asciiFront}`
     ].filter(Boolean).join('\n');
 
     const raw = await callAI(sys, usr, snap);
     const parsed = extractJSON(raw) || {};
-    const lbl = String(parsed.label || 'sculpted object').replace(/artifact|sculpture|unknown/gi, '').trim() || 'sculpted object';
+    let lbl = String(parsed.label || 'sculpted object').replace(/artifact|sculpture|unknown/gi, '').trim() || 'sculpted object';
+    let mat = String(parsed.material || 'organic').toLowerCase();
+    let catMatch = String(parsed.catalogMatch || '').trim();
+
+    // Enforce Rational Context Filter (prevents teapots on heads / bicycles on eyes!)
+    const rat = enforceRationalContext(lbl, nearAnchor, base, colorProf?.dominant?.hex);
+    if (rat.overridden) {
+      lbl = rat.label;
+      if (rat.material) mat = rat.material;
+      catMatch = lbl;
+    }
+
     const col1 = opts.customColorPicked ? (colorProf?.dominant?.hex || opts.fallbackHex || '#b89c72') : ('#' + safeColor(parsed.color || parsed.primaryColor, 'b89c72'));
     const col2 = '#' + safeColor(parsed.color2 || parsed.secondaryColor, shade(col1, 0.56));
     const kws = Array.isArray(parsed.keywords) ? parsed.keywords : [lbl];
     return {
-      label: lbl.slice(0, 40),
-      details: String(parsed.details || '').slice(0, 140),
-      category: String(parsed.category || '').toLowerCase(),
-      rawVoice: '',
-      material: String(parsed.material || 'organic').toLowerCase(),
+      label: lbl.slice(0, 40), details: String(parsed.details || '').slice(0, 120),
+      category: String(parsed.category || '').toLowerCase(), rawVoice: '', material: mat,
       c1: new THREE.Color(col1), c2: new THREE.Color(col2),
       keywords: [...new Set([lbl.toLowerCase(), ...kws.map((k) => String(k).toLowerCase().trim()).filter(Boolean)])].slice(0, 8),
-      catalogMatch: String(parsed.catalogMatch || '').trim(),
-      relation: parsed.relation || null
+      catalogMatch: catMatch, relation: parsed.relation || (nearAnchor && nearAnchor !== 'custom' ? { targetIdx: 0, anchor: nearAnchor } : null)
     };
   }
 
   async function recognizeAndBuildOneShot(snap, base, strokes, alive, nearby, colorProf, customColorPicked, fallbackHex) {
     const d = describeGeometry(base, strokes, colorProf, nearby);
     const training = getTrainingContext();
+    const nearAnchor = nearby?.[0]?.anchor || '';
+    const rationalHint = RATIONAL_ZONES[nearAnchor]?.hintPrompt || '';
     const userCol = customColorPicked ? (colorProf?.dominant?.hex || fallbackHex) : null;
 
     const sys = [
-      'You are an ultra-fast 3D visual recognizer AND photorealistic Three.js sculptor (PURE AI MODE — build procedural geometry directly, never spawn external models).',
-      'Combine ALL 4 cues: (1) 4-view colored sketch + ASCII, (2) 10-slice silhouette proportions, (3) drawn colors by zone, and (4) spatial relation to nearby scene models.',
-      training ? `Training Rules & Memory (from sculpt_training.txt):\n${training}` : '',
-      'Output format MUST be EXACTLY:',
-      '1) Line 1: //SPEC:{"label":"exact noun","material":"...","color":"#rrggbb","color2":"#rrggbb","relation":{"targetIdx":0,"anchor":"chin|mustache|eyes|top_head|front_face|ears|surface_top|none"}}',
-      '2) Immediately followed by ```js ... ``` synchronous function body receiving (THREE, ctx, helpers) that builds a CLEAN, ORGANIZED, PHOTOREALISTIC multi-part mesh matching `ctx.size` and ends with `return group;`.',
+      'Fast 3D sketch recognizer + photorealistic Three.js sculptor (PURE AI, no GLB).',
+      rationalHint ? `STRICT RATIONAL CONSTRAINT: Drawing is at "${nearAnchor}" of "${nearby[0].label}". ${rationalHint}` : '',
+      training ? `Rules:\n${training}` : '',
+      'Reply format:\n//SPEC:{"label":"noun","material":"...","color":"#rrggbb","color2":"#rrggbb","relation":{"targetIdx":0,"anchor":"chin|mustache|eyes|top_head|front_face|ears|surface_top|none"}}\n```js\n... (THREE, ctx, helpers) => return group;\n```',
       REALISM_RULES,
-      userCol ? `- Honor user drawn colors (${d.colorSummary}) as primary palette.` : ''
+      userCol ? `- Honor user drawn colors (${d.colorSummary}).` : ''
     ].filter(Boolean).join('\n');
 
     const usr = [
-      'Recognize & build clean realistic 3D mesh.',
-      d.nearText ? `Nearby Models & Zones: ${d.nearText}` : '',
-      d.colorSummary ? `Drawn Colors by Zone: ${d.colorSummary}` : '',
-      `Size=${JSON.stringify(d.size_m)}, wh=${d.aspect.w_h}, dh=${d.aspect.d_h}, symX=${d.sym.mirrorX}, radY=${d.sym.radialY}, bend=${d.bend}`,
-      `Proportions(${d.proportions}) · 10-Slice Widths(bot->top)=${JSON.stringify(d.sliceWidths)}`,
-      `Strokes(${strokes.length}): ${d.strokeInfo}`,
-      `FRONT:\n${d.asciiFront}\nSIDE:\n${d.asciiSide}\nTOP:\n${d.asciiTop}`
+      d.nearText ? `Context: ${d.nearText}` : '',
+      d.colorSummary ? `Colors: ${d.colorSummary}` : '',
+      `Size=${JSON.stringify(d.size_m)}, wh=${d.aspect.w_h}, bend=${d.bend}, headVsMid=${d.headVsMid}, slices=${JSON.stringify(d.sliceWidths)}`,
+      `FRONT:\n${d.asciiFront}`
     ].filter(Boolean).join('\n');
 
     const raw = await callAI(sys, usr, snap);
@@ -1117,24 +993,33 @@
 
     const specLine = raw.match(/\/\/\s*SPEC:\s*(\{[^\n]+\})/i);
     const parsedSpec = specLine ? extractJSON(specLine[1]) : extractJSON(raw);
-    const lbl = String(parsedSpec?.label || 'sculpted object').replace(/artifact|sculpture|unknown/gi, '').trim() || 'sculpted object';
+    let lbl = String(parsedSpec?.label || 'sculpted object').replace(/artifact|sculpture|unknown/gi, '').trim() || 'sculpted object';
+    let mat = String(parsedSpec?.material || (/beard|mustache|hair|fur/i.test(lbl) ? 'hair' : 'organic')).toLowerCase();
+
+    const rat = enforceRationalContext(lbl, nearAnchor, base, colorProf?.dominant?.hex);
+    if (rat.overridden) { lbl = rat.label; if (rat.material) mat = rat.material; }
+
     const col1 = customColorPicked ? (colorProf?.dominant?.hex || fallbackHex) : ('#' + safeColor(parsedSpec?.color, 'b89c72'));
     const col2 = '#' + safeColor(parsedSpec?.color2, shade(col1, 0.56));
     const spec = {
-      label: lbl.slice(0, 40), rawVoice: '',
-      material: String(parsedSpec?.material || (/beard|mustache|hair|fur/i.test(lbl) ? 'hair' : 'organic')).toLowerCase(),
+      label: lbl.slice(0, 40), rawVoice: '', material: mat,
       c1: new THREE.Color(col1), c2: new THREE.Color(col2),
       keywords: [lbl.toLowerCase()],
-      relation: parsedSpec?.relation || null
+      relation: parsedSpec?.relation || (nearAnchor && nearAnchor !== 'custom' ? { targetIdx: 0, anchor: nearAnchor } : null)
     };
 
     let code = extractJSCode(raw);
+    // If rational override flipped e.g. "teapot" -> "hat", rebuild code specifically for the rational item!
+    if (rat.overridden) {
+      const rebuilt = await buildRealisticAI3D(spec, base, snap, alive, strokes, colorProf, nearby, { customColorPicked, fallbackHex });
+      if (rebuilt) return { obj: rebuilt, spec };
+    }
+
     const helpers = reconHelpers();
     const ctx = {
       size: r3(base.bbox.size), slicesY: base.sliceY, label: spec.label, material: spec.material,
       colors: colorProf?.palette?.length ? colorProf.palette.map((p) => p.hex) : ['#' + spec.c1.getHexString(), '#' + spec.c2.getHexString()],
-      colorProfile: colorProf?.palette || [],
-      nearby: nearby?.map((n) => ({ label: n.label, zone: n.zone, size: [n.size.x, n.size.y, n.size.z] })) || []
+      colorProfile: colorProf?.palette || [], nearby: nearby?.map((n) => ({ label: n.label, zone: n.zone })) || []
     };
 
     for (let attempt = 0; attempt < 2; attempt++) {
@@ -1146,17 +1031,15 @@
         if (finalizeGeneratedObj(obj, spec) === 0) throw new Error('0 meshes');
         trainShapeSignature(spec, base, strokes, colorProf, nearby?.[0]);
         saveLearnedBlueprint(spec.label, spec.material, code, false);
-        recordLesson('RECOGNITION', `${spec.label} | mat=${spec.material} | col=${colorProf?.dominant?.name || ''} | zone=${nearby?.[0]?.zoneKey || 'none'}`);
+        recordLesson('RECOGNITION', `${spec.label} | mat=${spec.material} | zone=${nearby?.[0]?.zoneKey || 'none'}`);
         return { obj, spec };
       } catch (err) {
         recordLesson('MISTAKE', `For "${spec.label}": ${err.message}`);
         if (attempt === 0 && alive()) {
-          code = extractJSCode(await callAI('Fix this Three.js JS body. Return ONLY ```js ... ``` ending with `return group;`.', `Error: "${err.message}"\nCode:\n\`\`\`js\n${code}\n\`\`\``, undefined));
+          code = extractJSCode(await callAI('Fix Three.js JS body. Return ONLY ```js ... ``` ending with `return group;`.', `Error: "${err.message}"\nCode:\n\`\`\`js\n${code}\n\`\`\``, undefined));
         } else {
           const g = new THREE.BufferGeometry();
-          g.setAttribute('position', new THREE.BufferAttribute(base.positions, 3));
-          g.setAttribute('normal', new THREE.BufferAttribute(base.normals, 3));
-          g.setAttribute('uv', new THREE.BufferAttribute(base.uvs, 2));
+          g.setAttribute('position', new THREE.BufferAttribute(base.positions, 3)); g.setAttribute('normal', new THREE.BufferAttribute(base.normals, 3)); g.setAttribute('uv', new THREE.BufferAttribute(base.uvs, 2));
           if (base.indices) g.setIndex(new THREE.BufferAttribute(base.indices, 1));
           const fg = new THREE.Group(); fg.add(new THREE.Mesh(g, makeDetailedPBRMaterial(spec.material, spec.c1, spec.c2)));
           return { obj: fg, spec };
@@ -1169,12 +1052,11 @@
   async function buildRealisticAI3D(spec, base, snap, alive, strokes, colorProf, nearby, opts = {}) {
     const cachedBp = !opts.extraContext ? getLearnedBlueprint(spec.label) : null;
     const helpers = reconHelpers();
-    const targetSize = opts.targetSize || (base ? r3(base.bbox.size) : [0.25, 0.25, 0.25]);
+    const targetSize = opts.targetSize || (base ? r3(base.bbox.size) : [0.22, 0.22, 0.22]);
     const ctx = {
       size: targetSize, slicesY: base?.sliceY || [], label: spec.label, material: spec.material,
       colors: colorProf?.palette?.length ? colorProf.palette.map((p) => p.hex) : ['#' + spec.c1.getHexString(), '#' + spec.c2.getHexString()],
-      colorProfile: colorProf?.palette || [],
-      nearby: nearby?.map((n) => ({ label: n.label, zone: n.zone, size: [n.size.x, n.size.y, n.size.z] })) || []
+      colorProfile: colorProf?.palette || [], nearby: nearby?.map((n) => ({ label: n.label, zone: n.zone })) || []
     };
 
     if (cachedBp && cachedBp.code && cachedBp.verified && !opts.customColorPicked) {
@@ -1187,21 +1069,16 @@
       } catch (_) {}
     }
 
-    const userCol = opts.customColorPicked ? (colorProf?.dominant?.hex || opts.fallbackHex) : null;
     const training = getTrainingContext();
-    const relHint = opts.extraContext || (nearby?.[0] ? `Context: Placed at "${nearby[0].zone}" of "${nearby[0].label}". Ensure clean fit & front facing +Z.` : '');
+    const relHint = opts.extraContext || (nearby?.[0] ? `Context: Placed at "${nearby[0].zone}" of "${nearby[0].label}".` : '');
     const sys = [
-      'You are an expert photorealistic Three.js 3D artist.',
-      `Write ONLY a synchronous JS function body inside \`\`\`js ... \`\`\` receiving (THREE, ctx, helpers) that builds a CLEAN, ORGANIZED, PHOTOREALISTIC multi-part "${spec.label}"${spec.rawVoice ? ` ("${spec.rawVoice}")` : ''} and MUST \`return group;\`.`,
-      relHint,
-      training ? `Training Rules & Memory:\n${training}` : '',
-      REALISM_RULES,
-      userCol ? `- Honor user drawn colors (${colorProf?.summary || userCol}) for realistic finishes.` : '',
-      '- Match local dimensions `ctx.size` = ' + JSON.stringify(targetSize) + '. End with `return group;`.'
+      'Photorealistic Three.js 3D artist.',
+      `Write ONLY \`\`\`js ... \`\`\` receiving (THREE, ctx, helpers) building multi-part "${spec.label}" and ending with \`return group;\`.`,
+      relHint, training ? `Rules:\n${training}` : '', REALISM_RULES,
+      `- Match ctx.size = ${JSON.stringify(targetSize)}.`
     ].filter(Boolean).join('\n');
 
-    const usr = `Build clean, organized photorealistic "${spec.label}" (${spec.material}), palette=${JSON.stringify(ctx.colors)}, size=${JSON.stringify(targetSize)}. Return ONLY \`\`\`js ... \`\`\`.`;
-
+    const usr = `Build "${spec.label}" (${spec.material}), palette=${JSON.stringify(ctx.colors)}, size=${JSON.stringify(targetSize)}.`;
     let code = extractJSCode(await callAI(sys, usr, snap));
     for (let attempt = 0; attempt < 2; attempt++) {
       if (!alive()) return null;
@@ -1212,20 +1089,13 @@
         if (finalizeGeneratedObj(obj, spec) === 0) throw new Error('0 meshes');
         if (strokes && base) trainShapeSignature(spec, base, strokes, colorProf, nearby?.[0]);
         if (!opts.extraContext) saveLearnedBlueprint(spec.label, spec.material, code, false);
-        recordLesson('RECOGNITION', `${spec.label} | mat=${spec.material} | col=${colorProf?.dominant?.name || ''}`);
         return obj;
       } catch (err) {
-        recordLesson('MISTAKE', `For "${spec.label}": ${err.message}`);
-        if (attempt === 0 && alive()) {
-          code = extractJSCode(await callAI('Fix this Three.js JS body. Return ONLY ```js ... ``` ending with `return group;`.', `Error: "${err.message}"\nCode:\n\`\`\`js\n${code}\n\`\`\``, undefined));
-        } else if (base) {
-          const g = new THREE.BufferGeometry();
-          g.setAttribute('position', new THREE.BufferAttribute(base.positions, 3));
-          g.setAttribute('normal', new THREE.BufferAttribute(base.normals, 3));
-          g.setAttribute('uv', new THREE.BufferAttribute(base.uvs, 2));
+        if (attempt === 0 && alive()) code = extractJSCode(await callAI('Fix Three.js JS body. Return ONLY ```js ... ``` ending with `return group;`.', `Error: "${err.message}"\nCode:\n\`\`\`js\n${code}\n\`\`\``, undefined));
+        else if (base) {
+          const g = new THREE.BufferGeometry(); g.setAttribute('position', new THREE.BufferAttribute(base.positions, 3)); g.setAttribute('normal', new THREE.BufferAttribute(base.normals, 3)); g.setAttribute('uv', new THREE.BufferAttribute(base.uvs, 2));
           if (base.indices) g.setIndex(new THREE.BufferAttribute(base.indices, 1));
-          const fg = new THREE.Group(); fg.add(new THREE.Mesh(g, makeDetailedPBRMaterial(spec.material, spec.c1, spec.c2)));
-          return fg;
+          const fg = new THREE.Group(); fg.add(new THREE.Mesh(g, makeDetailedPBRMaterial(spec.material, spec.c1, spec.c2))); return fg;
         }
       }
     }
@@ -1238,132 +1108,69 @@
     const box = new THREE.Box3().setFromObject(pre), sz = box.getSize(new V3());
     pre.position.copy(box.getCenter(new V3())).negate();
     const bs = base.bbox.size;
-    const rx = bs[0] / Math.max(sz.x, 1e-4), ry = bs[1] / Math.max(sz.y, 1e-4), rz = bs[2] / Math.max(sz.z, 1e-4);
-    const su = Math.cbrt(rx * ry * rz);
+    const rx = bs[0] / Math.max(sz.x, 1e-4), ry = bs[1] / Math.max(sz.y, 1e-4), rz = bs[2] / Math.max(sz.z, 1e-4), su = Math.cbrt(rx * ry * rz);
     scaler.scale.set(su * clamp(rx / su, 0.85, 1.16), su * clamp(ry / su, 0.85, 1.16), su * clamp(rz / su, 0.85, 1.16));
-    holder.updateMatrixWorld(true);
-    scaler.position.sub(new THREE.Box3().setFromObject(holder).getCenter(new V3()));
+    holder.updateMatrixWorld(true); scaler.position.sub(new THREE.Box3().setFromObject(holder).getCenter(new V3()));
     return holder;
   }
 
-  // ------------------------------------------------------------------ EN / Arabic / Algerian Darja Intent Parsing
+  // ------------------------------------------------------------------ Intent Parsing (EN / AR / Darja)
   const AR_NOUN_MAP = {
-    'موزة': 'banana', 'موز': 'banana', 'بنان': 'banana', 'بنانة': 'banana',
-    'تفاحة': 'apple', 'تفاح': 'apple', 'برتقالة': 'orange', 'شينة': 'orange',
-    'سيارة': 'sports car', 'طوموبيل': 'sports car', 'طونوبيل': 'sports car', 'لوطو': 'sports car', 'عربة': 'car',
-    'شخص': 'human figure', 'انسان': 'human figure', 'إنسان': 'human figure', 'بنادم': 'human figure', 'راجل': 'man', 'رجل': 'man', 'طفل': 'boy', 'مرا': 'woman', 'امرأة': 'woman',
-    'وجه': 'face', 'راس': 'head', 'رأس': 'head', 'نظارات': 'glasses', 'نظارة': 'glasses', 'نواضر': 'glasses', 'قبعة': 'hat', 'طربوش': 'hat', 'كاسكيطة': 'cap',
-    'لحية': 'beard', 'شارب': 'mustache', 'موسطاش': 'mustache', 'شعر': 'hair', 'خوذة': 'helmet',
-    'سيف': 'medieval sword', 'خنجر': 'dagger', 'سكين': 'knife', 'موس': 'knife',
-    'كاس': 'ceramic cup', 'كأس': 'ceramic cup', 'كوب': 'coffee mug', 'طاسة': 'cup', 'فنجان': 'coffee mug',
-    'كرسي': 'wooden chair', 'طاولة': 'wooden table', 'طبلة': 'table', 'مكتب': 'desk',
-    'شجرة': 'tree', 'نخلة': 'palm tree', 'وردة': 'rose flower', 'زهرة': 'flower', 'نوارة': 'flower',
-    'قط': 'cat', 'قطة': 'cat', 'قطوس': 'cat', 'مش': 'cat', 'مشة': 'cat',
-    'كلب': 'dog', 'جروا': 'dog', 'حصان': 'horse', 'عود': 'horse',
-    'بيت': 'house', 'دار': 'house', 'منزل': 'house',
-    'قرعة': 'glass bottle', 'قارورة': 'glass bottle', 'زجاجة': 'glass bottle',
-    'سمكة': 'fish', 'حوت': 'fish', 'حوتة': 'fish',
-    'طائرة': 'airplane', 'طيارة': 'airplane', 'صاروخ': 'space rocket', 'فوزي': 'rocket',
-    'مسدس': 'pistol', 'روبوت': 'robot', 'الي': 'robot',
-    'تاج': 'royal crown', 'درع': 'medieval shield', 'مطرقة': 'hammer', 'فاس': 'axe', 'فأس': 'axe',
-    'فطر': 'mushroom', 'مصباح': 'desk lamp', 'لامبا': 'lamp',
-    'هاتف': 'smartphone', 'تلفون': 'smartphone', 'بورتابل': 'smartphone',
-    'قيتار': 'acoustic guitar', 'جيتار': 'acoustic guitar', 'جمجمة': 'skull', 'قلب': 'heart', 'نجمة': 'star',
-    'حذاء': 'sneaker shoe', 'صباط': 'shoe', 'سبادري': 'sneaker shoe',
-    'دراجة': 'bicycle', 'بسكليت': 'bicycle', 'فيلو': 'bicycle', 'تنين': 'dragon',
-    'سروال': 'pants', 'بنطلون': 'pants', 'قميص': 'shirt', 'تريكو': 'shirt', 'جاكيت': 'jacket', 'فيستة': 'jacket',
-    'فضائي': 'alien', 'غوريلا': 'gorilla'
+    'موزة': 'banana', 'موز': 'banana', 'بنان': 'banana', 'بنانة': 'banana', 'تفاحة': 'apple', 'تفاح': 'apple', 'برتقالة': 'orange', 'شينة': 'orange',
+    'سيارة': 'sports car', 'طوموبيل': 'sports car', 'لوطو': 'sports car', 'شخص': 'human figure', 'انسان': 'human figure', 'راجل': 'man', 'رجل': 'man', 'طفل': 'boy', 'مرا': 'woman',
+    'وجه': 'face', 'راس': 'head', 'نظارات': 'glasses', 'نواضر': 'glasses', 'قبعة': 'hat', 'طربوش': 'hat', 'كاسكيطة': 'cap',
+    'لحية': 'beard', 'شارب': 'mustache', 'موسطاش': 'mustache', 'شعر': 'hair', 'خوذة': 'helmet', 'سيف': 'medieval sword', 'سكين': 'knife', 'موس': 'knife',
+    'كاس': 'ceramic cup', 'كوب': 'coffee mug', 'كرسي': 'wooden chair', 'طاولة': 'wooden table', 'شجرة': 'tree', 'وردة': 'rose flower',
+    'قط': 'cat', 'قطوس': 'cat', 'كلب': 'dog', 'حصان': 'horse', 'بيت': 'house', 'دار': 'house', 'قرعة': 'glass bottle', 'سمكة': 'fish', 'حوتة': 'fish',
+    'طائرة': 'airplane', 'صاروخ': 'space rocket', 'روبوت': 'robot', 'تاج': 'royal crown', 'درع': 'medieval shield', 'مطرقة': 'hammer', 'فاس': 'axe',
+    'هاتف': 'smartphone', 'قيتار': 'acoustic guitar', 'قلب': 'heart', 'نجمة': 'star', 'حذاء': 'sneaker shoe', 'دراجة': 'bicycle', 'تنين': 'dragon',
+    'سروال': 'pants', 'قميص': 'shirt', 'جاكيت': 'jacket', 'فضائي': 'alien', 'غوريلا': 'gorilla'
   };
-  const MAT_GUESS = {
-    hair: ['beard', 'mustache', 'moustache', 'hair', 'wig', 'fur'],
-    wood: ['chair', 'table', 'desk', 'bench', 'wood', 'stick', 'bat', 'guitar'],
-    brushed_metal: ['sword', 'knife', 'car', 'phone', 'rocket', 'plane', 'airplane', 'robot', 'pistol', 'bicycle', 'crown', 'shield', 'hammer', 'axe', 'glasses', 'helmet'],
-    stone: ['rock', 'stone', 'statue', 'skull'],
-    ceramic: ['cup', 'mug', 'vase', 'bowl', 'pot', 'lamp'],
-    glass: ['glass', 'bottle', 'window', 'sunglasses'],
-    fabric: ['shirt', 'pants', 'jacket', 'hat', 'bag', 'pillow', 'shoe', 'cap', 'scarf', 'clothes'],
-    organic: ['person', 'face', 'head', 'man', 'guy', 'woman', 'girl', 'human', 'alien', 'gorilla', 'banana', 'apple', 'orange', 'tree', 'plant', 'fish', 'dog', 'cat', 'horse', 'flower', 'mushroom', 'dragon']
-  };
-  const COL_GUESS = {
-    beard: '#1c1917', mustache: '#1c1917', hair: '#292524',
-    banana: '#dfc148', apple: '#9e2a2b', orange: '#d96b27', person: '#cfa182', face: '#cfa182', head: '#cfa182',
-    glasses: '#1e293b', tree: '#3b6e35', car: '#9b2226', fish: '#4b8fb3', cup: '#d8dde2', mug: '#d8dde2',
-    sword: '#aeb8c4', knife: '#cbd5e1', cat: '#b8834a', dog: '#8c6239', gorilla: '#292524', alien: '#4ade80',
-    crown: '#cfa844', heart: '#9e2a2b', flower: '#c45c85', robot: '#7f8c9a'
-  };
+  const MAT_GUESS = { hair: ['beard', 'mustache', 'hair', 'wig', 'fur'], wood: ['chair', 'table', 'desk', 'wood', 'guitar'], brushed_metal: ['sword', 'knife', 'car', 'rocket', 'plane', 'robot', 'crown', 'shield', 'hammer', 'axe', 'glasses', 'helmet'], stone: ['rock', 'stone', 'statue', 'skull'], ceramic: ['cup', 'mug', 'vase', 'bowl', 'lamp'], glass: ['glass', 'bottle', 'sunglasses'], fabric: ['shirt', 'pants', 'jacket', 'hat', 'cap', 'shoe', 'scarf', 'clothes'], organic: ['person', 'face', 'head', 'man', 'guy', 'woman', 'girl', 'alien', 'gorilla', 'banana', 'apple', 'orange', 'tree', 'fish', 'dog', 'cat', 'horse', 'flower'] };
+  const COL_GUESS = { beard: '#1c1917', mustache: '#1c1917', hair: '#292524', banana: '#dfc148', apple: '#9e2a2b', orange: '#d96b27', person: '#cfa182', glasses: '#1e293b', tree: '#3b6e35', car: '#9b2226', mug: '#d8dde2', knife: '#cbd5e1', gorilla: '#292524', alien: '#4ade80', crown: '#cfa844' };
   const normalizeAr = (s) => String(s || '').toLowerCase().replace(/[\u064B-\u065F\u0670]/g, '').replace(/[أإآ]/g, 'ا').replace(/ة/g, 'ه').replace(/ى/g, 'ي');
 
   function parseHint(text) {
-    let raw = String(text || '').trim();
-    if (!raw) return null;
+    let raw = String(text || '').trim(); if (!raw) return null;
     if (/[\u0600-\u06FF]/.test(raw)) {
       let s = normalizeAr(raw).replace(/[^\u0600-\u06FFa-z0-9\s]/g, ' ').replace(/\s+/g, ' ').trim();
-      const arPrefixes = [
-        /^(يا جيني |جيني |راني رايح نرسم|راني باغي نرسم|راني حاب نرسم|راني نرسم في|راني نرسم|باغي نرسم|حاب نرسم|راح نرسم|غادي نرسم|سارسم|ارسم|نرسم|ندير|نخدم|اريد رسم|هيا نرسم|بغيت نرسم|حبيت نرسم|لون|نلون|عدل|كبر|طول)\s+/,
-        /^(هذا|هذه|هاذي|هاذا|واحد|وحدة|تاع|في|لي)\s+/
-      ];
-      let changed = true;
-      while (changed) { changed = false; for (const re of arPrefixes) { const n = s.replace(re, ''); if (n !== s) { s = n; changed = true; } } }
+      const arPre = [/^(يا جيني |جيني |راني رايح نرسم|راني باغي نرسم|راني حاب نرسم|راني نرسم|باغي نرسم|حاب نرسم|راح نرسم|ارسم|نرسم|لون|نلون|عدل|كبر|طول)\s+/, /^(هذا|هذه|واحد|وحدة)\s+/];
+      let ch = true; while (ch) { ch = false; for (const re of arPre) { const n = s.replace(re, ''); if (n !== s) { s = n; ch = true; } } }
       s = s.replace(/^ال(?=\S{2,})/, '').trim();
-      const words = s.split(' ').filter(Boolean).slice(0, 4);
-      if (!words.length) return null;
+      const words = s.split(' ').filter(Boolean).slice(0, 4); if (!words.length) return null;
       let mappedEn = '';
-      for (const w of words) {
-        const wNoAl = w.replace(/^ال/, '');
-        if (AR_NOUN_MAP[w]) { mappedEn = AR_NOUN_MAP[w]; break; }
-        if (AR_NOUN_MAP[wNoAl]) { mappedEn = AR_NOUN_MAP[wNoAl]; break; }
-        for (const [k, v] of Object.entries(AR_NOUN_MAP)) if (normalizeAr(k) === w || normalizeAr(k) === wNoAl) { mappedEn = v; break; }
-        if (mappedEn) break;
-      }
-      const label = mappedEn || words.join(' ');
-      if (mappedEn) recordLesson('VOCAB', `${raw} -> ${mappedEn}`);
-      return { label, keywords: [label, words.join(' ')], text: raw, rawVoice: raw };
+      for (const w of words) { const wn = w.replace(/^ال/, ''); if (AR_NOUN_MAP[w]) { mappedEn = AR_NOUN_MAP[w]; break; } if (AR_NOUN_MAP[wn]) { mappedEn = AR_NOUN_MAP[wn]; break; } }
+      return { label: mappedEn || words.join(' '), keywords: [mappedEn || words.join(' '), words.join(' ')], text: raw, rawVoice: raw };
     }
     let s = raw.toLowerCase().replace(/[\u2019]/g, "'").replace(/[^a-z0-9' ]+/g, ' ').replace(/\s+/g, ' ').trim();
-    const pre = [
-      /^(hey geeny |geeny |ok |okay )/,
-      /^i'?m going to (draw|sketch|make|create|sculpt|paint|color|edit)\s+/,
-      /^i'?m (drawing|sketching|making|creating|sculpting|painting|coloring|editing)\s+/,
-      /^i (am|will|want to|wanna|gonna|'ll)( be)?( going to | gonna )?(draw|sketch|make|create|sculpt|paint|color|edit)\s+/,
-      /^(let'?s|please|now|try to|can i)\s+(draw|sketch|sculpt|paint|color|edit)\s+/,
-      /^(draw|sketch|sculpt|paint|color)\s+/,
-      /^(it is|it's|this is|that is|that's|a sculpture of|make my drawing)\s+/,
-      /^(a|an|the|some)\s+/
-    ];
-    let changed = true;
-    while (changed) { changed = false; for (const re of pre) { const n = s.replace(re, ''); if (n !== s) { s = n; changed = true; } } }
+    const pre = [/^(hey geeny |geeny |ok |okay )/, /^i'?m going to (draw|sketch|make|create|sculpt|paint|color|edit)\s+/, /^i'?m (drawing|sketching|making|creating|sculpting|painting|coloring|editing)\s+/, /^i (am|will|want to|wanna|gonna|'ll)( be)?( going to | gonna )?(draw|sketch|make|create|sculpt|paint|color|edit)\s+/, /^(let'?s|please|now|try to|can i)\s+(draw|sketch|sculpt|paint|color|edit)\s+/, /^(draw|sketch|sculpt|paint|color)\s+/, /^(it is|it's|this is|that is|that's)\s+/, /^(a|an|the|some)\s+/];
+    let ch = true; while (ch) { ch = false; for (const re of pre) { const n = s.replace(re, ''); if (n !== s) { s = n; ch = true; } } }
     s = s.replace(/\s+(please|now|thanks|in 3d|for me)$/g, '').trim();
-    const words = s.split(' ').filter(Boolean).slice(0, 5);
-    if (!words.length) return null;
-    const label = words.join(' '), head = words[words.length - 1];
-    const sing = head.length > 3 && head.endsWith('s') && !head.endsWith('ss') ? head.slice(0, -1) : head;
+    const words = s.split(' ').filter(Boolean).slice(0, 5); if (!words.length) return null;
+    const label = words.join(' '), head = words[words.length - 1], sing = head.length > 3 && head.endsWith('s') && !head.endsWith('ss') ? head.slice(0, -1) : head;
     return { label, keywords: [...new Set([label, head, sing])], text: raw, rawVoice: raw };
   }
 
   function specFromHint(h, colorProf, customColorPicked, fallbackHex) {
-    const kws = h.keywords;
-    const mat = Object.keys(MAT_GUESS).find((k) => MAT_GUESS[k].some((x) => kws.some((w) => w.includes(x)))) || 'organic';
+    const kws = h.keywords, mat = Object.keys(MAT_GUESS).find((k) => MAT_GUESS[k].some((x) => kws.some((w) => w.includes(x)))) || 'organic';
     const guessedHex = kws.map((x) => Object.entries(COL_GUESS).find(([k]) => x.includes(k))?.[1]).find(Boolean) || fallbackHex || '#b89c72';
     const hex = customColorPicked ? (colorProf?.dominant?.hex || fallbackHex || guessedHex) : guessedHex;
     return { label: h.label, rawVoice: h.rawVoice || h.text, material: mat, c1: new THREE.Color(hex), c2: new THREE.Color(shade(hex, 0.56)), keywords: kws };
   }
 
-  // ------------------------------------------------------------------ Pure AI Mode Manifest (NEVER Spawns GLB!)
-  async function manifestAI({ strokes, base, hint, snap, yawQ, nearby, colorProf, customColorPicked, activeColor, alive, onStatus, finishWithRelationAndMorph }) {
+  async function manifestAI({ strokes, base, hint, snap, nearby, colorProf, customColorPicked, activeColor, alive, onStatus, finishWithRelationAndMorph }) {
     const fallbackHex = activeColor?.hex || '#b89c72';
     const memMatch = !hint ? matchLearnedShape(base, strokes, colorProf, nearby?.[0], customColorPicked, fallbackHex) : null;
-
     if (hint || memMatch) {
       const spec = hint ? specFromHint(hint, colorProf, customColorPicked, fallbackHex) : memMatch;
-      if (memMatch) toast(`⚡ Learned Recall: "${spec.label}"`, 1700);
+      if (memMatch) toast(`⚡ Learned Recall: "${spec.label}"`, 1600);
       onStatus && onStatus(`AI sculpting "${spec.label}"…`, 'busy');
       const builtObj = await buildRealisticAI3D(spec, base, snap, alive, strokes, colorProf, nearby, { customColorPicked, fallbackHex });
       if (!alive()) return;
       if (builtObj) await finishWithRelationAndMorph(conformAndFitAI(builtObj, base), spec);
       return;
     }
-
-    onStatus && onStatus('AI analyzing + sculpting…', 'busy');
+    onStatus && onStatus('AI sculpting…', 'busy');
     const oneShot = await recognizeAndBuildOneShot(snap, base, strokes, alive, nearby, colorProf, customColorPicked, fallbackHex);
     if (!alive()) return;
     if (oneShot?.obj) {
@@ -1373,22 +1180,18 @@
   }
 
   APP.sculptAIMode = {
-    extractColorProfile, extractShapeFeatures,
-    getTrainingContext, hydrateTraining, recordLesson,
-    trainShapeSignature, matchLearnedShape, saveLearnedBlueprint, getLearnedBlueprint,
-    verifyLearnedRecord, penalizeLearnedLabel,
+    extractColorProfile, extractShapeFeatures, getTrainingContext, hydrateTraining, recordLesson,
+    trainShapeSignature, matchLearnedShape, saveLearnedBlueprint, getLearnedBlueprint, verifyLearnedRecord, penalizeLearnedLabel,
     render3Views, renderObjectViews,
     bakePBRTextures, makeDetailedPBRMaterial, reconHelpers, finalizeGeneratedObj, execGeneratedJS,
-    computeLocalMeshBox, getNearbySceneObjects, applyRelationSnap,
+    computeLocalMeshBox, analyzeCharacterRegions, classifyZoneOnCharacter, enforceRationalContext, RATIONAL_ZONES,
+    getNearbySceneObjects, applyRelationSnap,
     stripThinking, extractJSON, extractJSCode, callAI, describeGeometry,
     recognizeFast, recognizeAndBuildOneShot, buildRealisticAI3D, conformAndFitAI,
     parseHint, specFromHint, manifestAI,
     getStats: () => ({ sigs: learnedSigs.length, blueprints: blueprintCache.size })
   };
 
-  APP._sculptAIModeCleanup = () => {
-    pbrCanvasCache.clear();
-    APP.sculptAIMode = null;
-  };
+  APP._sculptAIModeCleanup = () => { pbrCanvasCache.clear(); APP.sculptAIMode = null; };
 })();
 @end
