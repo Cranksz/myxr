@@ -1,12 +1,10 @@
 # ======================================================================
-# generating_brush.txt — Intelligent GLB Catalog & Aligned Spawn Brush (v3)
+# generating_brush.txt — Intelligent GLB Catalog & Aligned Spawn Brush (v4)
 #   - Scans ALL folders inside assets/glb/ (animals, art, characters,
 #     food, objects, scenes, etc.) + assets/ + APP.importedGLBs
-#   - Supports files >1MB on private repos via Git Blobs API (sha) +
-#     signed download_url + public raw.githubusercontent.com
-#   - Uses sclupt_training.txt / sculpt_training.txt + 10-slice profile
-#     + color zones + forced AI catalog matching (JSON + plain text)
-#   - Clear diagnostic toasts so you always know what matched or failed
+#   - Multi-fallback GLB loader (raw URL, Git Blobs 100MB, Contents API, ./)
+#   - Crash-safe SkinnedMesh cloning & InterleavedBuffer-safe bounds/PCA
+#   - Uses sculpt_training.txt / sclupt_training.txt + forced catalog match
 # ======================================================================
 
 @ability: sculpt_generating_brush_core
@@ -28,7 +26,7 @@
     .replace(/[^a-z0-9]+/g, ' ')
     .trim();
 
-  const GLB_INDEX_CACHE_KEY = 'APP_CACHE_GLB_INDEX_V3';
+  const GLB_INDEX_CACHE_KEY = 'APP_CACHE_GLB_INDEX_V4';
   const COMMON_SUBFOLDERS = [
     'animals', 'art', 'characters', 'food', 'objects', 'scenes',
     'vehicles', 'weapons', 'furniture', 'nature', 'plants', 'tools',
@@ -91,17 +89,10 @@
     const existing = map.get(key);
     if (!existing) {
       map.set(key, {
-        name,
-        cleanName: clean,
-        tokens: clean.split(' ').filter(Boolean),
-        path: pathStr || url,
-        category: cat,
-        url,
-        sha: sha || '',
-        repoMeta: repoMeta || null
+        name, cleanName: clean, tokens: clean.split(' ').filter(Boolean),
+        path: pathStr || url, category: cat, url, sha: sha || '', repoMeta: repoMeta || null
       });
     } else {
-      // Upgrade with signed download_url or git blob sha if previously missing
       if (url && url.includes('token=')) existing.url = url;
       if (sha && !existing.sha) existing.sha = sha;
       if (repoMeta && !existing.repoMeta) existing.repoMeta = repoMeta;
@@ -140,22 +131,17 @@
       }
       if (subDirs.length) await Promise.all(subDirs.map((sd) => scanContentsDir(r, branch, sd, headers, map, depth + 1)));
       return true;
-    } catch (_) {
-      return false;
-    }
+    } catch (_) { return false; }
   }
 
   async function collectGLBs(force = false) {
     const r = inferRepoInfo();
     const repoSig = r ? `${r.owner}/${r.name}:${r.branch}:${!!r.pat}` : 'norepo';
     const now = Date.now();
-
     if (!force && glbIndexPromise && glbEntries.length > 0 && repoSig === lastRepoSig && (now - lastScanAt) < 120000) {
       return glbIndexPromise;
     }
-
-    lastRepoSig = repoSig;
-    lastScanAt = now;
+    lastRepoSig = repoSig; lastScanAt = now;
 
     glbIndexPromise = (async () => {
       const map = new Map();
@@ -177,8 +163,7 @@
             if (tr.ok) {
               const j = await tr.json();
               if (Array.isArray(j.tree)) {
-                treeOk = true;
-                branch = brTry;
+                treeOk = true; branch = brTry;
                 for (const it of j.tree) {
                   if (it.type === 'blob' && /\.(glb|gltf)$/i.test(it.path)) {
                     const fname = it.path.split('/').pop();
@@ -192,7 +177,6 @@
           } catch (_) {}
         }
 
-        // For private repos (or if git/trees failed/was empty), also fetch signed download_urls via Contents API
         if (!treeOk || map.size === 0 || r.pat) {
           const okGlb = await scanContentsDir(r, branch, 'assets/glb', headers, map, 0);
           if (!okGlb) await scanContentsDir(r, branch, 'assets', headers, map, 0);
@@ -202,9 +186,10 @@
       if (map.size > 0) {
         glbEntries = Array.from(map.values());
         try {
+          // Strip temporary ?token= before saving to localStorage so cached entries don't expire!
           localStorage.setItem(GLB_INDEX_CACHE_KEY, JSON.stringify({
             repoSig, ts: now,
-            entries: glbEntries.map((e) => ({ name: e.name, path: e.path, url: e.url, category: e.category, sha: e.sha }))
+            entries: glbEntries.map((e) => ({ name: e.name, path: e.path, url: String(e.url || '').split('?')[0], category: e.category, sha: e.sha }))
           }));
         } catch (_) {}
       } else {
@@ -236,9 +221,7 @@
       if (!byCat[e.category]) byCat[e.category] = [];
       byCat[e.category].push(e.name.replace(/\.(glb|gltf)$/i, ''));
     }
-    return Object.entries(byCat)
-      .map(([cat, arr]) => `${cat}: [${arr.join(', ')}]`)
-      .join(' | ');
+    return Object.entries(byCat).map(([cat, arr]) => `${cat}: [${arr.join(', ')}]`).join(' | ');
   }
 
   function editDistance(a, b) {
@@ -257,8 +240,7 @@
   function expandKeywords(keywords) {
     const out = new Set();
     for (const raw of keywords || []) {
-      const k = normName(raw);
-      if (!k) continue;
+      const k = normName(raw); if (!k) continue;
       out.add(k);
       k.split(' ').forEach((w) => {
         if (!w) return;
@@ -325,13 +307,10 @@
         const hit = matchLocalCatalog(list, [m], m, '');
         if (hit) return hit;
       }
-      // Plain-text fallback: scan AI text directly for any catalog filename
       const rawLow = String(raw || '').toLowerCase();
       const sorted = [...list].sort((a, b) => b.cleanName.length - a.cleanName.length);
       for (const e of sorted) {
-        if (rawLow.includes(e.name.toLowerCase()) || new RegExp(`\\b${e.cleanName}\\b`, 'i').test(rawLow)) {
-          return e;
-        }
+        if (rawLow.includes(e.name.toLowerCase()) || new RegExp(`\\b${e.cleanName}\\b`, 'i').test(rawLow)) return e;
       }
     } catch (_) {}
     return null;
@@ -359,8 +338,12 @@
   }
 
   function cloneGLBScene(src) {
-    if (THREE.SkeletonUtils?.clone) return THREE.SkeletonUtils.clone(src);
-    if (APP.SkeletonUtils?.clone) return APP.SkeletonUtils.clone(src);
+    if (THREE.SkeletonUtils?.clone) {
+      try { return THREE.SkeletonUtils.clone(src); } catch (_) {}
+    }
+    if (APP.SkeletonUtils?.clone) {
+      try { return APP.SkeletonUtils.clone(src); } catch (_) {}
+    }
     let hasSkinned = false;
     src.traverse((n) => { if (n.isSkinnedMesh) hasSkinned = true; });
     if (!hasSkinned) return src.clone(true);
@@ -369,82 +352,113 @@
     clone.traverse((n) => { if (n.isBone) dstBones.set(n.name + ':' + (n.parent?.name || ''), n); });
     clone.traverse((n) => {
       if (n.isSkinnedMesh && n.skeleton) {
-        const bones = n.skeleton.bones.map((b) => dstBones.get(b.name + ':' + (b.parent?.name || '')) || b);
-        n.bind(new THREE.Skeleton(bones, n.skeleton.boneInverses), n.bindMatrix);
+        try {
+          const bones = n.skeleton.bones.map((b) => (b ? (dstBones.get(b.name + ':' + (b.parent?.name || '')) || b) : null)).filter(Boolean);
+          if (bones.length === n.skeleton.bones.length) {
+            n.bind(new THREE.Skeleton(bones, n.skeleton.boneInverses.map((m) => m.clone())), n.bindMatrix.clone());
+          }
+        } catch (_) {}
       }
     });
     return clone;
   }
 
-  async function resolveLoadableUrl(entryOrUrl) {
-    const entry = typeof entryOrUrl === 'string' ? { url: entryOrUrl } : entryOrUrl;
-    if (!entry.repoMeta?.pat) return entry.url;
-
-    // 1. If we already have a signed download_url from Contents API, prefer it!
-    if (entry.url && entry.url.includes('token=')) return entry.url;
-
-    const r = entry.repoMeta;
-    // 2. For private repos & files > 1MB, GitHub Blobs API supports up to 100 MB!
-    if (entry.sha) {
-      try {
-        const blobApi = `https://api.github.com/repos/${r.owner}/${r.name}/git/blobs/${entry.sha}`;
-        const res = await fetch(blobApi, { headers: { Authorization: 'Bearer ' + r.pat, Accept: 'application/vnd.github.raw' } });
-        if (res.ok) {
-          const bUrl = URL.createObjectURL(await res.blob());
-          createdBlobUrls.push(bUrl);
-          return bUrl;
-        }
-      } catch (_) {}
-    }
-    // 3. Fallback to Contents API for small files
-    if (entry.path && !entry.path.startsWith('http')) {
-      try {
-        const apiUrl = `https://api.github.com/repos/${r.owner}/${r.name}/contents/${encodePath(entry.path)}?ref=${encodeURIComponent(r.branch || 'main')}`;
-        const res = await fetch(apiUrl, { headers: { Authorization: 'Bearer ' + r.pat, Accept: 'application/vnd.github.raw' } });
-        if (res.ok) {
-          const bUrl = URL.createObjectURL(await res.blob());
-          createdBlobUrls.push(bUrl);
-          return bUrl;
-        }
-      } catch (_) {}
-    }
-    return entry.url;
+  function loadViaGLTFLoader(url) {
+    return new Promise((res, rej) => {
+      APP.gltfLoader.load(
+        url,
+        (g) => {
+          const scene = g?.scene || g?.scenes?.[0];
+          if (!scene) rej(new Error('Empty GLTF scene'));
+          else res({ scene, animations: g.animations || [] });
+        },
+        undefined,
+        (err) => rej(err instanceof Error ? err : new Error(String(err?.message || err || 'GLTFLoader failed')))
+      );
+    });
   }
 
-  function loadGLB(entryOrUrl) {
-    const key = typeof entryOrUrl === 'string' ? entryOrUrl : (entryOrUrl.path || entryOrUrl.url);
+  async function loadGLB(entryOrUrl) {
+    const entry = typeof entryOrUrl === 'string' ? { url: entryOrUrl } : entryOrUrl;
+    const key = entry.path || entry.url;
     if (!glbCache.has(key)) {
       glbCache.set(key, (async () => {
-        const resolvedUrl = await resolveLoadableUrl(entryOrUrl);
-        return await new Promise((res, rej) => {
-          APP.gltfLoader.load(
-            resolvedUrl,
-            (g) => res({ scene: g.scene || g.scenes[0], animations: g.animations || [] }),
-            undefined,
-            (err) => {
-              const entry = typeof entryOrUrl === 'object' ? entryOrUrl : null;
-              if (entry?.path && !entry.path.startsWith('./') && !entry.path.startsWith('http')) {
-                APP.gltfLoader.load('./' + entry.path, (g2) => res({ scene: g2.scene || g2.scenes[0], animations: g2.animations || [] }), undefined, () => rej(err));
-              } else rej(err);
-            }
-          );
-        });
+        const candidates = [];
+        const r = entry.repoMeta || inferRepoInfo();
+
+        // 1. Direct URL (signed download_url or public raw URL or relative URL)
+        if (entry.url && (!r?.pat || entry.url.includes('token='))) candidates.push(entry.url);
+
+        // 2. Private repo GitHub Blobs API (up to 100 MB) -> Blob URL
+        if (r?.pat && entry.sha) {
+          candidates.push(async () => {
+            const res = await fetch(`https://api.github.com/repos/${r.owner}/${r.name}/git/blobs/${entry.sha}`, {
+              headers: { Authorization: 'Bearer ' + r.pat, Accept: 'application/vnd.github.raw' }
+            });
+            if (!res.ok) throw new Error(`Blob HTTP ${res.status}`);
+            const bUrl = URL.createObjectURL(await res.blob());
+            createdBlobUrls.push(bUrl);
+            return bUrl;
+          });
+        }
+
+        // 3. Private repo Contents API -> Blob URL
+        if (r?.pat && entry.path && !entry.path.startsWith('http')) {
+          candidates.push(async () => {
+            const res = await fetch(`https://api.github.com/repos/${r.owner}/${r.name}/contents/${encodePath(entry.path)}?ref=${encodeURIComponent(r.branch || 'main')}`, {
+              headers: { Authorization: 'Bearer ' + r.pat, Accept: 'application/vnd.github.raw' }
+            });
+            if (!res.ok) throw new Error(`Contents HTTP ${res.status}`);
+            const bUrl = URL.createObjectURL(await res.blob());
+            createdBlobUrls.push(bUrl);
+            return bUrl;
+          });
+        }
+
+        // 4. Raw GitHub URL & relative ./path fallbacks
+        if (r?.owner && r?.name && entry.path && !entry.path.startsWith('http')) {
+          candidates.push(`https://raw.githubusercontent.com/${r.owner}/${r.name}/${encodeURIComponent(r.branch || 'main')}/${encodePath(entry.path)}`);
+        }
+        if (entry.path && !entry.path.startsWith('http')) {
+          candidates.push(entry.path.startsWith('./') ? entry.path : ('./' + entry.path));
+        }
+
+        let lastErr = new Error('No valid URL');
+        for (const cand of candidates) {
+          try {
+            const urlToLoad = typeof cand === 'function' ? await cand() : cand;
+            if (!urlToLoad) continue;
+            return await loadViaGLTFLoader(urlToLoad);
+          } catch (e) { lastErr = e; }
+        }
+        throw lastErr;
       })().catch((e) => { glbCache.delete(key); throw e; }));
     }
     return glbCache.get(key).then((g) => ({ model: cloneGLBScene(g.scene), animations: g.animations }));
   }
 
-  // ------------------------------------------------------------------ Tight Bounds + PCA + Bend Alignment
+  // ------------------------------------------------------------------ Safe SkinnedMesh & Interleaved Bounds + PCA
+  function safeReadVertex(mesh, posAttr, idx, out) {
+    if (mesh.isSkinnedMesh && typeof mesh.getVertexPosition === 'function' && !mesh.userData._skipSkinEval) {
+      try {
+        mesh.getVertexPosition(idx, out);
+        if (Number.isFinite(out.x) && Number.isFinite(out.y) && Number.isFinite(out.z)) return out;
+      } catch (_) {
+        mesh.userData._skipSkinEval = true;
+      }
+    }
+    return out.fromBufferAttribute(posAttr, idx);
+  }
+
   function computeTightMeshBounds(rootObj) {
     rootObj.updateMatrixWorld(true);
-    rootObj.traverse((m) => { if (m.isSkinnedMesh) m.skeleton?.update?.(); });
+    rootObj.traverse((m) => { if (m.isSkinnedMesh) { try { m.skeleton?.update?.(); } catch (_) {} } });
     const box = new THREE.Box3(), vTmp = new V3();
     rootObj.traverse((m) => {
       if (!m.isMesh || !m.geometry?.attributes?.position) return;
       const pos = m.geometry.attributes.position, step = Math.max(1, Math.floor(pos.count / 600));
       for (let i = 0; i < pos.count; i += step) {
-        if (m.isSkinnedMesh && typeof m.getVertexPosition === 'function') m.getVertexPosition(i, vTmp);
-        else vTmp.fromBufferAttribute(pos, i);
+        safeReadVertex(m, pos, i, vTmp);
         vTmp.applyMatrix4(m.matrixWorld);
         if (Number.isFinite(vTmp.x) && Number.isFinite(vTmp.y) && Number.isFinite(vTmp.z)) box.expandByPoint(vTmp);
       }
@@ -472,14 +486,12 @@
 
   function computeMeshPCA(rootObj) {
     rootObj.updateMatrixWorld(true);
-    rootObj.traverse((m) => { if (m.isSkinnedMesh) m.skeleton?.update?.(); });
     const pts = [], vTmp = new V3();
     rootObj.traverse((m) => {
       if (!m.isMesh || !m.geometry?.attributes?.position) return;
       const pos = m.geometry.attributes.position, step = Math.max(1, Math.floor(pos.count / 450));
       for (let i = 0; i < pos.count; i += step) {
-        if (m.isSkinnedMesh && typeof m.getVertexPosition === 'function') m.getVertexPosition(i, vTmp);
-        else vTmp.fromBufferAttribute(pos, i);
+        safeReadVertex(m, pos, i, vTmp);
         vTmp.applyMatrix4(m.matrixWorld);
         if (Number.isFinite(vTmp.x) && Number.isFinite(vTmp.y) && Number.isFinite(vTmp.z)) pts.push(vTmp.x, vTmp.y, vTmp.z);
       }
@@ -635,13 +647,14 @@
         spec.label = normName(hit.name) || spec.label;
         return { holder, spec, animations: loaded.animations || [], glbHit: hit };
       } catch (e) {
-        console.warn('[generating_brush] GLB load failed:', hit.path, e);
-        toast(`GLB load error (${hit.name}): ${e?.message || e}`, 3600);
-        return { abortedByError: true };
+        const msg = `GLB load error (${hit.name}): ${e?.message || e}`;
+        console.error('[generating_brush]', hit.path, e);
+        toast(msg, 4200);
+        return { abortedByError: true, errorMsg: msg };
       }
     }
 
-    toast(`No GLB matched "${spec.label}" (${list.length} GLBs indexed) — AI fallback`, 3000);
+    toast(`No GLB matched "${spec.label}" (${list.length} GLBs) — AI fallback`, 3000);
     return null;
   }
 
