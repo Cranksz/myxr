@@ -1,9 +1,10 @@
 # ======================================================================
-# editing_brush.txt — GLB-First Visual Model Editor (v5)
+# editing_brush.txt — GLB-First Visual Model Editor (v5.1)
 #   - Strictly spawns closest logical GLB (narrow semantic families:
 #     helmet->cap OK, backpack->wings NEVER!)
 #   - Immune to fake/collider/transparent/T-pose geometry
-#   - Combines Drawing Position + Rational Logic + 4-View Visual Pre-Test
+#   - Drawing Position + Rational Logic + 0ms Geometric Fit + 1-Pass
+#     Timeout-Safe Visual Pre-Test
 #   - Added/cloned parts are separated into independent movable entities;
 #     size/curve/retexture edits modify the target GLB directly
 #   - Active Generating-Style VFX + Textured ON/OFF Switch
@@ -11,7 +12,7 @@
 
 @ability: sculpt_editing_brush_core
 @autorun
-@desc: GLB-first Editing Brush with visual pre-verification, drawing+rational alignment, separated movable parts, VFX, and Textured switch.
+@desc: GLB-first Editing Brush with timeout-safe visual pre-verification, drawing+rational alignment, separated movable parts, VFX, and Textured switch.
 @match: editing brush core | glb editing brush
 @code:
 (function () {
@@ -28,6 +29,14 @@
   let texturedMode = false;
   try { texturedMode = localStorage.getItem(TEXTURED_STORE_KEY) === '1'; } catch (_) {}
 
+  function withTimeout(promise, ms, fallback = null) {
+    let timer = null;
+    return Promise.race([
+      Promise.resolve(promise).finally(() => { if (timer) clearTimeout(timer); }),
+      new Promise((res) => { timer = setTimeout(() => res(fallback), ms); })
+    ]);
+  }
+
   function disposeObj(o) {
     if (!o) return;
     o.traverse && o.traverse((n) => {
@@ -38,16 +47,15 @@
 
   function isRealVisibleMesh(m, stopAt = null) {
     if (!m || !m.isMesh || !m.geometry?.attributes?.position || m.geometry.attributes.position.count < 3) return false;
-    if (/collider|hitbox|proxy|bounds|helper|gizmo|debug|shadow_plane|workfloor|outline/i.test(m.name || '')) return false;
-    let cur = m;
-    while (cur) {
+    if (/collider|hitbox|proxy|bounds|helper|gizmo|debug|shadow_plane|workfloor|outline|active_vfx/i.test(m.name || '')) return false;
+    let cur = m, depth = 0;
+    while (cur && depth++ < 32) {
       if (cur.visible === false) return false;
       if (cur === stopAt) break;
       cur = cur.parent;
     }
     const mats = Array.isArray(m.material) ? m.material : [m.material];
-    const hasOpaqueOrVisible = mats.some((mt) => !mt || (mt.visible !== false && !(mt.transparent && mt.opacity <= 0.02)));
-    return hasOpaqueOrVisible;
+    return mats.some((mt) => !mt || (mt.visible !== false && !(mt.transparent && mt.opacity <= 0.02)));
   }
 
   function yawQuatFromDirs(fromDir, toDir) {
@@ -149,8 +157,8 @@
   }
 
   function findSceneRoot(obj) {
-    let cur = obj;
-    while (cur && cur.parent) cur = cur.parent;
+    let cur = obj, depth = 0;
+    while (cur && cur.parent && depth++ < 32) cur = cur.parent;
     return cur || APP.scene || null;
   }
 
@@ -159,24 +167,24 @@
     const span = target?.drawSizeWorld?.length() || 0.3;
     const radius = clamp(Math.max(span * 0.65, 0.16), 0.15, 0.72);
     const scene = findSceneRoot(target?.root);
-    try { APP.sculptVFX?.startScan?.(center, radius); APP.sculptVFX?.startBusy?.(center, radius); APP.sculptVFX?.spawnEffectBurst?.(center, radius * 0.8, 0x38bdf8); } catch (_) {}
+    try { APP.sculptVFX?.spawnEffectBurst?.(center, radius * 0.75, 0x38bdf8); } catch (_) {}
     if (!scene) return () => {};
 
     const vfxGrp = new THREE.Group();
     vfxGrp.name = 'sculpt_editing_active_vfx';
     vfxGrp.position.copy(center);
-    const ringGeo = new THREE.TorusGeometry(radius, Math.max(0.004, radius * 0.025), 8, 44);
+    const ringGeo = new THREE.TorusGeometry(radius, Math.max(0.004, radius * 0.025), 8, 36);
     const ringMat1 = new THREE.MeshBasicMaterial({ color: 0x38bdf8, transparent: true, opacity: 0.78, blending: THREE.AdditiveBlending, depthWrite: false });
     const ringMat2 = new THREE.MeshBasicMaterial({ color: 0x818cf8, transparent: true, opacity: 0.65, blending: THREE.AdditiveBlending, depthWrite: false });
     const ring1 = new THREE.Mesh(ringGeo, ringMat1), ring2 = new THREE.Mesh(ringGeo, ringMat2);
     ring1.rotation.x = Math.PI * 0.35; ring2.rotation.y = Math.PI * 0.4;
 
-    const scanGeo = new THREE.RingGeometry(radius * 0.88, radius * 1.02, 40);
+    const scanGeo = new THREE.RingGeometry(radius * 0.88, radius * 1.02, 36);
     const scanMat = new THREE.MeshBasicMaterial({ color: 0x22d3ee, side: THREE.DoubleSide, transparent: true, opacity: 0.55, blending: THREE.AdditiveBlending, depthWrite: false });
     const scanMesh = new THREE.Mesh(scanGeo, scanMat);
     scanMesh.rotation.x = -Math.PI * 0.5;
 
-    const pCount = 26, pPos = new Float32Array(pCount * 3), pPhase = new Float32Array(pCount);
+    const pCount = 24, pPos = new Float32Array(pCount * 3), pPhase = new Float32Array(pCount);
     for (let i = 0; i < pCount; i++) {
       pPhase[i] = Math.random();
       const ang = (i / pCount) * Math.PI * 2, rr = radius * (0.55 + Math.random() * 0.55);
@@ -190,24 +198,25 @@
     vfxGrp.add(ring1, ring2, scanMesh, particles);
     scene.add(vfxGrp);
 
-    let stopped = false, rafId = 0, lastT = performance.now(), elapsed = 0, lastPulse = 0;
+    let stopped = false, rafId = 0, lastT = performance.now(), elapsed = 0;
     const tick = (now) => {
       if (stopped || (typeof alive === 'function' && !alive())) { cleanup(); return; }
-      const dt = Math.min(0.05, (now - lastT) * 0.001); lastT = now; elapsed += dt;
-      ring1.rotation.z += dt * 2.6; ring1.rotation.x = Math.PI * 0.35 + Math.sin(elapsed * 2.2) * 0.3;
-      ring2.rotation.x -= dt * 2.1; ring2.rotation.z = Math.cos(elapsed * 1.9) * 0.5;
-      const scanPhase = Math.sin(elapsed * 3.4);
-      scanMesh.position.y = scanPhase * radius * 0.65;
-      scanMesh.scale.setScalar(0.88 + 0.18 * Math.cos(elapsed * 4.5));
-      scanMat.opacity = 0.38 + 0.32 * (1 - Math.abs(scanPhase));
-      const attr = pGeo.attributes.position;
-      for (let i = 0; i < pCount; i++) {
-        pPhase[i] = (pPhase[i] + dt * 0.85) % 1;
-        const ang = elapsed * 2.2 + i * 0.9, rr = radius * (0.45 + 0.55 * Math.sin(pPhase[i] * Math.PI));
-        attr.setXYZ(i, Math.cos(ang) * rr, (pPhase[i] - 0.5) * radius * 1.8, Math.sin(ang) * rr);
-      }
-      attr.needsUpdate = true;
-      if (elapsed - lastPulse > 0.55) { lastPulse = elapsed; try { APP.sculptVFX?.spawnEffectBurst?.(center, radius * 0.55, 0x38bdf8); } catch (_) {} }
+      try {
+        const dt = Math.min(0.05, (now - lastT) * 0.001); lastT = now; elapsed += dt;
+        ring1.rotation.z += dt * 2.6; ring1.rotation.x = Math.PI * 0.35 + Math.sin(elapsed * 2.2) * 0.3;
+        ring2.rotation.x -= dt * 2.1; ring2.rotation.z = Math.cos(elapsed * 1.9) * 0.5;
+        const scanPhase = Math.sin(elapsed * 3.4);
+        scanMesh.position.y = scanPhase * radius * 0.65;
+        scanMesh.scale.setScalar(0.88 + 0.18 * Math.cos(elapsed * 4.5));
+        scanMat.opacity = 0.38 + 0.32 * (1 - Math.abs(scanPhase));
+        const attr = pGeo.attributes.position;
+        for (let i = 0; i < pCount; i++) {
+          pPhase[i] = (pPhase[i] + dt * 0.85) % 1;
+          const ang = elapsed * 2.2 + i * 0.9, rr = radius * (0.45 + 0.55 * Math.sin(pPhase[i] * Math.PI));
+          attr.setXYZ(i, Math.cos(ang) * rr, (pPhase[i] - 0.5) * radius * 1.8, Math.sin(ang) * rr);
+        }
+        attr.needsUpdate = true;
+      } catch (_) {}
       rafId = requestAnimationFrame(tick);
     };
     rafId = requestAnimationFrame(tick);
@@ -216,7 +225,6 @@
       if (stopped) return;
       stopped = true;
       if (rafId) cancelAnimationFrame(rafId);
-      try { APP.sculptVFX?.stopScan?.(); APP.sculptVFX?.stopBusy?.(); } catch (_) {}
       if (vfxGrp.parent) vfxGrp.parent.remove(vfxGrp);
       ringGeo.dispose(); ringMat1.dispose(); ringMat2.dispose();
       scanGeo.dispose(); scanMat.dispose();
@@ -266,8 +274,10 @@
     root.traverse((m) => {
       if (!isRealVisibleMesh(m, root)) return;
       if (m.isSkinnedMesh) { try { m.skeleton?.update?.(); } catch (_) {} }
-      const pos = m.geometry.attributes.position, step = Math.max(1, Math.floor(pos.count / 350));
-      for (let i = 0; i < pos.count; i += step) {
+      const pos = m.geometry.attributes.position, count = pos.count || 0;
+      if (count <= 0) return;
+      const step = Math.max(1, Math.floor(count / 240));
+      for (let i = 0; i < count; i += step) {
         safeReadVert(m, pos, i, vTmp).applyMatrix4(m.matrixWorld).applyMatrix4(invRoot);
         if (Number.isFinite(vTmp.x) && Number.isFinite(vTmp.y) && Number.isFinite(vTmp.z)) box.expandByPoint(vTmp);
       }
@@ -296,9 +306,11 @@
       let minSurfDist = Infinity;
       cand.root.traverse((m) => {
         if (!isRealVisibleMesh(m, cand.root)) return;
-        const pos = m.geometry.attributes.position, step = Math.max(1, Math.floor(pos.count / 90));
+        const pos = m.geometry.attributes.position, count = pos.count || 0;
+        if (count <= 0) return;
+        const step = Math.max(1, Math.floor(count / 80));
         subBox.makeEmpty();
-        for (let i = 0; i < pos.count; i += step) {
+        for (let i = 0; i < count; i += step) {
           safeReadVert(m, pos, i, vTmp).applyMatrix4(m.matrixWorld);
           if (!Number.isFinite(vTmp.x)) continue;
           subBox.expandByPoint(vTmp);
@@ -353,14 +365,17 @@
     const meshes = [], bones = [], seenBones = new Set(), vTmp = new V3();
     root.traverse((n) => {
       if (isRealVisibleMesh(n, root)) {
-        const b = new THREE.Box3(), pos = n.geometry.attributes.position, step = Math.max(1, Math.floor(pos.count / 110));
-        for (let i = 0; i < pos.count; i += step) {
-          safeReadVert(n, pos, i, vTmp).applyMatrix4(n.matrixWorld).applyMatrix4(invRoot);
-          if (Number.isFinite(vTmp.x)) b.expandByPoint(vTmp);
-        }
-        if (!b.isEmpty()) {
-          b.clampPoint(target.localDrawCenter, vTmp);
-          meshes.push({ mesh: n, name: n.name || n.userData?._sculptEditPart || 'mesh_' + meshes.length, box: b, center: b.getCenter(new V3()), size: b.getSize(new V3()), dist: target.localDrawCenter.distanceTo(vTmp), vertCount: pos.count });
+        const b = new THREE.Box3(), pos = n.geometry.attributes.position, count = pos.count || 0;
+        if (count > 0) {
+          const step = Math.max(1, Math.floor(count / 100));
+          for (let i = 0; i < count; i += step) {
+            safeReadVert(n, pos, i, vTmp).applyMatrix4(n.matrixWorld).applyMatrix4(invRoot);
+            if (Number.isFinite(vTmp.x)) b.expandByPoint(vTmp);
+          }
+          if (!b.isEmpty()) {
+            b.clampPoint(target.localDrawCenter, vTmp);
+            meshes.push({ mesh: n, name: n.name || n.userData?._sculptEditPart || 'mesh_' + meshes.length, box: b, center: b.getCenter(new V3()), size: b.getSize(new V3()), dist: target.localDrawCenter.distanceTo(vTmp), vertCount: count });
+          }
         }
       }
       if (n.isBone && !seenBones.has(n)) {
@@ -397,17 +412,26 @@
     return bones[0].bone;
   }
 
-  function sampleAllVisibleVerticesLocal(target, maxPerMesh = 420) {
-    const root = target.root; root.updateMatrixWorld(true);
-    const invRoot = root.matrixWorld.clone().invert(), pts = [], vTmp = new V3();
-    root.traverse((m) => {
-      if (!isRealVisibleMesh(m, root)) return;
-      const pos = m.geometry.attributes.position, step = Math.max(1, Math.floor(pos.count / maxPerMesh));
-      for (let i = 0; i < pos.count; i += step) {
+  function sampleAllVisibleVerticesLocal(rootObj, maxTotal = 1400) {
+    rootObj.updateMatrixWorld(true);
+    const invRoot = rootObj.matrixWorld.clone().invert(), meshes = [];
+    let totalVerts = 0;
+    rootObj.traverse((m) => {
+      if (!isRealVisibleMesh(m, rootObj)) return;
+      const c = m.geometry.attributes.position.count || 0;
+      if (c > 0) { meshes.push(m); totalVerts += c; }
+    });
+    if (!meshes.length || totalVerts === 0) return [];
+    const pts = [], vTmp = new V3();
+    for (const m of meshes) {
+      const pos = m.geometry.attributes.position, count = pos.count || 0;
+      const quota = Math.max(Math.min(16, count), Math.round((count / totalVerts) * maxTotal));
+      const step = Math.max(1, Math.floor(count / quota));
+      for (let i = 0; i < count; i += step) {
         safeReadVert(m, pos, i, vTmp).applyMatrix4(m.matrixWorld).applyMatrix4(invRoot);
         if (Number.isFinite(vTmp.x) && Number.isFinite(vTmp.y) && Number.isFinite(vTmp.z)) pts.push(vTmp.clone());
       }
-    });
+    }
     return pts;
   }
 
@@ -421,10 +445,9 @@
 
   function analyzeTrueCharacterRegions(target, parts, modelFrontHint = 'unknown') {
     const H = Math.max(0.05, target.size.y);
-    const allPts = sampleAllVisibleVerticesLocal(target, 420);
+    const allPts = sampleAllVisibleVerticesLocal(target.root, 1400);
     const baseReg = target.regions || APP.sculptAIMode?.analyzeCharacterRegions?.(target.root);
 
-    // 1. Character forward & left vectors
     let charForward = null;
     const pairSearch = [
       [/left.*eye|l_eye/i, /right.*eye|r_eye/i],
@@ -454,7 +477,6 @@
     if (!charForward) charForward = new V3(0, 0, 1);
     const charLeft = new V3().crossVectors(UP, charForward).normalize();
 
-    // 2. Determine full-body vs bust, and isolate STRICT head vertices (NEVER hardcode 0.22m!)
     const isFullBodyRig = parts.bones.some((b) => /hips|pelvis|leg|thigh|foot|calf|shin|knee/i.test(b.name));
     const isBust = !isFullBodyRig && (H < target.size.x * 1.65);
     const headBoneInfo = parts.bones.find((b) => /^head$|cranium|skull/i.test(b.name)) || parts.bones.find((b) => /head/i.test(b.name));
@@ -469,14 +491,11 @@
       headVerts = allPts.filter((p) => p.y >= neckY && p.y <= maxVertY + 0.001 && Math.hypot(p.x - hPos.x, p.z - hPos.z) <= maxRadialXZ);
     }
     if (headVerts.length < 14 && allPts.length) {
-      // Unrigged fallback: top 16% of height for full body (or top 55% for bust), clustered horizontally around upper median!
       const yCut = target.localBox.min.y + H * (isBust ? 0.42 : 0.82);
       const topPts = allPts.filter((p) => p.y >= yCut);
       if (topPts.length >= 10) {
-        const xs = topPts.map((p) => p.x).sort((a, b) => a - b);
-        const zs = topPts.map((p) => p.z).sort((a, b) => a - b);
-        const medX = xs[Math.floor(xs.length / 2)], medZ = zs[Math.floor(zs.length / 2)];
-        const maxR = H * (isBust ? 0.45 : 0.15);
+        const xs = topPts.map((p) => p.x).sort((a, b) => a - b), zs = topPts.map((p) => p.z).sort((a, b) => a - b);
+        const medX = xs[Math.floor(xs.length / 2)], medZ = zs[Math.floor(zs.length / 2)], maxR = H * (isBust ? 0.45 : 0.15);
         headVerts = topPts.filter((p) => Math.hypot(p.x - medX, p.z - medZ) <= maxR);
       }
     }
@@ -487,23 +506,16 @@
     else headBox.copy(target.localBox);
 
     const headSize = headBox.getSize(new V3()), headCenter = headBox.getCenter(new V3());
-
-    // Measure skull width/depth using 4%-96% percentiles to ignore single stray hair/ear spikes
     const wVals = [], dVals = [], eyeWVals = [];
-    const eyeYEst = headBox.min.y + headSize.y * 0.55;
+    const eyeYEst = headBox.min.y + headSize.y * 0.55, crownCutY = headBox.min.y + headSize.y * 0.72;
     let crownSumX = 0, crownSumZ = 0, crownCnt = 0, crownMaxY = -Infinity;
-    const crownCutY = headBox.min.y + headSize.y * 0.72;
 
     const measurePts = headVerts.length >= 10 ? headVerts : [headBox.min, headBox.max];
     for (const p of measurePts) {
-      const rel = p.clone().sub(headCenter);
-      const wP = rel.dot(charLeft), dP = rel.dot(charForward);
+      const rel = p.clone().sub(headCenter), wP = rel.dot(charLeft), dP = rel.dot(charForward);
       wVals.push(wP); dVals.push(dP);
       if (Math.abs(p.y - eyeYEst) <= headSize.y * 0.12) eyeWVals.push(wP);
-      if (p.y >= crownCutY) {
-        crownSumX += p.x; crownSumZ += p.z; crownCnt++;
-        if (p.y > crownMaxY) crownMaxY = p.y;
-      }
+      if (p.y >= crownCutY) { crownSumX += p.x; crownSumZ += p.z; crownCnt++; if (p.y > crownMaxY) crownMaxY = p.y; }
     }
 
     const wSpan = measurePts.length >= 10 ? percentileSpan(wVals, 0.04, 0.96) : { span: headSize.x };
@@ -517,7 +529,6 @@
     const crownY = Number.isFinite(crownMaxY) ? crownMaxY : headBox.max.y;
     const crownXZ = crownCnt >= 4 ? new V3(crownSumX / crownCnt, crownY, crownSumZ / crownCnt) : new V3(headCenter.x, crownY, headCenter.z);
 
-    // 3. Isolate Torso bounds cleanly (y in [0.42*H .. 0.80*H] near horizontal torso median)
     const torsoPts = allPts.filter((p) => {
       const ry = (p.y - target.localBox.min.y) / H;
       return ry >= 0.42 && ry <= 0.80 && Math.hypot(p.x - target.center.x, p.z - target.center.z) <= H * 0.24;
@@ -528,7 +539,7 @@
     else torsoBox.copy(target.localBox);
 
     return {
-      fullBox: target.localBox, headBox, headSize, headCenter,
+      allPts, headVerts, fullBox: target.localBox, headBox, headSize, headCenter,
       skullW, eyeW, skullD, crownY, crownXZ, frontOffset,
       eyeY: eyeYEst, mustacheY: headBox.min.y + headSize.y * 0.28, chinY: headBox.min.y + headSize.y * 0.14,
       torsoBox, charForward, charLeft
@@ -537,17 +548,9 @@
 
   // ------------------------------------------------------------------ 4. GLB Self-Orientation & Surface Helpers
   function measureHatGeometry(partObj) {
-    partObj.updateMatrixWorld(true);
-    const pts = [], vTmp = new V3(), box = new THREE.Box3();
-    partObj.traverse((m) => {
-      if (!isRealVisibleMesh(m, partObj)) return;
-      const pos = m.geometry.attributes.position, step = Math.max(1, Math.floor(pos.count / 450));
-      for (let i = 0; i < pos.count; i += step) {
-        safeReadVert(m, pos, i, vTmp).applyMatrix4(m.matrixWorld);
-        if (Number.isFinite(vTmp.x)) { pts.push(vTmp.clone()); box.expandByPoint(vTmp); }
-      }
-    });
-    if (box.isEmpty()) box.setFromObject(partObj);
+    const pts = sampleAllVisibleVerticesLocal(partObj, 600);
+    const box = new THREE.Box3();
+    if (pts.length) pts.forEach((p) => box.expandByPoint(p)); else box.setFromObject(partObj);
     const sz = box.getSize(new V3()), ctr = box.getCenter(new V3());
     let dMinX = Infinity, dMaxX = -Infinity, dMinZ = Infinity, dMaxZ = -Infinity, dCnt = 0, dSumX = 0, dSumZ = 0, bSumX = 0, bSumZ = 0, bCnt = 0;
     for (const p of pts) {
@@ -566,17 +569,9 @@
   }
 
   function measureGlassesGeometry(partObj) {
-    partObj.updateMatrixWorld(true);
-    const pts = [], vTmp = new V3(), box = new THREE.Box3();
-    partObj.traverse((m) => {
-      if (!isRealVisibleMesh(m, partObj)) return;
-      const pos = m.geometry.attributes.position, step = Math.max(1, Math.floor(pos.count / 450));
-      for (let i = 0; i < pos.count; i += step) {
-        safeReadVert(m, pos, i, vTmp).applyMatrix4(m.matrixWorld);
-        if (Number.isFinite(vTmp.x)) { pts.push(vTmp.clone()); box.expandByPoint(vTmp); }
-      }
-    });
-    if (box.isEmpty()) box.setFromObject(partObj);
+    const pts = sampleAllVisibleVerticesLocal(partObj, 600);
+    const box = new THREE.Box3();
+    if (pts.length) pts.forEach((p) => box.expandByPoint(p)); else box.setFromObject(partObj);
     const sz = box.getSize(new V3()), ctr = box.getCenter(new V3()), widthAlongX = sz.x >= sz.z;
     const acrossAxis = widthAlongX ? new V3(1, 0, 0) : new V3(0, 0, 1), depthAxis = widthAlongX ? new V3(0, 0, 1) : new V3(1, 0, 0);
     const acrossSpan = widthAlongX ? sz.x : sz.z, depthSpan = widthAlongX ? sz.z : sz.x;
@@ -593,17 +588,7 @@
   }
 
   function measureGeneralProfile(partObj) {
-    partObj.updateMatrixWorld(true);
-    const box = new THREE.Box3(), vTmp = new V3();
-    partObj.traverse((m) => {
-      if (!isRealVisibleMesh(m, partObj)) return;
-      const pos = m.geometry.attributes.position, step = Math.max(1, Math.floor(pos.count / 350));
-      for (let i = 0; i < pos.count; i += step) {
-        safeReadVert(m, pos, i, vTmp).applyMatrix4(m.matrixWorld);
-        if (Number.isFinite(vTmp.x)) box.expandByPoint(vTmp);
-      }
-    });
-    if (box.isEmpty()) box.setFromObject(partObj);
+    const box = computeLocalBoundsSafe(partObj);
     return { box, size: box.getSize(new V3()), center: box.getCenter(new V3()), localFront: new V3(0, 0, 1) };
   }
 
@@ -612,8 +597,10 @@
     let bestPt = null, bestNormal = null, bestD2 = Infinity;
     root.traverse((m) => {
       if (!isRealVisibleMesh(m, root)) return;
-      const g = m.geometry, pos = g.attributes.position, nrm = g.attributes.normal, step = Math.max(1, Math.floor(pos.count / 360));
-      for (let i = 0; i < pos.count; i += step) {
+      const g = m.geometry, pos = g.attributes.position, nrm = g.attributes.normal, count = pos.count || 0;
+      if (count <= 0) return;
+      const step = Math.max(1, Math.floor(count / 240));
+      for (let i = 0; i < count; i += step) {
         safeReadVert(m, pos, i, vTmp).applyMatrix4(m.matrixWorld).applyMatrix4(invRoot);
         const d2 = vTmp.distanceToSquared(localPt);
         if (d2 < bestD2) {
@@ -676,7 +663,7 @@
       const training = getTrainingText();
       const sys = [
         'Pick the closest LOGICAL GLB from Catalog for the requested item.',
-        'Functional substitutes in the SAME category are GOOD (e.g. cap/pirate_hat for helmet or hat; sunglasses for glasses; katana for sword).',
+        'Substitutes in the SAME category are GOOD (e.g. cap/pirate_hat for helmet or hat; sunglasses for glasses; katana for sword).',
         'NEVER substitute an unrelated category (e.g. NEVER pick wings or shirt for a backpack/bag, NEVER pick teapot for head).',
         'If NO GLB in Catalog belongs to the same object category, reply {"match":"none"}.',
         training ? `Rules:\n${training}` : '',
@@ -684,15 +671,17 @@
       ].filter(Boolean).join('\n');
       const usr = `Needed: "${plan.partName}" (zone="${plan.anchorZone}", target="${plan.targetLabel || 'model'}")\nCatalog:\n${catalogStr}`;
       try {
-        const raw = await aiMod.callAI(sys, usr, undefined);
-        const parsed = aiMod.extractJSON(raw), m = String(parsed?.match || '').trim();
-        if (m && m.toLowerCase() !== 'none') {
-          const hitAI = await gb.findGLB([m], m, '', plan.anchorZone);
-          if (hitAI) return hitAI;
-        }
-        const rawLow = String(raw || '').toLowerCase();
-        for (const e of [...pool].sort((a, b) => b.cleanName.length - a.cleanName.length)) {
-          if (rawLow.includes(e.name.toLowerCase()) || new RegExp(`\\b${e.cleanName}\\b`, 'i').test(rawLow)) return e;
+        const raw = await withTimeout(aiMod.callAI(sys, usr, undefined), 6500, '');
+        if (raw) {
+          const parsed = aiMod.extractJSON(raw), m = String(parsed?.match || '').trim();
+          if (m && m.toLowerCase() !== 'none') {
+            const hitAI = await gb.findGLB([m], m, '', plan.anchorZone);
+            if (hitAI) return hitAI;
+          }
+          const rawLow = String(raw).toLowerCase();
+          for (const e of [...pool].sort((a, b) => b.cleanName.length - a.cleanName.length)) {
+            if (rawLow.includes(e.name.toLowerCase()) || new RegExp(`\\b${e.cleanName}\\b`, 'i').test(rawLow)) return e;
+          }
         }
       } catch (_) {}
     }
@@ -726,7 +715,7 @@
       }
     }
     const sMin = new V3(minX, minY, minZ), sSpan = new V3(Math.max(1e-4, maxX - minX), Math.max(1e-4, maxY - minY), Math.max(1e-4, maxZ - minZ));
-    const step = Math.max(1, Math.floor(samples.length / 120)), normAnchors = [];
+    const step = Math.max(1, Math.floor(samples.length / 40)), normAnchors = [];
     for (let i = 0; i < samples.length; i += step) {
       const { p, col } = samples[i];
       normAnchors.push({ nx: (p.x - sMin.x) / sSpan.x, ny: (p.y - sMin.y) / sSpan.y, nz: (p.z - sMin.z) / sSpan.z, col });
@@ -737,7 +726,7 @@
   function makeLuminanceTintedTexture(oldMap, tintColorOrWhite) {
     if (!oldMap || !oldMap.image || typeof document === 'undefined') return null;
     try {
-      const img = oldMap.image, w = Math.min(512, img.width || img.videoWidth || 256), h = Math.min(512, img.height || img.videoHeight || 256);
+      const img = oldMap.image, w = Math.min(256, img.width || img.videoWidth || 128), h = Math.min(256, img.height || img.videoHeight || 128);
       if (w <= 0 || h <= 0) return null;
       const canvas = document.createElement('canvas'); canvas.width = w; canvas.height = h;
       const ctx = canvas.getContext('2d'); ctx.drawImage(img, 0, 0, w, h);
@@ -764,14 +753,15 @@
     let objBox = null, objSpan = null;
     if (multiColor) {
       obj.updateMatrixWorld(true);
-      objBox = new THREE.Box3().setFromObject(obj);
+      objBox = computeLocalBoundsSafe(obj);
       const s = objBox.getSize(new V3());
       objSpan = new V3(Math.max(1e-4, s.x), Math.max(1e-4, s.y), Math.max(1e-4, s.z));
     }
     const vTmp = new V3();
     obj.traverse((m) => {
       if (!m.isMesh || !m.material) return;
-      if (multiColor && m.geometry?.attributes?.position) {
+      const doVertColors = multiColor && m.geometry?.attributes?.position && m.geometry.attributes.position.count <= 45000;
+      if (doVertColors) {
         m.geometry = m.geometry.clone();
         const pos = m.geometry.attributes.position, colors = new Float32Array(pos.count * 3);
         for (let i = 0; i < pos.count; i++) {
@@ -787,13 +777,13 @@
         m.geometry.setAttribute('color', new THREE.BufferAttribute(colors, 3));
       }
       const applyMat = (origMat) => {
-        const mat = origMat.clone(), targetTint = multiColor ? white : info.primary;
+        const mat = origMat.clone(), targetTint = doVertColors ? white : info.primary;
         if (mat.map) {
           const remapped = makeLuminanceTintedTexture(mat.map, targetTint);
           if (remapped) { mat.map = remapped; mat.color.setHex(0xffffff); }
           else { mat.map = null; mat.color.copy(targetTint); }
         } else { mat.color.copy(targetTint); }
-        if (multiColor) mat.vertexColors = true;
+        if (doVertColors) mat.vertexColors = true;
         mat.needsUpdate = true;
         return mat;
       };
@@ -806,7 +796,7 @@
     const aiMod = APP.sculptAIMode;
     const snap = aiMod.renderObjectViews(target.root, { strokes });
     const training = getTrainingText();
-    await APP.generatingBrush?.collectGLBs?.();
+    await withTimeout(APP.generatingBrush?.collectGLBs?.(), 3500, []);
     const catalog = APP.generatingBrush?.getCatalogSummary?.(parts.guessedZone) || '';
     const rationalRule = aiMod.RATIONAL_ZONES?.[parts.guessedZone]?.hintPrompt || '';
     const meshDesc = parts.meshes.slice(0, 5).map((m) => m.name).join(', ');
@@ -869,63 +859,118 @@
     };
   }
 
-  // ------------------------------------------------------------------ 8. Visual Pre-Test Before Finalizing + Independent Entity Registration
+  // ------------------------------------------------------------------ 8. 0ms Geometric Fit + Timeout-Safe 1-Pass Visual Pre-Test
+  function enforceGeometricFit(target, partHolder, reg, usedName, flags) {
+    target.root.updateMatrixWorld(true);
+    partHolder.updateMatrixWorld(true);
+    const invRoot = target.root.matrixWorld.clone().invert();
+    const partPtsInRoot = sampleAllVisibleVerticesLocal(partHolder, 360).map((p) =>
+      p.applyMatrix4(partHolder.matrixWorld).applyMatrix4(invRoot)
+    );
+    if (!partPtsInRoot.length) return;
+
+    let pMinY = Infinity, pMaxY = -Infinity;
+    for (const p of partPtsInRoot) { if (p.y < pMinY) pMinY = p.y; if (p.y > pMaxY) pMaxY = p.y; }
+    const pH = Math.max(1e-4, pMaxY - pMinY);
+
+    if (flags.isHatLike) {
+      // Measure actual crown height directly under crownXZ (ignores far hair/arms)
+      let localSkullTop = reg.crownY;
+      const rLim = reg.skullW * 0.38;
+      let maxCrownUnderHat = -Infinity;
+      for (const hv of reg.headVerts || []) {
+        if (Math.hypot(hv.x - reg.crownXZ.x, hv.z - reg.crownXZ.z) <= rLim && hv.y > maxCrownUnderHat) maxCrownUnderHat = hv.y;
+      }
+      if (Number.isFinite(maxCrownUnderHat)) localSkullTop = maxCrownUnderHat;
+      const isHair = /\b(hair|wig|afro|mohawk)\b/i.test(usedName);
+      const desiredOverlap = isHair ? Math.min(reg.headSize.y * 0.45, pH * 0.6) : clamp(Math.min(reg.headSize.y * 0.18, pH * 0.36), 0.005, pH * 0.45);
+      const targetMinY = Math.max(reg.eyeY + reg.headSize.y * 0.10, localSkullTop - desiredOverlap);
+      partHolder.position.y += (targetMinY - pMinY);
+    } else if (flags.isGlasses) {
+      // Ensure glasses sit right in front of the actual eye surface along charForward (zero burying, zero floating!)
+      const charFwd = reg.charForward.clone().normalize();
+      let faceMaxFwd = -Infinity;
+      for (const hv of reg.headVerts || []) {
+        if (Math.abs(hv.y - reg.eyeY) <= reg.headSize.y * 0.14 && Math.abs(hv.clone().sub(reg.headCenter).dot(reg.charLeft)) <= reg.skullW * 0.35) {
+          const proj = hv.clone().sub(reg.headCenter).dot(charFwd);
+          if (proj > faceMaxFwd) faceMaxFwd = proj;
+        }
+      }
+      if (!Number.isFinite(faceMaxFwd)) faceMaxFwd = reg.frontOffset;
+      let glassesFrontProj = -Infinity;
+      for (const p of partPtsInRoot) {
+        const proj = p.clone().sub(reg.headCenter).dot(charFwd);
+        if (proj > glassesFrontProj) glassesFrontProj = proj;
+      }
+      const desiredFront = faceMaxFwd + Math.max(0.005, reg.skullD * 0.08);
+      if (Number.isFinite(glassesFrontProj)) {
+        partHolder.position.addScaledVector(charFwd, desiredFront - glassesFrontProj);
+      }
+    } else if (flags.isBackpack || flags.isWings) {
+      const backDir = reg.charForward.clone().negate().normalize();
+      let torsoBackProj = -Infinity;
+      for (const tp of reg.allPts || []) {
+        if (tp.y >= reg.torsoBox.min.y && tp.y <= reg.torsoBox.max.y && Math.abs(tp.clone().sub(target.center).dot(reg.charLeft)) <= reg.skullW * 0.85) {
+          const proj = tp.clone().sub(target.center).dot(backDir);
+          if (proj > torsoBackProj) torsoBackProj = proj;
+        }
+      }
+      if (Number.isFinite(torsoBackProj)) {
+        let packMinBackProj = Infinity;
+        for (const p of partPtsInRoot) {
+          const proj = p.clone().sub(target.center).dot(backDir);
+          if (proj < packMinBackProj) packMinBackProj = proj;
+        }
+        if (Number.isFinite(packMinBackProj)) {
+          partHolder.position.addScaledVector(backDir, (torsoBackProj - 0.004) - packMinBackProj);
+        }
+      }
+    }
+  }
+
   async function verifyAndRefinePlacementVisually(target, partHolder, reg, plan, usedName, alive, onStatus) {
     const aiMod = APP.sculptAIMode;
-    if (!aiMod?.renderObjectViews || !aiMod?.callAI) return;
+    if (!aiMod?.renderObjectViews || !aiMod?.callAI || !alive()) return;
 
     const charFwd = reg.charForward.clone().normalize();
     const charLeft = reg.charLeft.clone().normalize();
 
-    for (let pass = 0; pass < 2; pass++) {
-      if (!alive()) return;
-      onStatus && onStatus(pass === 0 ? `Visually verifying "${usedName}"…` : `Refining alignment…`, 'busy');
+    try {
+      onStatus && onStatus(`Visually testing "${usedName}"…`, 'busy');
       target.root.updateMatrixWorld(true);
-      const snapCheck = aiMod.renderObjectViews(target.root);
+      const snapCheck = aiMod.renderObjectViews(target.root, { strokes: [] });
+      if (!snapCheck) return;
+
       const partBox = computeLocalBoundsSafe(partHolder);
       const pSz = partBox.getSize(new V3()).multiply(partHolder.scale);
 
       const sys = [
-        'Visual 3D Placement Inspector. Look closely at ALL 4 views (front, side, top, 3/4) showing the model WITH the newly placed part.',
+        'Visual 3D Placement Inspector. Look at ALL 4 views showing the model WITH the newly placed part.',
         `Evaluate "${usedName}" on "${target.label}" (zone="${plan.anchorZone}"):`,
-        '1. Position: Does it sit naturally with ZERO empty floating gap and ZERO deep overlapping/sinking inside the head/body?',
-        '2. Size: Is it natural & proportional to the head/body (NOT giant, NOT tiny)?',
-        '3. Orientation: Does its front (cap visor, glasses lenses, backpack outer pack) face the right way?',
+        '1. Position: Does it sit naturally with NO floating gap and NO sinking deep inside head/body?',
+        '2. Size: Is it proportional to head/body?',
+        '3. Orientation: Does front (cap visor, glasses lenses, backpack outer side) face the right way?',
         'If it looks cleanly placed, reply ONLY: {"ok":true}',
-        'If it needs fixing, reply ONLY JSON:',
-        '{"ok":false,"shiftUpRatio":0.0,"shiftFwdRatio":0.0,"shiftRightRatio":0.0,"scaleMul":1.0,"yawDeg":0,"reason":"short"}',
-        'Note: shift*Ratio is a fraction of the part own size (e.g. -0.35 moves down 35% of part height; +0.3 moves toward character front; scaleMul=0.65 shrinks to 65%; yawDeg=180 flips front/back).'
+        'If it needs fixing, reply ONLY JSON: {"ok":false,"shiftUpRatio":0.0,"shiftFwdRatio":0.0,"shiftRightRatio":0.0,"scaleMul":1.0,"yawDeg":0}'
       ].join('\n');
 
-      try {
-        const raw = await aiMod.callAI(sys, `Inspect "${usedName}" placement now.`, snapCheck);
-        if (!alive()) return;
-        const res = aiMod.extractJSON(raw);
-        if (!res || res.ok === true) return;
+      const raw = await withTimeout(aiMod.callAI(sys, `Inspect "${usedName}" placement now.`, snapCheck), 5500, '');
+      if (!raw || !alive()) return;
+      const res = aiMod.extractJSON(raw);
+      if (!res || res.ok === true) return;
 
-        const su = clamp(Number(res.shiftUpRatio) || 0, -1.8, 1.8);
-        const sf = clamp(Number(res.shiftFwdRatio) || 0, -1.8, 1.8);
-        const sr = clamp(Number(res.shiftRightRatio) || 0, -1.8, 1.8);
-        const sm = clamp(Number(res.scaleMul) || 1, 0.3, 2.8);
-        const yd = clamp(Number(res.yawDeg) || 0, -180, 180);
+      const su = clamp(Number(res.shiftUpRatio) || 0, -1.5, 1.5);
+      const sf = clamp(Number(res.shiftFwdRatio) || 0, -1.5, 1.5);
+      const sr = clamp(Number(res.shiftRightRatio) || 0, -1.5, 1.5);
+      const sm = clamp(Number(res.scaleMul) || 1, 0.35, 2.5);
+      const yd = clamp(Number(res.yawDeg) || 0, -180, 180);
 
-        const changed = Math.abs(su) > 0.04 || Math.abs(sf) > 0.04 || Math.abs(sr) > 0.04 || Math.abs(sm - 1) > 0.06 || Math.abs(yd) > 5;
-        if (!changed) return;
-
-        partHolder.position.addScaledVector(UP, su * Math.max(0.02, pSz.y));
-        partHolder.position.addScaledVector(charFwd, sf * Math.max(0.02, pSz.z, pSz.x));
-        partHolder.position.addScaledVector(charLeft, -sr * Math.max(0.02, pSz.x, pSz.z));
-        partHolder.scale.multiplyScalar(sm);
-        if (Math.abs(yd) > 5) {
-          partHolder.quaternion.premultiply(new THREE.Quaternion().setFromAxisAngle(UP, (yd * Math.PI) / 180));
-        }
-
-        const bigFix = Math.abs(su) > 0.25 || Math.abs(sf) > 0.25 || sm < 0.72 || sm > 1.35 || Math.abs(yd) >= 45;
-        if (!bigFix) return;
-      } catch (_) {
-        return;
-      }
-    }
+      if (Math.abs(su) > 0.04) partHolder.position.addScaledVector(UP, su * Math.max(0.02, pSz.y));
+      if (Math.abs(sf) > 0.04) partHolder.position.addScaledVector(charFwd, sf * Math.max(0.02, pSz.z, pSz.x));
+      if (Math.abs(sr) > 0.04) partHolder.position.addScaledVector(charLeft, -sr * Math.max(0.02, pSz.x, pSz.z));
+      if (Math.abs(sm - 1) > 0.06) partHolder.scale.multiplyScalar(sm);
+      if (Math.abs(yd) > 5) partHolder.quaternion.premultiply(new THREE.Quaternion().setFromAxisAngle(UP, (yd * Math.PI) / 180));
+    } catch (_) {}
   }
 
   function detachToIndependentEntity(partHolder, target, usedName, refreshPhysics) {
@@ -958,7 +1003,6 @@
     partHolder.userData.movable = true;
     if (Array.isArray(APP.entities)) APP.entities.push(newEntity);
     try { if (typeof refreshPhysics === 'function') refreshPhysics(newEntity, partHolder); } catch (_) {}
-    try { APP.emit?.('entity:added', newEntity); } catch (_) {}
     return newEntity;
   }
 
@@ -1038,26 +1082,19 @@
     let localAnchor = target.localDrawCenter.clone(), scaleVec = new V3(1, 1, 1);
 
     if (isHatLike) {
-      // Combine drawing awareness (side/back head if user drew far off-center on large object) + rational skull crown seating
       const isHair = /\b(hair|wig|afro|mohawk)\b/i.test(usedName);
       const sx = (reg.skullW * (isHair ? 1.12 : 1.06)) / Math.max(prof.bandW, 1e-4);
       const sz = (reg.skullD * (isHair ? 1.12 : 1.06)) / Math.max(prof.bandD, 1e-4);
       const sUniform = clamp((sx + sz) * 0.5, 0.02, 25.0);
       scaleVec.setScalar(sUniform);
-
       const scaledH = pSz.y * sUniform;
-      // prof.center.y is prof.box.min.y (bottom rim of hat!), so rimY places the bottom rim cleanly near upper forehead/crown
       const rimY = isHair ? (reg.crownY - scaledH * 0.65) : (reg.crownY - Math.min(hSz.y * 0.24, scaledH * 0.42));
       localAnchor.set(reg.crownXZ.x, rimY, reg.crownXZ.z);
     } else if (isGlasses) {
       const targetW = reg.eyeW * 1.04;
       const sUniform = clamp(targetW / Math.max(prof.widthSpan || pSz.x, 1e-4), 0.02, 25.0);
       scaleVec.setScalar(sUniform);
-      const rayOrigin = new V3(hCtr.x, reg.eyeY, hCtr.z).addScaledVector(charFwd, reg.skullD * 0.85);
-      const faceSurf = findNearestTargetSurface(target, rayOrigin);
-      const faceFrontProj = faceSurf.point.clone().sub(hCtr).dot(charFwd);
-      const frontDist = Math.max(reg.frontOffset * 0.85, faceFrontProj) + Math.max(0.004, targetW * 0.04);
-      const frontPos = new V3(hCtr.x, reg.eyeY, hCtr.z).addScaledVector(charFwd, frontDist);
+      const frontPos = new V3(hCtr.x, reg.eyeY, hCtr.z).addScaledVector(charFwd, reg.frontOffset + Math.max(0.004, targetW * 0.04));
       localAnchor.copy(frontPos);
     } else if (isFacialHair) {
       const isMustache = /mustache|moustache|stache/i.test(usedName) || plan.anchorZone === 'mustache';
@@ -1071,12 +1108,9 @@
       const targetH = clamp((target.drawSizeWorld.y + tSz.y * 0.58) * 0.5, tSz.y * 0.38, tSz.y * 0.78);
       const sUniform = clamp(targetH / Math.max(pSz.y, 1e-4), 0.02, 25.0);
       scaleVec.setScalar(sUniform);
-      // Anchor on the torso back surface at the drawn height (clamped rationally within torso Y)
-      const backDir = charFwd.clone().negate();
-      const clampedY = clamp(target.localDrawCenter.y, tBox.min.y + tSz.y * 0.25, tBox.max.y - tSz.y * 0.12);
+      const backDir = charFwd.clone().negate(), clampedY = clamp(target.localDrawCenter.y, tBox.min.y + tSz.y * 0.25, tBox.max.y - tSz.y * 0.12);
       const probePt = new V3(tCtr.x, clampedY, tCtr.z).addScaledVector(backDir, Math.max(tSz.z, tSz.x) * 0.75);
-      const surf = findNearestTargetSurface(target, probePt);
-      const halfD = (pSz.z * sUniform) * 0.46;
+      const surf = findNearestTargetSurface(target, probePt), halfD = (pSz.z * sUniform) * 0.46;
       localAnchor.copy(surf.point).addScaledVector(backDir, Math.max(0.0, halfD - 0.004));
     } else if (isClothes) {
       scaleVec.set(
@@ -1086,7 +1120,6 @@
       );
       localAnchor.copy(tCtr);
     } else {
-      // Hybrid Drawing Position + Surface Contact
       const drawMax = Math.max(target.drawSizeWorld.x, target.drawSizeWorld.y, target.drawSizeWorld.z);
       const sUniform = clamp(drawMax / Math.max(pSz.x, pSz.y, pSz.z, 1e-4), 0.02, 25.0);
       scaleVec.setScalar(sUniform);
@@ -1096,16 +1129,19 @@
       localAnchor.copy(surf.point).addScaledVector(nrm, Math.max(0.0, halfThick - 0.003));
     }
 
-    // Temporarily attach to target.root for 4-view Visual Verification Test BEFORE detaching into standalone movable object!
     partHolder.position.copy(localAnchor);
     partHolder.quaternion.copy(localQuat);
     partHolder.scale.copy(scaleVec);
     target.root.add(partHolder);
 
+    // 1. Instant 0ms 3D vertex surface collision & gap enforcement
+    enforceGeometricFit(target, partHolder, reg, usedName, { isHatLike, isGlasses, isBackpack, isWings });
+
+    // 2. Fast timeout-safe 4-view Visual Pre-Test before detaching
     await verifyAndRefinePlacementVisually(target, partHolder, reg, plan, usedName, alive, onStatus);
     if (!alive()) { if (partHolder.parent) partHolder.parent.remove(partHolder); disposeObj(partHolder); return null; }
 
-    // Detach into independent standalone movable entity!
+    // 3. Separate into independent movable entity
     const newEntity = detachToIndependentEntity(partHolder, target, usedName, refreshPhysics);
     const burstWorldPos = new V3();
     partHolder.getWorldPosition(burstWorldPos);
@@ -1336,6 +1372,10 @@
           }
         }
       };
+    } catch (e) {
+      console.error('[editing_brush]', e);
+      toast(`Edit error: ${e?.message || e}`, 3000);
+      return { ok: false, reason: String(e?.message || e) };
     } finally {
       stopVFX();
     }
