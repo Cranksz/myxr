@@ -1,15 +1,15 @@
 # ======================================================================
-# generating_brush.txt — Fast Rational GLB Catalog & Spawn Brush (v5)
+# generating_brush.txt — Fast Rational GLB Catalog & Spawn Brush (v6)
 #   - Scans ALL folders inside assets/glb/ (animals, art, characters,
 #     food, objects, scenes, etc.) + assets/ + APP.importedGLBs
 #   - Rational Zone Filtering (never puts teapot.glb on a man's head!)
 #   - Closest-Alternative Asset Resolver + 100MB Private Repo Blobs API
-#   - Crash-safe SkinnedMesh cloning & InterleavedBuffer-safe PCA align
+#   - Crash-safe SkinnedMesh cloning & Point-Cloud + PCA 3D Alignment
 # ======================================================================
 
 @ability: sculpt_generating_brush_core
 @autorun
-@desc: Generating Brush: fast rational drawing-to-GLB matching across assets/glb/* with closest-alternative selection and PCA alignment.
+@desc: Generating Brush: fast rational drawing-to-GLB matching across assets/glb/* with closest-alternative selection and point-cloud PCA alignment.
 @match: generating brush core | glb generating brush
 @code:
 (function () {
@@ -20,6 +20,7 @@
   const clamp = (x, a, b) => Math.max(a, Math.min(b, x));
   const toast = (m, ms = 2500) => { try { APP.ui?.toast?.(m, ms); } catch (_) {} };
   const normName = (s) => String(s || '')
+    .split('/').pop()
     .replace(/\.(glb|gltf)$/i, '')
     .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
     .toLowerCase()
@@ -148,7 +149,7 @@
     const rationalRule = APP.sculptAIMode?.RATIONAL_ZONES?.[filterAnchor];
     const byCat = {};
     for (const e of glbEntries) {
-      if (rationalRule && rationalRule.forbidden.test(e.cleanName)) continue; // Don't tempt AI with teapot on head!
+      if (rationalRule && rationalRule.forbidden.test(e.cleanName)) continue;
       if (!byCat[e.category]) byCat[e.category] = [];
       byCat[e.category].push(e.name.replace(/\.(glb|gltf)$/i, ''));
     }
@@ -215,7 +216,7 @@
     ].filter(Boolean).join('\n');
     const usr = `Needed: "${spec.label}" (${spec.details || ''}, colors: ${colorProf?.summary || ''})\nCatalog: ${catalog}`;
     try {
-      const raw = await aiMod.callAI(sys, usr, undefined); // Text-only for maximum speed!
+      const raw = await aiMod.callAI(sys, usr, undefined);
       const parsed = aiMod.extractJSON(raw), m = String(parsed?.match || '').trim();
       if (m && m.toLowerCase() !== 'none') { const hit = matchLocalCatalog(list, [m], m, '', filterAnchor); if (hit) return hit; }
       const rawLow = String(raw || '').toLowerCase();
@@ -311,6 +312,47 @@
     return box;
   }
 
+  // Proportionally sample vertices across ALL meshes by vertex count so tiny meshes don't skew PCA
+  function sampleModelPoints(rootObj, maxTotal = 360) {
+    rootObj.updateMatrixWorld(true);
+    rootObj.traverse((m) => { if (m.isSkinnedMesh) { try { m.skeleton?.update?.(); } catch (_) {} } });
+    const meshes = [];
+    let totalVerts = 0;
+    rootObj.traverse((m) => {
+      if (!m.isMesh || !m.geometry?.attributes?.position) return;
+      const c = m.geometry.attributes.position.count;
+      if (c > 0) { meshes.push(m); totalVerts += c; }
+    });
+    if (!meshes.length || totalVerts === 0) return [];
+    const pts = [], vTmp = new V3();
+    for (const m of meshes) {
+      const pos = m.geometry.attributes.position;
+      const quota = Math.max(Math.min(12, pos.count), Math.round((pos.count / totalVerts) * maxTotal));
+      const step = Math.max(1, Math.floor(pos.count / quota));
+      for (let i = 0; i < pos.count; i += step) {
+        safeReadVertex(m, pos, i, vTmp).applyMatrix4(m.matrixWorld);
+        if (Number.isFinite(vTmp.x) && Number.isFinite(vTmp.y) && Number.isFinite(vTmp.z)) {
+          pts.push(new V3(vTmp.x, vTmp.y, vTmp.z));
+        }
+      }
+    }
+    return pts;
+  }
+
+  function sampleStrokePoints(strokes, maxTotal = 200) {
+    if (!Array.isArray(strokes) || !strokes.length) return [];
+    const all = [];
+    for (const s of strokes) {
+      if (!s?.pts?.length) continue;
+      for (let i = 0; i < s.pts.length; i++) all.push(s.pts[i]);
+    }
+    if (!all.length) return [];
+    const step = Math.max(1, Math.floor(all.length / maxTotal));
+    const out = [];
+    for (let i = 0; i < all.length; i += step) out.push(all[i].clone());
+    return out;
+  }
+
   function jacobi3(A) {
     const V = [[1, 0, 0], [0, 1, 0], [0, 0, 1]];
     for (let it = 0; it < 20; it++) {
@@ -327,70 +369,214 @@
   }
 
   function computeMeshPCA(rootObj) {
-    rootObj.updateMatrixWorld(true);
-    const pts = [], vTmp = new V3();
-    rootObj.traverse((m) => {
-      if (!m.isMesh || !m.geometry?.attributes?.position) return;
-      const pos = m.geometry.attributes.position, step = Math.max(1, Math.floor(pos.count / 400));
-      for (let i = 0; i < pos.count; i += step) {
-        safeReadVertex(m, pos, i, vTmp).applyMatrix4(m.matrixWorld);
-        if (Number.isFinite(vTmp.x) && Number.isFinite(vTmp.y) && Number.isFinite(vTmp.z)) pts.push(vTmp.x, vTmp.y, vTmp.z);
-      }
-    });
-    const n = pts.length / 3; if (n < 6) return null;
-    const mean = [0, 0, 0]; for (let i = 0; i < n; i++) { mean[0] += pts[i * 3] / n; mean[1] += pts[i * 3 + 1] / n; mean[2] += pts[i * 3 + 2] / n; }
+    const pts = sampleModelPoints(rootObj, 360);
+    const n = pts.length; if (n < 6) return null;
+    const mean = [0, 0, 0];
+    for (let i = 0; i < n; i++) { mean[0] += pts[i].x / n; mean[1] += pts[i].y / n; mean[2] += pts[i].z / n; }
     const C = [[0, 0, 0], [0, 0, 0], [0, 0, 0]];
-    for (let i = 0; i < n; i++) { const dx = pts[i * 3] - mean[0], dy = pts[i * 3 + 1] - mean[1], dz = pts[i * 3 + 2] - mean[2]; C[0][0] += dx * dx / n; C[0][1] += dx * dy / n; C[0][2] += dx * dz / n; C[1][0] += dy * dx / n; C[1][1] += dy * dy / n; C[1][2] += dy * dz / n; C[2][0] += dz * dx / n; C[2][1] += dz * dy / n; C[2][2] += dz * dz / n; }
-    const eg = jacobi3(C), ord = [0, 1, 2].sort((a, b) => eg.vals[b] - eg.vals[a]), axes = ord.map((c) => new V3(eg.vecs[0][c], eg.vecs[1][c], eg.vecs[2][c]).normalize());
+    for (let i = 0; i < n; i++) {
+      const dx = pts[i].x - mean[0], dy = pts[i].y - mean[1], dz = pts[i].z - mean[2];
+      C[0][0] += dx * dx / n; C[0][1] += dx * dy / n; C[0][2] += dx * dz / n;
+      C[1][0] += dy * dx / n; C[1][1] += dy * dy / n; C[1][2] += dy * dz / n;
+      C[2][0] += dz * dx / n; C[2][1] += dz * dy / n; C[2][2] += dz * dz / n;
+    }
+    const eg = jacobi3(C), ord = [0, 1, 2].sort((a, b) => eg.vals[b] - eg.vals[a]);
+    const axes = ord.map((c) => new V3(eg.vecs[0][c], eg.vecs[1][c], eg.vecs[2][c]).normalize());
+    const vals = ord.map((c) => Math.max(0, eg.vals[c]));
     const skew = [0, 0, 0]; let pMin0 = Infinity, pMax0 = -Infinity;
-    for (let i = 0; i < n; i++) { const dx = pts[i * 3] - mean[0], dy = pts[i * 3 + 1] - mean[1], dz = pts[i * 3 + 2] - mean[2]; for (let k = 0; k < 2; k++) skew[k] += (dx * axes[k].x + dy * axes[k].y + dz * axes[k].z) ** 3; }
-    if (skew[0] < 0) axes[0].negate(); if (skew[1] < 0) axes[1].negate(); axes[2].crossVectors(axes[0], axes[1]).normalize();
-    for (let i = 0; i < n; i++) { const pr0 = (pts[i * 3] - mean[0]) * axes[0].x + (pts[i * 3 + 1] - mean[1]) * axes[0].y + (pts[i * 3 + 2] - mean[2]) * axes[0].z; if (pr0 < pMin0) pMin0 = pr0; if (pr0 > pMax0) pMax0 = pr0; }
+    for (let i = 0; i < n; i++) {
+      const dx = pts[i].x - mean[0], dy = pts[i].y - mean[1], dz = pts[i].z - mean[2];
+      for (let k = 0; k < 2; k++) skew[k] += (dx * axes[k].x + dy * axes[k].y + dz * axes[k].z) ** 3;
+    }
+    if (skew[0] < 0) axes[0].negate(); if (skew[1] < 0) axes[1].negate();
+    axes[2].crossVectors(axes[0], axes[1]).normalize();
+    for (let i = 0; i < n; i++) {
+      const pr0 = (pts[i].x - mean[0]) * axes[0].x + (pts[i].y - mean[1]) * axes[0].y + (pts[i].z - mean[2]) * axes[0].z;
+      if (pr0 < pMin0) pMin0 = pr0; if (pr0 > pMax0) pMax0 = pr0;
+    }
     const span0 = Math.max(pMax0 - pMin0, 1e-5), midS = new V3(), endS = new V3(); let midN = 0, endN = 0;
     for (let i = 0; i < n; i++) {
-      const px = pts[i * 3] - mean[0], py = pts[i * 3 + 1] - mean[1], pz = pts[i * 3 + 2] - mean[2];
+      const px = pts[i].x - mean[0], py = pts[i].y - mean[1], pz = pts[i].z - mean[2];
       const t0 = ((px * axes[0].x + py * axes[0].y + pz * axes[0].z) - pMin0) / span0;
-      if (t0 >= 0.34 && t0 <= 0.66) { midS.x += px; midS.y += py; midS.z += pz; midN++; } else if (t0 <= 0.16 || t0 >= 0.84) { endS.x += px; endS.y += py; endS.z += pz; endN++; }
+      if (t0 >= 0.34 && t0 <= 0.66) { midS.x += px; midS.y += py; midS.z += pz; midN++; }
+      else if (t0 <= 0.16 || t0 >= 0.84) { endS.x += px; endS.y += py; endS.z += pz; endN++; }
     }
     const bendDir = new V3(); let bendMag = 0;
-    if (midN > 0 && endN > 0) { bendDir.copy(midS).divideScalar(midN).sub(endS.divideScalar(endN)); bendDir.addScaledVector(axes[0], -bendDir.dot(axes[0])); bendMag = bendDir.length() / span0; if (bendDir.lengthSq() > 1e-8) bendDir.normalize(); }
-    return { axes, bend: { dir: bendDir, mag: bendMag } };
+    if (midN > 0 && endN > 0) {
+      bendDir.copy(midS).divideScalar(midN).sub(endS.divideScalar(endN));
+      bendDir.addScaledVector(axes[0], -bendDir.dot(axes[0]));
+      bendMag = bendDir.length() / span0;
+      if (bendDir.lengthSq() > 1e-8) bendDir.normalize();
+    }
+    return { axes, vals, bend: { dir: bendDir, mag: bendMag }, pts };
   }
 
-  function conformAndFitToDrawing(obj, base) {
+  function projectSpans(pts, basis) {
+    let min0 = Infinity, max0 = -Infinity, min1 = Infinity, max1 = -Infinity, min2 = Infinity, max2 = -Infinity;
+    for (const p of pts) {
+      const a0 = p.dot(basis[0]), a1 = p.dot(basis[1]), a2 = p.dot(basis[2]);
+      if (a0 < min0) min0 = a0; if (a0 > max0) max0 = a0;
+      if (a1 < min1) min1 = a1; if (a1 > max1) max1 = a1;
+      if (a2 < min2) min2 = a2; if (a2 > max2) max2 = a2;
+    }
+    return [Math.max(1e-5, max0 - min0), Math.max(1e-5, max1 - min1), Math.max(1e-5, max2 - min2)];
+  }
+
+  function conformAndFitToDrawing(obj, base, strokes = null) {
     const holder = new THREE.Group(), scaler = new THREE.Group(), pre = new THREE.Group();
     pre.add(obj); scaler.add(pre); holder.add(scaler); holder.updateMatrixWorld(true);
     let box = computeTightMeshBounds(pre), sz = box.getSize(new V3());
-    pre.position.copy(box.getCenter(new V3())).negate(); holder.updateMatrixWorld(true);
+    pre.position.copy(box.getCenter(new V3())).negate();
+    holder.updateMatrixWorld(true);
 
-    const modPCA = computeMeshPCA(pre), drawAxes = base.pca?.axes ? base.pca.axes.map((a) => new V3(a[0], a[1], a[2]).normalize()) : null;
-    const drawBendDir = base.pca?.bend?.dir ? new V3(...base.pca.bend.dir) : new V3(), drawBendMag = base.pca?.bend?.mag || 0;
+    const modPCA = computeMeshPCA(pre);
+    const rawAxes = base.pca?.axes ? base.pca.axes.map((a) => new V3(a[0], a[1], a[2]).normalize()) : null;
+    const drawAxes = rawAxes ? [
+      rawAxes[0].clone().normalize(),
+      rawAxes[1].clone().addScaledVector(rawAxes[0], -rawAxes[1].dot(rawAxes[0])).normalize(),
+      new V3()
+    ] : null;
+    if (drawAxes) drawAxes[2].crossVectors(drawAxes[0], drawAxes[1]).normalize();
+
+    const drawBendDir = base.pca?.bend?.dir ? new V3(...base.pca.bend.dir) : new V3();
+    const drawBendMag = base.pca?.bend?.mag || 0;
+
+    // Prepare centered stroke point cloud for exact bidirectional Chamfer orientation check
+    const rawStrokePts = sampleStrokePoints(strokes, 140);
+    const drawCenter = base.bbox?.center ? new V3(...base.bbox.center) : new V3();
+    const strokeCentered = rawStrokePts.map((p) => p.clone().sub(drawCenter));
+    const modPts = (modPCA?.pts?.length ? modPCA.pts : sampleModelPoints(pre, 160));
+    const modSub = modPts.length > 150 ? modPts.filter((_, idx) => idx % Math.ceil(modPts.length / 150) === 0) : modPts;
+
+    let chosenScale = null;
+
     if (modPCA && drawAxes) {
-      const mM = new THREE.Matrix4().makeBasis(modPCA.axes[0], modPCA.axes[1], modPCA.axes[2]), mMt = mM.clone().transpose();
-      const d0 = drawAxes[0].clone().normalize(), d1 = drawAxes[1].clone().normalize();
+      const mM = new THREE.Matrix4().makeBasis(modPCA.axes[0], modPCA.axes[1], modPCA.axes[2]);
+      const mMt = mM.clone().transpose();
+
+      const bs = base.bbox.size;
+      const dSpans = strokeCentered.length >= 6
+        ? projectSpans(strokeCentered, drawAxes)
+        : [Math.max(bs[0], bs[1], bs[2]), Math.min(Math.max(bs[0], bs[1]), Math.max(bs[1], bs[2])), Math.min(bs[0], bs[1], bs[2])];
+      const isPlanarDraw = dSpans[2] < dSpans[0] * 0.16;
+      const drawIsUpright = Math.abs(drawAxes[0].y) > 0.55 || (bs[1] > Math.max(bs[0], bs[2]) * 0.68);
+      const camPos = (APP.camera?.position || APP._inst4?.camera?.position || null);
+      const toCam = camPos ? camPos.clone().sub(drawCenter).setY(0) : null;
+      if (toCam && toCam.lengthSq() > 1e-6) toCam.normalize();
+
+      // Normalize stroke points in drawing PCA space for aspect-invariant Chamfer fit
+      const dDiag = isPlanarDraw ? Math.hypot(dSpans[0], dSpans[1]) : Math.hypot(dSpans[0], dSpans[1], dSpans[2]);
+      const wPlane = isPlanarDraw ? [1.0, 1.0, 0.22] : [1.0, 1.0, 1.0];
+
       let bestRotM = null, bestScore = -1e9;
-      for (const s0 of [1, -1]) {
-        const td0 = d0.clone().multiplyScalar(s0), rollBase = new THREE.Matrix4().makeBasis(td0, d1, new V3().crossVectors(td0, d1).normalize());
-        for (let r = 0; r < 4; r++) {
-          const qRoll = new THREE.Quaternion().setFromAxisAngle(td0, r * Math.PI * 0.5);
-          const candRot = new THREE.Matrix4().multiplyMatrices(new THREE.Matrix4().multiplyMatrices(new THREE.Matrix4().makeRotationFromQuaternion(qRoll), rollBase), mMt);
-          let score = td0.dot(d0) * 1.4 + d1.clone().applyQuaternion(qRoll).dot(d1) * 0.65;
-          if (drawBendMag > 0.045 && modPCA.bend.mag > 0.035) score += modPCA.bend.dir.clone().applyMatrix4(candRot).normalize().dot(drawBendDir) * 3.8;
-          else score += UP.clone().applyMatrix4(candRot).y * 1.1;
-          if (score > bestScore) { bestScore = score; bestRotM = candRot; }
+      const tmpRotPts = modSub.map(() => new V3());
+
+      // Evaluate all 24 proper octahedral basis alignments (mapping model PCA -> drawing PCA permutations & signs)
+      for (let i0 = 0; i0 < 3; i0++) {
+        for (const s0 of [1, -1]) {
+          const c0 = drawAxes[i0].clone().multiplyScalar(s0);
+          for (let i1 = 0; i1 < 3; i1++) {
+            if (i1 === i0) continue;
+            for (const s1 of [1, -1]) {
+              const c1 = drawAxes[i1].clone().multiplyScalar(s1);
+              const c2 = new V3().crossVectors(c0, c1).normalize();
+              const tgtM = new THREE.Matrix4().makeBasis(c0, c1, c2);
+              const candRot = new THREE.Matrix4().multiplyMatrices(tgtM, mMt);
+
+              // Rotate model sample points & measure extents in drawing PCA frame
+              for (let k = 0; k < modSub.length; k++) tmpRotPts[k].copy(modSub[k]).applyMatrix4(candRot);
+              const mSpans = projectSpans(tmpRotPts, drawAxes);
+              const mDiag = isPlanarDraw ? Math.hypot(mSpans[0], mSpans[1]) : Math.hypot(mSpans[0], mSpans[1], mSpans[2]);
+              const candScale = clamp(dDiag / Math.max(mDiag, 1e-5), 0.0005, 500.0);
+
+              // 1. Aspect-ratio alignment score (strong penalty if long axis mapped to short axis)
+              const r0 = Math.abs(Math.log(Math.max(mSpans[0] * candScale, 1e-4) / Math.max(dSpans[0], 1e-4)));
+              const r1 = Math.abs(Math.log(Math.max(mSpans[1] * candScale, 1e-4) / Math.max(dSpans[1], 1e-4)));
+              const r2 = isPlanarDraw ? 0 : Math.abs(Math.log(Math.max(mSpans[2] * candScale, 1e-4) / Math.max(dSpans[2], 1e-4)));
+              const aspectScore = -(r0 * 1.4 + r1 * 1.1 + r2 * 0.7);
+
+              // 2. Bidirectional stroke-to-mesh point-cloud Chamfer fit (normalized by dDiag)
+              let chamferScore = 0;
+              if (strokeCentered.length >= 6 && tmpRotPts.length >= 6) {
+                let sumS2M = 0, sumM2S = 0;
+                for (let a = 0; a < strokeCentered.length; a++) {
+                  const sp = strokeCentered[a];
+                  let minD2 = Infinity;
+                  for (let b = 0; b < tmpRotPts.length; b++) {
+                    const dx = (sp.x - tmpRotPts[b].x * candScale);
+                    const dy = (sp.y - tmpRotPts[b].y * candScale);
+                    const dz = (sp.z - tmpRotPts[b].z * candScale);
+                    // Project difference onto drawing PCA axes so planar sketches aren't penalized on flat depth axis
+                    const p0 = dx * drawAxes[0].x + dy * drawAxes[0].y + dz * drawAxes[0].z;
+                    const p1 = dx * drawAxes[1].x + dy * drawAxes[1].y + dz * drawAxes[1].z;
+                    const p2 = dx * drawAxes[2].x + dy * drawAxes[2].y + dz * drawAxes[2].z;
+                    const d2 = (p0 * p0 * wPlane[0] + p1 * p1 * wPlane[1] + p2 * p2 * wPlane[2]);
+                    if (d2 < minD2) minD2 = d2;
+                  }
+                  sumS2M += Math.sqrt(minD2) / Math.max(dDiag, 1e-4);
+                }
+                for (let b = 0; b < tmpRotPts.length; b++) {
+                  const mx = tmpRotPts[b].x * candScale, my = tmpRotPts[b].y * candScale, mz = tmpRotPts[b].z * candScale;
+                  let minD2 = Infinity;
+                  for (let a = 0; a < strokeCentered.length; a++) {
+                    const dx = strokeCentered[a].x - mx, dy = strokeCentered[a].y - my, dz = strokeCentered[a].z - mz;
+                    const p0 = dx * drawAxes[0].x + dy * drawAxes[0].y + dz * drawAxes[0].z;
+                    const p1 = dx * drawAxes[1].x + dy * drawAxes[1].y + dz * drawAxes[1].z;
+                    const p2 = dx * drawAxes[2].x + dy * drawAxes[2].y + dz * drawAxes[2].z;
+                    const d2 = (p0 * p0 * wPlane[0] + p1 * p1 * wPlane[1] + p2 * p2 * wPlane[2]);
+                    if (d2 < minD2) minD2 = d2;
+                  }
+                  sumM2S += Math.sqrt(minD2) / Math.max(dDiag, 1e-4);
+                }
+                const meanS2M = sumS2M / strokeCentered.length;
+                const meanM2S = sumM2S / tmpRotPts.length;
+                chamferScore = -(meanS2M * 5.2 + meanM2S * 3.4);
+              }
+
+              // 3. Upright gravity prior (GLBs are Y-up; never flip upside-down from noisy skew!)
+              const modelUpWorld = UP.clone().applyMatrix4(candRot);
+              let upScore = modelUpWorld.y * (drawIsUpright ? 2.4 : 1.15);
+              if (modelUpWorld.y < -0.35) upScore -= (drawIsUpright ? 2.8 : 1.1);
+
+              // 4. Curvature / bend matching
+              let bendScore = 0;
+              if (drawBendMag > 0.045 && modPCA.bend.mag > 0.035) {
+                bendScore = modPCA.bend.dir.clone().applyMatrix4(candRot).normalize().dot(drawBendDir) * 3.6;
+              }
+
+              // 5. Camera-facing front tie-breaker (+Z of model toward camera when upright)
+              let frontScore = 0;
+              if (toCam) {
+                const modFront = new V3(0, 0, 1).applyMatrix4(candRot).setY(0);
+                if (modFront.lengthSq() > 1e-5) frontScore = modFront.normalize().dot(toCam) * 0.35;
+              }
+
+              const total = aspectScore + chamferScore + upScore + bendScore + frontScore;
+              if (total > bestScore) { bestScore = total; bestRotM = candRot; chosenScale = candScale; }
+            }
+          }
         }
       }
+
       if (bestRotM) {
         pre.quaternion.premultiply(new THREE.Quaternion().setFromRotationMatrix(bestRotM));
-        pre.position.set(0, 0, 0); holder.updateMatrixWorld(true);
-        box = computeTightMeshBounds(pre); sz = box.getSize(new V3());
-        pre.position.copy(box.getCenter(new V3())).negate(); holder.updateMatrixWorld(true);
+        pre.position.set(0, 0, 0);
+        holder.updateMatrixWorld(true);
+        box = computeTightMeshBounds(pre);
+        sz = box.getSize(new V3());
+        pre.position.copy(box.getCenter(new V3())).negate();
+        holder.updateMatrixWorld(true);
       }
     }
 
-    const bs = base.bbox.size, dSorted = [bs[0], bs[1], bs[2]].sort((a, b) => b - a), mSorted = [sz.x, sz.y, sz.z].sort((a, b) => b - a);
-    scaler.scale.setScalar(clamp(Math.hypot(dSorted[0], dSorted[1]) / Math.max(Math.hypot(mSorted[0], mSorted[1]), 1e-5), 0.0005, 500.0));
-    holder.updateMatrixWorld(true); scaler.position.sub(computeTightMeshBounds(holder).getCenter(new V3()));
+    if (!chosenScale) {
+      const bs = base.bbox.size, dSorted = [bs[0], bs[1], bs[2]].sort((a, b) => b - a), mSorted = [sz.x, sz.y, sz.z].sort((a, b) => b - a);
+      chosenScale = clamp(Math.hypot(dSorted[0], dSorted[1]) / Math.max(Math.hypot(mSorted[0], mSorted[1]), 1e-5), 0.0005, 500.0);
+    }
+
+    scaler.scale.setScalar(chosenScale);
+    holder.updateMatrixWorld(true);
+    scaler.position.sub(computeTightMeshBounds(holder).getCenter(new V3()));
     return holder;
   }
 
@@ -437,7 +623,7 @@
         const loaded = await loadGLB(hit);
         if (!alive()) return null;
         toast(`✓ Spawning ${hit.name} (${hit.category})`, 2000);
-        const holder = conformAndFitToDrawing(loaded.model, base);
+        const holder = conformAndFitToDrawing(loaded.model, base, strokes);
         spec.label = normName(hit.name) || spec.label;
         return { holder, spec, animations: loaded.animations || [], glbHit: hit };
       } catch (e) {
