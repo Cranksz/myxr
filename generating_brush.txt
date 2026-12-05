@@ -1,0 +1,460 @@
+# ======================================================================
+# generating_brush.txt — GLB Matching & Aligned Spawning Brush
+#   - Scans organized GitHub repo:
+#     assets/glb/objects, characters, animals, scenes (+ subfolders)
+#   - Catalog-aware AI + synonym matching
+#   - SkinnedMesh-safe cloning & PCA/curve-aligned tight fitting
+# ======================================================================
+
+@ability: sculpt_generating_brush_core
+@autorun
+@desc: Generating Brush: analyzes 3D drawing, matches organized GLBs in assets/glb/{objects,characters,animals,scenes}, aligns via PCA + bend, and morphs into scene.
+@match: generating brush core | glb generating brush
+@code:
+(function () {
+  if (typeof APP._generatingBrushCleanup === 'function') { try { APP._generatingBrushCleanup(); } catch (_) {} }
+
+  const V3 = THREE.Vector3;
+  const UP = new V3(0, 1, 0);
+  const clamp = (x, a, b) => Math.max(a, Math.min(b, x));
+  const toast = (m, ms = 2400) => { try { APP.ui?.toast?.(m, ms); } catch (_) {} };
+  const normName = (s) => String(s || '').toLowerCase().replace(/\.(glb|gltf)$/, '').replace(/[^a-z0-9]+/g, ' ').trim();
+
+  const GLB_CATEGORIES = ['objects', 'characters', 'animals', 'scenes'];
+  const SYNONYMS = {
+    guy: ['guy', 'man', 'male', 'boy', 'dude', 'human', 'person', 'character'],
+    man: ['man', 'guy', 'male', 'boy', 'human', 'person'],
+    girl: ['girl', 'woman', 'female', 'lady', 'character', 'person'],
+    woman: ['woman', 'girl', 'female', 'lady', 'person'],
+    person: ['person', 'human', 'character', 'man', 'woman', 'guy', 'girl'],
+    car: ['car', 'sedan', 'sports car', 'coupe', 'vehicle', 'auto', 'suv'],
+    dog: ['dog', 'puppy', 'hound', 'canine', 'pet'],
+    cat: ['cat', 'kitten', 'feline', 'kitty'],
+    cup: ['cup', 'mug', 'coffee mug', 'teacup', 'glass'],
+    mug: ['mug', 'cup', 'coffee mug'],
+    hat: ['hat', 'cap', 'fedora', 'beanie', 'cowboy hat', 'helmet'],
+    glasses: ['glasses', 'sunglasses', 'eyewear', 'goggles', 'spectacles'],
+    sword: ['sword', 'blade', 'katana', 'dagger'],
+    chair: ['chair', 'armchair', 'seat', 'stool'],
+    table: ['table', 'desk', 'coffee table'],
+    house: ['house', 'cabin', 'cottage', 'home', 'building'],
+    tree: ['tree', 'oak', 'pine', 'palm'],
+    airplane: ['airplane', 'plane', 'jet', 'aircraft']
+  };
+
+  let glbEntries = [];
+  let glbIndexPromise = null;
+  const glbCache = new Map();
+
+  function inferRepoInfo() {
+    if (APP.repo && APP.repo.owner && APP.repo.name) return APP.repo;
+    const host = window.location?.hostname || '';
+    const path = (window.location?.pathname || '').split('/').filter(Boolean);
+    if (host.endsWith('.github.io') && path.length >= 1) {
+      return { owner: host.split('.')[0], name: path[0], branch: 'main', pat: '' };
+    }
+    return null;
+  }
+
+  function detectCategory(pathStr) {
+    const p = String(pathStr || '').toLowerCase();
+    for (const c of GLB_CATEGORIES) if (p.includes(`/glb/${c}/`) || p.startsWith(`assets/glb/${c}/`) || p.includes(`/${c}/`)) return c;
+    return 'other';
+  }
+
+  function addEntry(map, name, pathStr, url) {
+    const clean = normName(name);
+    if (!clean) return;
+    const cat = detectCategory(pathStr || url);
+    const key = `${cat}:${clean}:${name}`;
+    if (!map.has(key)) {
+      map.set(key, {
+        name,
+        cleanName: clean,
+        tokens: clean.split(' ').filter(Boolean),
+        path: pathStr || url,
+        category: cat,
+        url
+      });
+    }
+  }
+
+  async function scanContentsDir(r, dirPath, headers, map, depth = 0) {
+    if (depth > 3) return;
+    try {
+      const res = await fetch(`https://api.github.com/repos/${r.owner}/${r.name}/contents/${dirPath}?ref=${encodeURIComponent(r.branch || 'main')}&t=${Date.now()}`, { cache: 'no-store', headers });
+      if (!res.ok) return;
+      const list = await res.json();
+      if (!Array.isArray(list)) return;
+      const subDirs = [];
+      for (const it of list) {
+        if (it.type === 'file' && /\.(glb|gltf)$/i.test(it.name)) {
+          const url = it.download_url || `./${it.path}`;
+          addEntry(map, it.name, it.path, url);
+        } else if (it.type === 'dir' && depth < 3) {
+          subDirs.push(it.path);
+        }
+      }
+      if (subDirs.length) await Promise.all(subDirs.map((sd) => scanContentsDir(r, sd, headers, map, depth + 1)));
+    } catch (_) {}
+  }
+
+  async function collectGLBs(force = false) {
+    if (!force && glbIndexPromise) return glbIndexPromise;
+    glbIndexPromise = (async () => {
+      const map = new Map();
+      try { if (APP.importedGLBs && APP.importedGLBs.size === 0) await APP.scanRepoAssets?.(); } catch (_) {}
+      APP.importedGLBs && APP.importedGLBs.forEach((v, k) => {
+        const fname = v.name || k;
+        if (/\.(glb|gltf)$/i.test(fname) || v.url) addEntry(map, fname, v.path || v.url, v.url);
+      });
+
+      const r = inferRepoInfo();
+      if (r && r.owner && r.name) {
+        const headers = r.pat ? { Authorization: 'Bearer ' + r.pat } : {};
+        let treeOk = false;
+        try {
+          const tr = await fetch(`https://api.github.com/repos/${r.owner}/${r.name}/git/trees/${encodeURIComponent(r.branch || 'main')}?recursive=1&t=${Date.now()}`, { cache: 'no-store', headers });
+          if (tr.ok) {
+            const j = await tr.json();
+            if (Array.isArray(j.tree)) {
+              treeOk = true;
+              const isLocalPages = window.location?.hostname?.endsWith('.github.io') || window.location?.hostname === 'localhost' || window.location?.hostname === '127.0.0.1';
+              for (const it of j.tree) {
+                if (it.type === 'blob' && /\.(glb|gltf)$/i.test(it.path)) {
+                  const fname = it.path.split('/').pop();
+                  const url = (isLocalPages && !r.pat)
+                    ? `./${it.path}`
+                    : `https://raw.githubusercontent.com/${r.owner}/${r.name}/${encodeURIComponent(r.branch || 'main')}/${it.path}`;
+                  addEntry(map, fname, it.path, url);
+                }
+              }
+            }
+          }
+        } catch (_) {}
+
+        if (!treeOk || map.size === 0) {
+          await Promise.all([
+            scanContentsDir(r, 'assets/glb/objects', headers, map, 0),
+            scanContentsDir(r, 'assets/glb/characters', headers, map, 0),
+            scanContentsDir(r, 'assets/glb/animals', headers, map, 0),
+            scanContentsDir(r, 'assets/glb/scenes', headers, map, 0),
+            scanContentsDir(r, 'assets/glb', headers, map, 0),
+            scanContentsDir(r, 'assets', headers, map, 0)
+          ]);
+        }
+      }
+
+      glbEntries = Array.from(map.values());
+      return glbEntries;
+    })();
+    return glbIndexPromise;
+  }
+  collectGLBs();
+
+  function getCatalogSummary() {
+    if (!glbEntries.length) return '';
+    const byCat = { characters: [], animals: [], objects: [], scenes: [], other: [] };
+    for (const e of glbEntries) (byCat[e.category] || byCat.other).push(e.name.replace(/\.(glb|gltf)$/i, ''));
+    return Object.entries(byCat)
+      .filter(([, arr]) => arr.length)
+      .map(([cat, arr]) => `${cat}: [${arr.slice(0, 28).join(', ')}]`)
+      .join(' | ');
+  }
+
+  function expandKeywords(keywords) {
+    const out = new Set();
+    for (const raw of keywords || []) {
+      const k = normName(raw);
+      if (!k) continue;
+      out.add(k);
+      k.split(' ').forEach((w) => {
+        if (!w) return;
+        out.add(w);
+        if (SYNONYMS[w]) SYNONYMS[w].forEach((s) => out.add(s));
+      });
+      if (SYNONYMS[k]) SYNONYMS[k].forEach((s) => out.add(s));
+    }
+    return Array.from(out);
+  }
+
+  async function findGLB(keywords, preferredMatch = '', categoryHint = '') {
+    const list = await collectGLBs();
+    const expanded = expandKeywords(keywords);
+    const prefNorm = normName(preferredMatch);
+
+    if (prefNorm) {
+      const exactPref = list.find((e) => e.cleanName === prefNorm || normName(e.name) === prefNorm);
+      if (exactPref) return exactPref;
+    }
+
+    let best = null, bestScore = 0;
+    for (const entry of list) {
+      let score = 0;
+      if (categoryHint && entry.category === categoryHint) score += 2.5;
+      for (let idx = 0; idx < expanded.length; idx++) {
+        const kw = expanded[idx];
+        const primaryBoost = idx < (keywords?.length || 1) ? 2.0 : 1.0;
+        if (entry.cleanName === kw) score += 12 * primaryBoost;
+        else if (entry.tokens.includes(kw)) score += 7 * primaryBoost;
+        else if (kw.length > 2 && (entry.cleanName.includes(kw) || kw.includes(entry.cleanName))) score += 4 * primaryBoost;
+      }
+      if (score > bestScore) { bestScore = score; best = entry; }
+    }
+    if (best && bestScore >= 4) return best;
+
+    // Relative static file probe fallback across assets/glb/{objects,characters,animals,scenes}
+    for (const kw of expanded.slice(0, 4)) {
+      const slug = kw.replace(/\s+/g, '');
+      const slugDash = kw.replace(/\s+/g, '_');
+      for (const nameTry of [slug, slugDash]) {
+        for (const cat of GLB_CATEGORIES) {
+          for (const url of [`./assets/glb/${cat}/${nameTry}.glb`, `./assets/glb/${cat}/${nameTry}.gltf`]) {
+            try { const r = await fetch(url, { method: 'HEAD' }); if (r.ok) return { name: nameTry + '.glb', cleanName: kw, category: cat, url }; } catch (_) {}
+          }
+        }
+        try { const r = await fetch(`./assets/${nameTry}.glb`, { method: 'HEAD' }); if (r.ok) return { name: nameTry + '.glb', cleanName: kw, category: 'other', url: `./assets/${nameTry}.glb` }; } catch (_) {}
+      }
+    }
+    return null;
+  }
+
+  function cloneGLBScene(src) {
+    if (THREE.SkeletonUtils?.clone) return THREE.SkeletonUtils.clone(src);
+    if (APP.SkeletonUtils?.clone) return APP.SkeletonUtils.clone(src);
+    let hasSkinned = false;
+    src.traverse((n) => { if (n.isSkinnedMesh) hasSkinned = true; });
+    if (!hasSkinned) return src.clone(true);
+    const clone = src.clone(true);
+    const dstBones = new Map();
+    clone.traverse((n) => { if (n.isBone) dstBones.set(n.name + ':' + (n.parent?.name || ''), n); });
+    clone.traverse((n) => {
+      if (n.isSkinnedMesh && n.skeleton) {
+        const bones = n.skeleton.bones.map((b) => dstBones.get(b.name + ':' + (b.parent?.name || '')) || b);
+        n.bind(new THREE.Skeleton(bones, n.skeleton.boneInverses), n.bindMatrix);
+      }
+    });
+    return clone;
+  }
+
+  function loadGLB(url) {
+    if (!glbCache.has(url)) {
+      glbCache.set(url, new Promise((res, rej) => {
+        APP.gltfLoader.load(url, (g) => res({ scene: g.scene || g.scenes[0], animations: g.animations || [] }), undefined, rej);
+      }).catch((e) => { glbCache.delete(url); throw e; }));
+    }
+    return glbCache.get(url).then((g) => ({ model: cloneGLBScene(g.scene), animations: g.animations }));
+  }
+
+  // ------------------------------------------------------------------ Tight Bounds + PCA + Bend Alignment
+  function computeTightMeshBounds(rootObj) {
+    rootObj.updateMatrixWorld(true);
+    const box = new THREE.Box3(), vTmp = new V3();
+    rootObj.traverse((m) => {
+      if (!m.isMesh || !m.geometry?.attributes?.position) return;
+      const pos = m.geometry.attributes.position, step = Math.max(1, Math.floor(pos.count / 600));
+      for (let i = 0; i < pos.count; i += step) {
+        if (m.isSkinnedMesh && typeof m.getVertexPosition === 'function') m.getVertexPosition(i, vTmp);
+        else vTmp.fromBufferAttribute(pos, i);
+        vTmp.applyMatrix4(m.matrixWorld);
+        box.expandByPoint(vTmp);
+      }
+    });
+    if (box.isEmpty()) box.setFromObject(rootObj);
+    return box;
+  }
+
+  function jacobi3(A) {
+    const V = [[1, 0, 0], [0, 1, 0], [0, 0, 1]];
+    for (let it = 0; it < 20; it++) {
+      let p = 0, q = 1, m = Math.abs(A[0][1]);
+      if (Math.abs(A[0][2]) > m) { p = 0; q = 2; m = Math.abs(A[0][2]); }
+      if (Math.abs(A[1][2]) > m) { p = 1; q = 2; m = Math.abs(A[1][2]); }
+      if (m < 1e-9) break;
+      const th = (A[q][q] - A[p][p]) / (2 * A[p][q]);
+      const t = (th >= 0 ? 1 : -1) / (Math.abs(th) + Math.sqrt(th * th + 1));
+      const c = 1 / Math.sqrt(t * t + 1), s = t * c;
+      for (let k = 0; k < 3; k++) { const akp = A[k][p], akq = A[k][q]; A[k][p] = c * akp - s * akq; A[k][q] = s * akp + c * akq; }
+      for (let k = 0; k < 3; k++) { const apk = A[p][k], aqk = A[q][k]; A[p][k] = c * apk - s * aqk; A[q][k] = s * apk + c * aqk; }
+      for (let k = 0; k < 3; k++) { const vkp = V[k][p], vkq = V[k][q]; V[k][p] = c * vkp - s * vkq; V[k][q] = s * vkp + c * vkq; }
+    }
+    return { vals: [A[0][0], A[1][1], A[2][2]], vecs: V };
+  }
+
+  function computeMeshPCA(rootObj) {
+    rootObj.updateMatrixWorld(true);
+    const pts = [], vTmp = new V3();
+    rootObj.traverse((m) => {
+      if (!m.isMesh || !m.geometry?.attributes?.position) return;
+      const pos = m.geometry.attributes.position, step = Math.max(1, Math.floor(pos.count / 450));
+      for (let i = 0; i < pos.count; i += step) {
+        if (m.isSkinnedMesh && typeof m.getVertexPosition === 'function') m.getVertexPosition(i, vTmp);
+        else vTmp.fromBufferAttribute(pos, i);
+        vTmp.applyMatrix4(m.matrixWorld);
+        pts.push(vTmp.x, vTmp.y, vTmp.z);
+      }
+    });
+    const n = pts.length / 3;
+    if (n < 6) return null;
+    const mean = [0, 0, 0];
+    for (let i = 0; i < n; i++) { mean[0] += pts[i * 3] / n; mean[1] += pts[i * 3 + 1] / n; mean[2] += pts[i * 3 + 2] / n; }
+    const C = [[0, 0, 0], [0, 0, 0], [0, 0, 0]];
+    for (let i = 0; i < n; i++) {
+      const dx = pts[i * 3] - mean[0], dy = pts[i * 3 + 1] - mean[1], dz = pts[i * 3 + 2] - mean[2];
+      C[0][0] += dx * dx / n; C[0][1] += dx * dy / n; C[0][2] += dx * dz / n;
+      C[1][0] += dy * dx / n; C[1][1] += dy * dy / n; C[1][2] += dy * dz / n;
+      C[2][0] += dz * dx / n; C[2][1] += dz * dy / n; C[2][2] += dz * dz / n;
+    }
+    const eg = jacobi3(C), ord = [0, 1, 2].sort((a, b) => eg.vals[b] - eg.vals[a]);
+    const axes = ord.map((c) => new V3(eg.vecs[0][c], eg.vecs[1][c], eg.vecs[2][c]).normalize());
+    const skew = [0, 0, 0];
+    let pMin0 = Infinity, pMax0 = -Infinity;
+    for (let i = 0; i < n; i++) {
+      const dx = pts[i * 3] - mean[0], dy = pts[i * 3 + 1] - mean[1], dz = pts[i * 3 + 2] - mean[2];
+      for (let k = 0; k < 2; k++) skew[k] += (dx * axes[k].x + dy * axes[k].y + dz * axes[k].z) ** 3;
+    }
+    if (skew[0] < 0) axes[0].negate();
+    if (skew[1] < 0) axes[1].negate();
+    axes[2].crossVectors(axes[0], axes[1]).normalize();
+
+    for (let i = 0; i < n; i++) {
+      const pr0 = (pts[i * 3] - mean[0]) * axes[0].x + (pts[i * 3 + 1] - mean[1]) * axes[0].y + (pts[i * 3 + 2] - mean[2]) * axes[0].z;
+      if (pr0 < pMin0) pMin0 = pr0; if (pr0 > pMax0) pMax0 = pr0;
+    }
+    const span0 = Math.max(pMax0 - pMin0, 1e-5);
+    const midS = new V3(), endS = new V3();
+    let midN = 0, endN = 0;
+    for (let i = 0; i < n; i++) {
+      const px = pts[i * 3] - mean[0], py = pts[i * 3 + 1] - mean[1], pz = pts[i * 3 + 2] - mean[2];
+      const t0 = ((px * axes[0].x + py * axes[0].y + pz * axes[0].z) - pMin0) / span0;
+      if (t0 >= 0.34 && t0 <= 0.66) { midS.x += px; midS.y += py; midS.z += pz; midN++; }
+      else if (t0 <= 0.16 || t0 >= 0.84) { endS.x += px; endS.y += py; endS.z += pz; endN++; }
+    }
+    const bendDir = new V3();
+    let bendMag = 0;
+    if (midN > 0 && endN > 0) {
+      bendDir.copy(midS).divideScalar(midN).sub(endS.divideScalar(endN));
+      bendDir.addScaledVector(axes[0], -bendDir.dot(axes[0]));
+      bendMag = bendDir.length() / span0;
+      if (bendDir.lengthSq() > 1e-8) bendDir.normalize();
+    }
+    return { axes, bend: { dir: bendDir, mag: bendMag } };
+  }
+
+  function conformAndFitToDrawing(obj, base) {
+    const holder = new THREE.Group(), scaler = new THREE.Group(), pre = new THREE.Group();
+    pre.add(obj); scaler.add(pre); holder.add(scaler); holder.updateMatrixWorld(true);
+
+    let box = computeTightMeshBounds(pre), sz = box.getSize(new V3());
+    pre.position.copy(box.getCenter(new V3())).negate();
+    holder.updateMatrixWorld(true);
+
+    const modPCA = computeMeshPCA(pre);
+    const drawAxes = base.pca?.axes ? base.pca.axes.map((a) => new V3(a[0], a[1], a[2]).normalize()) : null;
+    const drawBendDir = base.pca?.bend?.dir ? new V3(...base.pca.bend.dir) : new V3();
+    const drawBendMag = base.pca?.bend?.mag || 0;
+
+    if (modPCA && drawAxes) {
+      const mM = new THREE.Matrix4().makeBasis(modPCA.axes[0], modPCA.axes[1], modPCA.axes[2]);
+      const mMt = mM.clone().transpose();
+      const d0 = drawAxes[0].clone().normalize(), d1 = drawAxes[1].clone().normalize();
+      let bestRotM = null, bestScore = -1e9;
+
+      for (const s0 of [1, -1]) {
+        const td0 = d0.clone().multiplyScalar(s0);
+        const baseD2 = new V3().crossVectors(td0, d1).normalize();
+        const rollBase = new THREE.Matrix4().makeBasis(td0, d1, baseD2);
+        for (let r = 0; r < 4; r++) {
+          const qRoll = new THREE.Quaternion().setFromAxisAngle(td0, r * Math.PI * 0.5);
+          const candD = new THREE.Matrix4().multiplyMatrices(new THREE.Matrix4().makeRotationFromQuaternion(qRoll), rollBase);
+          const candRot = new THREE.Matrix4().multiplyMatrices(candD, mMt);
+
+          let score = td0.dot(d0) * 1.4 + d1.clone().applyQuaternion(qRoll).dot(d1) * 0.65;
+          if (drawBendMag > 0.045 && modPCA.bend.mag > 0.035) {
+            score += modPCA.bend.dir.clone().applyMatrix4(candRot).normalize().dot(drawBendDir) * 3.8;
+          } else {
+            score += UP.clone().applyMatrix4(candRot).y * 1.1;
+          }
+          if (score > bestScore) { bestScore = score; bestRotM = candRot; }
+        }
+      }
+      if (bestRotM) {
+        pre.quaternion.premultiply(new THREE.Quaternion().setFromRotationMatrix(bestRotM));
+        pre.position.set(0, 0, 0);
+        holder.updateMatrixWorld(true);
+        box = computeTightMeshBounds(pre); sz = box.getSize(new V3());
+        pre.position.copy(box.getCenter(new V3())).negate();
+        holder.updateMatrixWorld(true);
+      }
+    }
+
+    const bs = base.bbox.size;
+    const dSorted = [bs[0], bs[1], bs[2]].sort((a, b) => b - a);
+    const mSorted = [sz.x, sz.y, sz.z].sort((a, b) => b - a);
+    const su = clamp(Math.hypot(dSorted[0], dSorted[1]) / Math.max(Math.hypot(mSorted[0], mSorted[1]), 1e-5), 0.0005, 500.0);
+    scaler.scale.setScalar(su);
+
+    holder.updateMatrixWorld(true);
+    scaler.position.sub(computeTightMeshBounds(holder).getCenter(new V3()));
+    return holder;
+  }
+
+  async function manifestFromDrawing({ strokes, base, hint, snap, nearby, colorProf, customColorPicked, activeColor, alive, onStatus }) {
+    const aiMod = APP.sculptAIMode;
+    if (!aiMod) throw new Error('ai_mode.txt not loaded');
+    await collectGLBs();
+
+    const fallbackHex = activeColor?.hex || '#b89c72';
+    let spec = hint ? aiMod.specFromHint(hint, colorProf, customColorPicked, fallbackHex) : null;
+
+    if (!spec) {
+      onStatus && onStatus('Matching drawing to GLB catalog…', 'busy');
+      spec = await aiMod.recognizeFast(snap, base, strokes, nearby, colorProf, {
+        catalogHint: getCatalogSummary(),
+        customColorPicked, fallbackHex
+      });
+      if (!alive()) return null;
+      aiMod.trainShapeSignature(spec, base, strokes, colorProf, nearby?.[0]);
+    }
+
+    toast(`Matched: "${spec.label}"`, 1600);
+    onStatus && onStatus(`Finding GLB for "${spec.label}"…`, 'busy');
+
+    const catHint = /\b(guy|man|girl|woman|boy|person|human|robot|character)\b/i.test(spec.label) ? 'characters'
+      : /\b(dog|cat|horse|bird|fish|dragon|lion|bear)\b/i.test(spec.label) ? 'animals'
+      : /\b(house|room|forest|city|scene|park)\b/i.test(spec.label) ? 'scenes' : 'objects';
+
+    const hit = await findGLB(spec.keywords.concat([spec.label]), spec.catalogMatch, catHint);
+    if (!alive()) return null;
+
+    if (hit) {
+      try {
+        onStatus && onStatus(`Loading ${hit.name}…`, 'busy');
+        const loaded = await loadGLB(hit.url);
+        if (!alive()) return null;
+        toast(`Matrix Morphing → ${hit.name} (${hit.category})`, 1900);
+        const holder = conformAndFitToDrawing(loaded.model, base);
+        spec.label = spec.label || normName(hit.name);
+        return { holder, spec, animations: loaded.animations || [], glbHit: hit };
+      } catch (e) {
+        console.warn('[generating_brush] GLB load failed:', e);
+      }
+    }
+
+    toast(`No GLB in assets/glb/ for "${spec.label}" — AI fallback`, 2400);
+    return null;
+  }
+
+  APP.generatingBrush = {
+    collectGLBs, getCatalogSummary, findGLB, loadGLB, cloneGLBScene,
+    computeTightMeshBounds, computeMeshPCA, conformAndFitToDrawing, manifestFromDrawing,
+    getCount: () => glbEntries.length,
+    getEntries: () => glbEntries
+  };
+
+  APP._generatingBrushCleanup = () => {
+    glbCache.clear();
+    APP.generatingBrush = null;
+  };
+})();
+@end

@@ -1,0 +1,719 @@
+# ======================================================================
+# coloring_brush.txt — Real-Time 3D Coloring Brush + AI Awareness Fill
+#   - Live 3D surface & raycast vertex painting (Mesh & SkinnedMesh)
+#   - Luminance-preserving PBR shader injection (keeps folds & textures)
+#   - Automatic midpoint subdivision on coarse low-poly meshes
+#   - AI Semantic Awareness Fill:
+#       Color part of the pants -> AI sees 4-view + bones + texture +
+#       Y-band -> completes ALL of the pants cleanly & symmetrically,
+#       stopping accurately at shirt, belt, skin, and shoes!
+# ======================================================================
+
+@ability: sculpt_coloring_brush_core
+@autorun
+@desc: Coloring Brush: live 3D surface painting on models/GLBs with AI semantic Awareness Fill (e.g. color part of pants -> fills full pants).
+@match: coloring brush core | ai awareness fill
+@code:
+(function () {
+  if (typeof APP._coloringBrushCleanup === 'function') { try { APP._coloringBrushCleanup(); } catch (_) {} }
+
+  const V3 = THREE.Vector3;
+  const clamp = (x, a, b) => Math.max(a, Math.min(b, x));
+  const smoothstep = (a, b, x) => { const t = clamp((x - a) / (b - a), 0, 1); return t * t * (3 - 2 * t); };
+  const toast = (m, ms = 2400) => { try { APP.ui?.toast?.(m, ms); } catch (_) {} };
+
+  const paintDataCache = new WeakMap();
+  const paintedMeshes = new Set();
+  const rc = new THREE.Raycaster();
+  rc.far = 5.0;
+
+  let activeSession = null;
+
+  // ------------------------------------------------------------------ 1. Candidate Model Lookup
+  function gatherPaintableRoots() {
+    const out = [], seen = new Set();
+    const rawGrp = APP._inst4?.getRawGroup?.();
+    const undoList = APP._inst4?.getUndoStack?.() || [];
+
+    const add = (root, label) => {
+      if (!root || !root.parent || seen.has(root)) return;
+      const lbl = String(label || root.name || '').replace(/^sculpt_/i, '').trim();
+      if (!lbl || /raw_strokes|workfloor|vr_panel|pointer|cursor/i.test(lbl)) return;
+      let hasMesh = false;
+      root.traverse((m) => { if (m.isMesh && m.geometry?.attributes?.position) hasMesh = true; });
+      if (!hasMesh) return;
+      seen.add(root);
+      out.push({ root, label: lbl });
+    };
+
+    for (const e of APP.entities || []) {
+      if (!e || !e.group?.parent || e.isPen) continue;
+      if (e.category === 'world_fx' || e.category === 'portal' || e.category === 'board') continue;
+      if (e.group === rawGrp) continue;
+      add(e.group, e.name);
+    }
+    for (let i = undoList.length - 1; i >= 0; i--) {
+      const r = undoList[i];
+      if (!r || r.cancelled || !r.root?.parent || r.type === 'edit' || r.type === 'paint') continue;
+      add(r.root, r.label);
+    }
+    return out;
+  }
+
+  // ------------------------------------------------------------------ 2. Coarse Mesh Subdivision + Shader Patch + Texture & Adjacency Prep
+  function subdivideCoarseGeometry(geo) {
+    const idx = geo.index, pos = geo.attributes.position;
+    if (!idx || !pos || geo.morphAttributes?.position?.length) return geo;
+    const triCount = idx.count / 3;
+    if (triCount > 1600 || triCount < 1) return geo;
+
+    // Check average triangle edge length
+    let edgeSum = 0;
+    const va = new V3(), vb = new V3(), sampleTris = Math.min(triCount, 80);
+    for (let t = 0; t < sampleTris; t++) {
+      va.fromBufferAttribute(pos, idx.getX(t * 3));
+      vb.fromBufferAttribute(pos, idx.getX(t * 3 + 1));
+      edgeSum += va.distanceTo(vb);
+    }
+    if (edgeSum / sampleTris < 0.042) return geo;
+
+    const norm = geo.attributes.normal, uv = geo.attributes.uv;
+    const skIdx = geo.attributes.skinIndex, skWt = geo.attributes.skinWeight;
+
+    const posArr = Array.from(pos.array);
+    const normArr = norm ? Array.from(norm.array) : null;
+    const uvArr = uv ? Array.from(uv.array) : null;
+    const skIdxArr = skIdx ? Array.from(skIdx.array) : null;
+    const skWtArr = skWt ? Array.from(skWt.array) : null;
+    const midCache = new Map();
+
+    const getMid = (i0, i1) => {
+      const key = i0 < i1 ? `${i0}_${i1}` : `${i1}_${i0}`;
+      if (midCache.has(key)) return midCache.get(key);
+      const newIdx = posArr.length / 3;
+      midCache.set(key, newIdx);
+
+      posArr.push((posArr[i0 * 3] + posArr[i1 * 3]) * 0.5, (posArr[i0 * 3 + 1] + posArr[i1 * 3 + 1]) * 0.5, (posArr[i0 * 3 + 2] + posArr[i1 * 3 + 2]) * 0.5);
+      if (normArr) {
+        const nx = (normArr[i0 * 3] + normArr[i1 * 3]) * 0.5, ny = (normArr[i0 * 3 + 1] + normArr[i1 * 3 + 1]) * 0.5, nz = (normArr[i0 * 3 + 2] + normArr[i1 * 3 + 2]) * 0.5;
+        const l = Math.hypot(nx, ny, nz) || 1;
+        normArr.push(nx / l, ny / l, nz / l);
+      }
+      if (uvArr) uvArr.push((uvArr[i0 * 2] + uvArr[i1 * 2]) * 0.5, (uvArr[i0 * 2 + 1] + uvArr[i1 * 2 + 1]) * 0.5);
+      if (skIdxArr && skWtArr) {
+        const w0 = i0 * 4, w1 = i1 * 4;
+        const pairs = new Map();
+        for (let k = 0; k < 4; k++) {
+          if (skWtArr[w0 + k] > 0) pairs.set(skIdxArr[w0 + k], (pairs.get(skIdxArr[w0 + k]) || 0) + skWtArr[w0 + k] * 0.5);
+          if (skWtArr[w1 + k] > 0) pairs.set(skIdxArr[w1 + k], (pairs.get(skIdxArr[w1 + k]) || 0) + skWtArr[w1 + k] * 0.5);
+        }
+        const sorted = Array.from(pairs.entries()).sort((a, b) => b[1] - a[1]).slice(0, 4);
+        while (sorted.length < 4) sorted.push([0, 0]);
+        const sumW = sorted.reduce((s, p) => s + p[1], 0) || 1;
+        for (let k = 0; k < 4; k++) { skIdxArr.push(sorted[k][0]); skWtArr.push(sorted[k][1] / sumW); }
+      }
+      return newIdx;
+    };
+
+    const newIdx = [];
+    for (let t = 0; t < triCount; t++) {
+      const a = idx.getX(t * 3), b = idx.getX(t * 3 + 1), c = idx.getX(t * 3 + 2);
+      const ab = getMid(a, b), bc = getMid(b, c), ca = getMid(c, a);
+      newIdx.push(a, ab, ca, ab, b, bc, ca, bc, c, ab, bc, ca);
+    }
+
+    const out = new THREE.BufferGeometry();
+    out.setAttribute('position', new THREE.Float32BufferAttribute(posArr, 3));
+    if (normArr) out.setAttribute('normal', new THREE.Float32BufferAttribute(normArr, 3));
+    else out.computeVertexNormals();
+    if (uvArr) out.setAttribute('uv', new THREE.Float32BufferAttribute(uvArr, 2));
+    if (skIdxArr && skWtArr) {
+      out.setAttribute('skinIndex', new THREE.Uint16BufferAttribute(skIdxArr, 4));
+      out.setAttribute('skinWeight', new THREE.Float32BufferAttribute(skWtArr, 4));
+    }
+    out.setIndex(newIdx);
+    out.computeBoundingBox(); out.computeBoundingSphere();
+    return out;
+  }
+
+  function installPaintShaderOnMat(mat) {
+    if (!mat || mat.userData?._nxrPaintPatched) return;
+    const prevCompile = mat.onBeforeCompile;
+    const prevKey = typeof mat.customProgramCacheKey === 'function' ? mat.customProgramCacheKey() : '';
+    mat.customProgramCacheKey = () => prevKey + '_nxr_paint_v1';
+    mat.onBeforeCompile = (shader, renderer) => {
+      if (typeof prevCompile === 'function') prevCompile(shader, renderer);
+      if (!shader.vertexShader.includes('aPaintRGBA')) {
+        shader.vertexShader = shader.vertexShader
+          .replace('#include <common>', '#include <common>\nattribute vec4 aPaintRGBA;\nvarying vec4 vPaintRGBA;')
+          .replace('#include <begin_vertex>', '#include <begin_vertex>\nvPaintRGBA = aPaintRGBA;');
+      }
+      if (!shader.fragmentShader.includes('vPaintRGBA')) {
+        shader.fragmentShader = shader.fragmentShader
+          .replace('#include <common>', '#include <common>\nvarying vec4 vPaintRGBA;')
+          .replace('#include <color_fragment>', [
+            '#include <color_fragment>',
+            'if (vPaintRGBA.a > 0.004) {',
+            '  float origLuma = dot(diffuseColor.rgb, vec3(0.299, 0.587, 0.114));',
+            '  float detailMod = mix(1.0, clamp(origLuma * 1.45 + 0.42, 0.62, 1.25), 0.40);',
+            '  vec3 paintedCol = vPaintRGBA.rgb * detailMod;',
+            '  diffuseColor.rgb = mix(diffuseColor.rgb, paintedCol, clamp(vPaintRGBA.a, 0.0, 1.0));',
+            '}'
+          ].join('\n'));
+      }
+    };
+    mat.userData = mat.userData || {};
+    mat.userData._nxrPaintPatched = true;
+    mat.needsUpdate = true;
+  }
+
+  function sampleTexturePixels(mat) {
+    const tex = mat?.map;
+    if (!tex || !tex.image) return null;
+    try {
+      const img = tex.image;
+      const w = Math.min(128, img.width || img.naturalWidth || 128);
+      const h = Math.min(128, img.height || img.naturalHeight || 128);
+      const cv = document.createElement('canvas'); cv.width = w; cv.height = h;
+      const ctx = cv.getContext('2d');
+      ctx.drawImage(img, 0, 0, w, h);
+      return { data: ctx.getImageData(0, 0, w, h).data, w, h, flipY: tex.flipY !== false };
+    } catch (_) { return null; }
+  }
+
+  function preparePaintableMesh(mesh) {
+    if (paintDataCache.has(mesh)) return paintDataCache.get(mesh);
+
+    if (!mesh.userData._paintGeoCloned) {
+      let cloned = mesh.geometry.clone();
+      cloned = subdivideCoarseGeometry(cloned);
+      mesh.geometry = cloned;
+      mesh.userData._paintGeoCloned = true;
+    }
+
+    const g = mesh.geometry;
+    const nV = g.attributes.position.count;
+    if (!g.attributes.aPaintRGBA) {
+      g.setAttribute('aPaintRGBA', new THREE.BufferAttribute(new Float32Array(nV * 4), 4));
+    }
+
+    if (!mesh.userData._paintMatCloned) {
+      if (Array.isArray(mesh.material)) {
+        mesh.material = mesh.material.map((m) => { const c = m.clone(); installPaintShaderOnMat(c); return c; });
+      } else if (mesh.material) {
+        const c = mesh.material.clone(); installPaintShaderOnMat(c); mesh.material = c;
+      }
+      mesh.userData._paintMatCloned = true;
+    }
+    paintedMeshes.add(mesh);
+
+    // Build triangle vertex-adjacency graph + original albedo RGB + bone name per vertex
+    const adjSets = Array.from({ length: nV }, () => new Set());
+    const idx = g.index, pos = g.attributes.position, uv = g.attributes.uv, nrm = g.attributes.normal;
+    const triCount = idx ? idx.count / 3 : pos.count / 3;
+    for (let t = 0; t < triCount; t++) {
+      const a = idx ? idx.getX(t * 3) : t * 3;
+      const b = idx ? idx.getX(t * 3 + 1) : t * 3 + 1;
+      const c = idx ? idx.getX(t * 3 + 2) : t * 3 + 2;
+      if (a < nV && b < nV && c < nV) {
+        adjSets[a].add(b); adjSets[a].add(c);
+        adjSets[b].add(a); adjSets[b].add(c);
+        adjSets[c].add(a); adjSets[c].add(b);
+      }
+    }
+    // Also weld coincident seam vertices (UV seams share identical 3D positions) so flood-fill crosses UV seams cleanly!
+    const cellMap = new Map();
+    for (let i = 0; i < nV; i++) {
+      const key = `${Math.round(pos.getX(i) * 500)}_${Math.round(pos.getY(i) * 500)}_${Math.round(pos.getZ(i) * 500)}`;
+      const prev = cellMap.get(key);
+      if (prev !== undefined) { adjSets[prev].add(i); adjSets[i].add(prev); }
+      else cellMap.set(key, i);
+    }
+    const neighbors = adjSets.map((s) => Array.from(s));
+
+    const mat = Array.isArray(mesh.material) ? mesh.material[0] : mesh.material;
+    const matCol = mat?.color || new THREE.Color(1, 1, 1);
+    const texPx = sampleTexturePixels(mat);
+    const baseRGB = new Float32Array(nV * 3);
+    for (let i = 0; i < nV; i++) {
+      let r = matCol.r, gg = matCol.g, b = matCol.b;
+      if (texPx && uv) {
+        const u = ((uv.getX(i) % 1) + 1) % 1;
+        const vRaw = ((uv.getY(i) % 1) + 1) % 1;
+        const v = texPx.flipY ? (1 - vRaw) : vRaw;
+        const px = Math.min(texPx.w - 1, Math.max(0, Math.floor(u * texPx.w)));
+        const py = Math.min(texPx.h - 1, Math.max(0, Math.floor(v * texPx.h)));
+        const off = (py * texPx.w + px) * 4;
+        r *= texPx.data[off] / 255;
+        gg *= texPx.data[off + 1] / 255;
+        b *= texPx.data[off + 2] / 255;
+      }
+      baseRGB[i * 3] = r; baseRGB[i * 3 + 1] = gg; baseRGB[i * 3 + 2] = b;
+    }
+
+    const boneNames = new Array(nV).fill('');
+    if (mesh.isSkinnedMesh && mesh.skeleton?.bones?.length && g.attributes.skinIndex && g.attributes.skinWeight) {
+      const si = g.attributes.skinIndex, sw = g.attributes.skinWeight, bones = mesh.skeleton.bones;
+      for (let i = 0; i < nV; i++) {
+        let bestK = 0, bestW = -1;
+        for (let k = 0; k < 4; k++) { const w = sw.getComponent(i, k); if (w > bestW) { bestW = w; bestK = k; } }
+        const bi = si.getComponent(i, bestK);
+        boneNames[i] = (bones[bi]?.name || '').toLowerCase();
+      }
+    }
+
+    const data = { mesh, nV, neighbors, baseRGB, hasTex: !!texPx, boneNames, nrm };
+    paintDataCache.set(mesh, data);
+    return data;
+  }
+
+  // ------------------------------------------------------------------ 3. Live Brush Painting (Touch + Raycast)
+  function beginPaintSession() {
+    activeSession = {
+      colorHex: '#ef4444',
+      backups: new Map(),      // mesh -> Float32Array(aPaintRGBA)
+      seeds: new Map(),        // mesh -> Set<vertexIndex>
+      rootHits: new Map(),     // root -> hitCount
+      lastWorldPos: null
+    };
+  }
+
+  function paintVerticesAtWorldPoint(root, mesh, worldHit, color, radiusWorld) {
+    const data = preparePaintableMesh(mesh);
+    const paintAttr = mesh.geometry.attributes.aPaintRGBA;
+    if (!activeSession.backups.has(mesh)) {
+      activeSession.backups.set(mesh, new Float32Array(paintAttr.array));
+    }
+    let seedSet = activeSession.seeds.get(mesh);
+    if (!seedSet) { seedSet = new Set(); activeSession.seeds.set(mesh, seedSet); }
+
+    const pos = mesh.geometry.attributes.position;
+    const vWorld = new V3();
+    let count = 0;
+
+    for (let i = 0; i < data.nV; i++) {
+      if (mesh.isSkinnedMesh && typeof mesh.getVertexPosition === 'function') mesh.getVertexPosition(i, vWorld);
+      else vWorld.fromBufferAttribute(pos, i);
+      vWorld.applyMatrix4(mesh.matrixWorld);
+
+      const d = vWorld.distanceTo(worldHit);
+      if (d > radiusWorld) continue;
+
+      const w = smoothstep(radiusWorld, radiusWorld * 0.25, d) * 0.96;
+      const curA = paintAttr.getW(i);
+      const nextA = Math.max(curA, w);
+      const blend = curA > 0.01 ? (w * 0.65) : 1.0;
+
+      paintAttr.setXYZW(
+        i,
+        paintAttr.getX(i) * (1 - blend) + color.r * blend,
+        paintAttr.getY(i) * (1 - blend) + color.g * blend,
+        paintAttr.getZ(i) * (1 - blend) + color.b * blend,
+        nextA
+      );
+      seedSet.add(i);
+      count++;
+    }
+    if (count > 0) {
+      paintAttr.needsUpdate = true;
+      activeSession.rootHits.set(root, (activeSession.rootHits.get(root) || 0) + count);
+    }
+    return count;
+  }
+
+  function paintStrokeStep({ worldPoint, rayOrigin, rayDir, colorHex, radius = 0.036 }) {
+    if (!activeSession) beginPaintSession();
+    activeSession.colorHex = colorHex;
+    const col = new THREE.Color(colorHex);
+    const roots = gatherPaintableRoots();
+    if (!roots.length) return null;
+
+    let hitPoint = null, hitRoot = null, hitMesh = null;
+
+    // A. Raycast first when controller/mouse ray is provided
+    if (rayOrigin && rayDir) {
+      rc.set(rayOrigin, rayDir);
+      const rootObjs = roots.map((r) => r.root);
+      const hits = rc.intersectObjects(rootObjs, true).filter((h) => h.object?.isMesh);
+      if (hits.length) {
+        hitPoint = hits[0].point.clone();
+        hitMesh = hits[0].object;
+        hitRoot = roots.find((r) => {
+          let p = hitMesh;
+          while (p) { if (p === r.root) return true; p = p.parent; }
+          return false;
+        })?.root || null;
+      }
+    }
+
+    // B. Proximity touch around worldPoint (VR fingertip touching model directly)
+    if (!hitPoint && worldPoint) {
+      const boxTmp = new THREE.Box3(), clampTmp = new V3(), vTmp = new V3();
+      let bestDist = radius * 2.2;
+      for (const r of roots) {
+        r.root.updateMatrixWorld(true);
+        r.root.traverse((m) => {
+          if (!m.isMesh || !m.geometry?.attributes?.position) return;
+          boxTmp.setFromObject(m);
+          boxTmp.clampPoint(worldPoint, clampTmp);
+          if (clampTmp.distanceTo(worldPoint) > bestDist) return;
+
+          const pos = m.geometry.attributes.position;
+          const step = Math.max(1, Math.floor(pos.count / 240));
+          for (let i = 0; i < pos.count; i += step) {
+            if (m.isSkinnedMesh && typeof m.getVertexPosition === 'function') m.getVertexPosition(i, vTmp);
+            else vTmp.fromBufferAttribute(pos, i);
+            vTmp.applyMatrix4(m.matrixWorld);
+            const d = vTmp.distanceTo(worldPoint);
+            if (d < bestDist) { bestDist = d; hitPoint = vTmp.clone(); hitMesh = m; hitRoot = r.root; }
+          }
+        });
+      }
+    }
+
+    if (!hitPoint || !hitRoot) return null;
+    activeSession.lastWorldPos = hitPoint.clone();
+
+    // Paint all meshes of hitRoot touching the brush sphere (handles adjacent sub-meshes cleanly!)
+    hitRoot.traverse((m) => {
+      if (!m.isMesh || !m.geometry?.attributes?.position) return;
+      paintVerticesAtWorldPoint(hitRoot, m, hitPoint, col, radius);
+    });
+
+    return hitPoint;
+  }
+
+  // ------------------------------------------------------------------ 4. AI Semantic Awareness Fill
+  function computeRootLocalBox(root) {
+    if (APP.sculptAIMode?.computeLocalMeshBox) return APP.sculptAIMode.computeLocalMeshBox(root);
+    return new THREE.Box3().setFromObject(root);
+  }
+
+  function colorDistSq(rgbA, iA, rgbB, iB) {
+    const dr = rgbA[iA * 3] - rgbB[iB * 3];
+    const dg = rgbA[iA * 3 + 1] - rgbB[iB * 3 + 1];
+    const db = rgbA[iA * 3 + 2] - rgbB[iB * 3 + 2];
+    return dr * dr * 0.30 + dg * dg * 0.59 + db * db * 0.11;
+  }
+
+  async function runAwarenessFill({ targetRoot, targetLabel, colorHex, colorName, hint, onStatus }) {
+    const aiMod = APP.sculptAIMode;
+    if (!aiMod) return null;
+
+    targetRoot.updateMatrixWorld(true);
+    const invRoot = targetRoot.matrixWorld.clone().invert();
+    const localBox = computeRootLocalBox(targetRoot);
+    const sz = localBox.getSize(new V3()), ctr = localBox.getCenter(new V3());
+
+    // Gather painted seed statistics
+    let minSeedY = 1, maxSeedY = 0, totalSeeds = 0, totalVerts = 0;
+    const hitBones = new Map(), hitSubMeshes = [], allSubMeshes = [];
+    const vTmp = new V3(), seedRgbSum = [0, 0, 0];
+    let hasAnyTex = false;
+
+    targetRoot.traverse((m) => {
+      if (!m.isMesh || !m.geometry?.attributes?.position) return;
+      const data = preparePaintableMesh(m);
+      if (data.hasTex) hasAnyTex = true;
+      totalVerts += data.nV;
+      allSubMeshes.push({ mesh: m, name: m.name || m.userData?._sculptEditPart || 'mesh', verts: data.nV });
+
+      const seeds = activeSession.seeds.get(m);
+      if (!seeds || !seeds.size) return;
+
+      hitSubMeshes.push({ mesh: m, name: m.name || m.userData?._sculptEditPart || 'mesh', paintedCount: seeds.size, totalCount: data.nV });
+      const pos = m.geometry.attributes.position;
+      for (const vi of seeds) {
+        if (m.isSkinnedMesh && typeof m.getVertexPosition === 'function') m.getVertexPosition(vi, vTmp);
+        else vTmp.fromBufferAttribute(pos, vi);
+        vTmp.applyMatrix4(m.matrixWorld).applyMatrix4(invRoot);
+        const ny = clamp((vTmp.y - localBox.min.y) / Math.max(sz.y, 1e-4), 0, 1);
+        if (ny < minSeedY) minSeedY = ny;
+        if (ny > maxSeedY) maxSeedY = ny;
+
+        seedRgbSum[0] += data.baseRGB[vi * 3];
+        seedRgbSum[1] += data.baseRGB[vi * 3 + 1];
+        seedRgbSum[2] += data.baseRGB[vi * 3 + 2];
+
+        const bn = data.boneNames[vi];
+        if (bn) hitBones.set(bn, (hitBones.get(bn) || 0) + 1);
+        totalSeeds++;
+      }
+    });
+
+    if (totalSeeds === 0) return null;
+
+    const avgSeedRgb = [seedRgbSum[0] / totalSeeds, seedRgbSum[1] / totalSeeds, seedRgbSum[2] / totalSeeds];
+    const topBones = Array.from(hitBones.entries()).sort((a, b) => b[1] - a[1]).slice(0, 5).map((x) => x[0]);
+
+    // Render 4-view snapshot highlighting where the user painted in bright magenta/target color
+    const paintCol = new THREE.Color(colorHex);
+    const snap = aiMod.renderObjectViews(targetRoot, {
+      triColorFn: (m, ia) => {
+        const pa = m.geometry?.attributes?.aPaintRGBA;
+        if (pa && pa.getW(ia) > 0.08) return [Math.max(210, paintCol.r * 255), paintCol.g * 255, Math.max(120, paintCol.b * 255)];
+        return null;
+      }
+    });
+
+    onStatus && onStatus('AI segmenting painted part…', 'busy');
+
+    const sys = [
+      'You are an intelligent 3D Semantic Coloring & Awareness-Fill AI.',
+      'The user partially painted a 3D model shown in 4 views (the brushed paint marks appear brightly colored over the gray/shaded model).',
+      'Identify WHICH full garment/semantic part the user started coloring so we can automatically flood-fill the ENTIRE part cleanly without bleeding onto neighboring parts (e.g., if they colored part of the pants, fill ALL of both pant legs; stop at shirt, belt, skin, and shoes!).',
+      'Reply ONLY with 1 compact JSON object:',
+      '{"partLabel":"pants|shirt|jacket|dress|shoes|hat|hair|skin|car_body|wheel|...","symmetric":true,"yMin":0.08,"yMax":0.55,"colorTolerance":"tight|medium|loose","stopAtBones":["foot","toe","spine2","head","hand"],"fillWholeSubmesh":false}'
+    ].join('\n');
+
+    const usr = [
+      `Target Model: "${targetLabel}"`,
+      `User painted with color: ${colorName} (${colorHex})`,
+      `Painted height band (0=bottom, 1=top): ny=[${minSeedY.toFixed(2)} .. ${maxSeedY.toFixed(2)}]`,
+      `Sub-meshes in model (${allSubMeshes.length}): ${allSubMeshes.slice(0, 12).map((s) => s.name).join(', ')}`,
+      `Touched sub-meshes: ${hitSubMeshes.map((s) => `${s.name}(${s.paintedCount}/${s.totalCount})`).join(', ')}`,
+      topBones.length ? `Dominant skeleton bones under brush: ${topBones.join(', ')}` : '',
+      hint ? `User explicit hint: "${hint.rawVoice || hint.label}"` : ''
+    ].filter(Boolean).join('\n');
+
+    const raw = await aiMod.callAI(sys, usr, snap);
+    const plan = aiMod.extractJSON(raw) || {};
+
+    const partLabel = String(plan.partLabel || hint?.label || 'part').trim();
+    const symmetric = plan.symmetric !== false;
+    const yMin = clamp(Math.min(minSeedY - 0.05, Number(plan.yMin ?? (minSeedY - 0.14))), 0.0, 1.0);
+    const yMax = clamp(Math.max(maxSeedY + 0.05, Number(plan.yMax ?? (maxSeedY + 0.14))), 0.0, 1.0);
+    const tolMap = { tight: 0.014, medium: 0.032, loose: 0.068 };
+    const colDistThresh = tolMap[String(plan.colorTolerance || 'medium').toLowerCase()] || 0.032;
+    const stopBoneTokens = Array.isArray(plan.stopAtBones) ? plan.stopAtBones.map((b) => String(b).toLowerCase()) : [];
+
+    // Execute Semantic Awareness Fill across targetRoot's meshes
+    let filledVerts = 0;
+    const partWords = partLabel.toLowerCase().split(/\s+/).filter((w) => w.length > 2);
+
+    const isMatchingSubmesh = (mName) => {
+      const low = mName.toLowerCase();
+      return partWords.some((w) => low.includes(w));
+    };
+
+    // Pass A: If multi-part GLB has dedicated sub-meshes matching the painted sub-mesh or partLabel
+    const useSubmeshFill = allSubMeshes.length > 1 && (plan.fillWholeSubmesh || hitSubMeshes.some((hs) => isMatchingSubmesh(hs.name)));
+    if (useSubmeshFill) {
+      const targetSubSet = new Set(hitSubMeshes.map((h) => h.mesh));
+      if (symmetric) {
+        allSubMeshes.forEach((sm) => { if (isMatchingSubmesh(sm.name)) targetSubSet.add(sm.mesh); });
+      }
+      for (const m of targetSubSet) {
+        const data = preparePaintableMesh(m);
+        const pa = m.geometry.attributes.aPaintRGBA;
+        if (!activeSession.backups.has(m)) activeSession.backups.set(m, new Float32Array(pa.array));
+        for (let i = 0; i < data.nV; i++) {
+          pa.setXYZW(i, paintCol.r, paintCol.g, paintCol.b, 0.96);
+          filledVerts++;
+        }
+        pa.needsUpdate = true;
+      }
+    }
+
+    // Pass B: Boundary-Aware Graph Flood Fill (Essential for unified/single-mesh GLBs & detailed texture separation!)
+    if (!useSubmeshFill || filledVerts === 0) {
+      for (const sm of allSubMeshes) {
+        const m = sm.mesh;
+        const data = preparePaintableMesh(m);
+        const seeds = activeSession.seeds.get(m);
+        if (!seeds || !seeds.size) continue;
+
+        const pa = m.geometry.attributes.aPaintRGBA;
+        if (!activeSession.backups.has(m)) activeSession.backups.set(m, new Float32Array(pa.array));
+
+        const pos = m.geometry.attributes.position;
+        const nrm = data.nrm;
+        const nyArr = new Float32Array(data.nV);
+        const localPosArr = new Array(data.nV);
+        for (let i = 0; i < data.nV; i++) {
+          if (m.isSkinnedMesh && typeof m.getVertexPosition === 'function') m.getVertexPosition(i, vTmp);
+          else vTmp.fromBufferAttribute(pos, i);
+          vTmp.applyMatrix4(m.matrixWorld).applyMatrix4(invRoot);
+          localPosArr[i] = vTmp.clone();
+          nyArr[i] = clamp((vTmp.y - localBox.min.y) / Math.max(sz.y, 1e-4), 0, 1);
+        }
+
+        const visited = new Uint8Array(data.nV);
+        const queue = [];
+
+        // Enqueue original brush seeds + compute per-seed color reference
+        const seedSamples = [];
+        for (const vi of seeds) {
+          visited[vi] = 1;
+          queue.push(vi);
+          seedSamples.push(vi);
+        }
+
+        // Symmetric mirror seed injection (e.g. colored right pant leg -> also seeds left pant leg!)
+        if (symmetric) {
+          const mirrorStep = Math.max(1, Math.floor(seedSamples.length / 40));
+          for (let k = 0; k < seedSamples.length; k += mirrorStep) {
+            const sv = seedSamples[k];
+            const sp = localPosArr[sv];
+            const mirrorX = 2 * ctr.x - sp.x;
+            let bestMirror = -1, bestD2 = 0.012;
+            for (let j = 0; j < data.nV; j++) {
+              if (visited[j]) continue;
+              const lp = localPosArr[j];
+              const d2 = (lp.x - mirrorX) ** 2 + (lp.y - sp.y) ** 2 + (lp.z - sp.z) ** 2;
+              if (d2 < bestD2) {
+                if (!data.hasTex || colorDistSq(data.baseRGB, j, data.baseRGB, sv) <= colDistThresh * 1.4) {
+                  bestD2 = d2; bestMirror = j;
+                }
+              }
+            }
+            if (bestMirror >= 0 && !visited[bestMirror]) {
+              visited[bestMirror] = 1;
+              queue.push(bestMirror);
+            }
+          }
+        }
+
+        // Compute average texture variance across seeds to know if mesh has distinct colors vs uniform clay
+        let maxSeedSpread = 0;
+        for (let k = 0; k < seedSamples.length; k += Math.max(1, Math.floor(seedSamples.length / 20))) {
+          const sv = seedSamples[k];
+          const dr = data.baseRGB[sv * 3] - avgSeedRgb[0], dg = data.baseRGB[sv * 3 + 1] - avgSeedRgb[1], db = data.baseRGB[sv * 3 + 2] - avgSeedRgb[2];
+          maxSeedSpread = Math.max(maxSeedSpread, dr * dr * 0.3 + dg * dg * 0.59 + db * db * 0.11);
+        }
+        const effectiveColThresh = Math.max(colDistThresh, maxSeedSpread * 1.65);
+
+        let head = 0;
+        const filledIndices = [];
+        while (head < queue.length) {
+          const u = queue[head++];
+          filledIndices.push(u);
+
+          const nbrs = data.neighbors[u];
+          for (let k = 0; k < nbrs.length; k++) {
+            const v = nbrs[k];
+            if (visited[v]) continue;
+
+            // 1. Height band constraint
+            const vNy = nyArr[v];
+            if (vNy < yMin || vNy > yMax) continue;
+
+            // 2. Bone continuity constraint (stop at shoes/foot/head/hand if filling pants/shirt)
+            if (stopBoneTokens.length && data.boneNames[v]) {
+              const bn = data.boneNames[v];
+              if (stopBoneTokens.some((tok) => bn.includes(tok))) continue;
+            }
+
+            // 3. Original texture/albedo similarity check (stops cleanly at shirt/belt/skin borders!)
+            if (data.hasTex) {
+              const dr = data.baseRGB[v * 3] - avgSeedRgb[0];
+              const dg = data.baseRGB[v * 3 + 1] - avgSeedRgb[1];
+              const db = data.baseRGB[v * 3 + 2] - avgSeedRgb[2];
+              const distAvg = dr * dr * 0.30 + dg * dg * 0.59 + db * db * 0.11;
+              const distEdge = colorDistSq(data.baseRGB, v, data.baseRGB, u);
+              if (distAvg > effectiveColThresh && distEdge > effectiveColThresh * 0.75) continue;
+            } else if (nrm) {
+              // Untextured model: stop at sharp normal crease seams (> 48 deg)
+              const dotN = nrm.getX(u) * nrm.getX(v) + nrm.getY(u) * nrm.getY(v) + nrm.getZ(u) * nrm.getZ(v);
+              if (dotN < 0.66) continue;
+            }
+
+            visited[v] = 1;
+            queue.push(v);
+          }
+        }
+
+        // Apply solid color to filled interior & soft feathering on 1-ring border
+        for (const vi of filledIndices) {
+          pa.setXYZW(vi, paintCol.r, paintCol.g, paintCol.b, 0.95);
+          filledVerts++;
+        }
+        for (const vi of filledIndices) {
+          const nbrs = data.neighbors[vi];
+          for (let k = 0; k < nbrs.length; k++) {
+            const nb = nbrs[k];
+            if (!visited[nb] && nyArr[nb] >= yMin - 0.02 && nyArr[nb] <= yMax + 0.02) {
+              const prevA = pa.getW(nb);
+              if (prevA < 0.55) pa.setXYZW(nb, paintCol.r, paintCol.g, paintCol.b, 0.55);
+            }
+          }
+        }
+        pa.needsUpdate = true;
+      }
+    }
+
+    const burstPos = activeSession.lastWorldPos || new THREE.Box3().setFromObject(targetRoot).getCenter(new V3());
+    APP.sculptVFX?.spawnEffectBurst?.(burstPos, 0.25, paintCol.getHex());
+    return { partLabel, filledVerts };
+  }
+
+  async function finishPaintSession({ colorHex, colorName, awarenessFill, hint, onStatus }) {
+    if (!activeSession || activeSession.backups.size === 0) {
+      activeSession = null;
+      return { ok: false };
+    }
+
+    let fillInfo = null;
+    if (awarenessFill && activeSession.rootHits.size > 0) {
+      // Pick the primary model painted during this stroke
+      let primaryRoot = null, bestHits = 0;
+      activeSession.rootHits.forEach((cnt, root) => { if (cnt > bestHits) { bestHits = cnt; primaryRoot = root; } });
+      if (primaryRoot) {
+        const roots = gatherPaintableRoots();
+        const targetLabel = roots.find((r) => r.root === primaryRoot)?.label || primaryRoot.name || 'model';
+        try {
+          fillInfo = await runAwarenessFill({ targetRoot: primaryRoot, targetLabel, colorHex, colorName, hint, onStatus });
+          if (fillInfo?.partLabel) {
+            toast(`🎨 AI Fill: colored full ${fillInfo.partLabel}!`, 2400);
+          }
+        } catch (e) {
+          console.warn('[coloring_brush] awareness fill fallback:', e);
+        }
+      }
+    }
+
+    // Build undoable paint snapshot
+    const snapshot = new Map();
+    activeSession.backups.forEach((arr, mesh) => snapshot.set(mesh, arr));
+    activeSession = null;
+
+    const revertFn = () => {
+      snapshot.forEach((prevArr, mesh) => {
+        const pa = mesh?.geometry?.attributes?.aPaintRGBA;
+        if (pa) {
+          pa.array.set(prevArr);
+          pa.needsUpdate = true;
+        }
+      });
+    };
+
+    const statusText = fillInfo?.partLabel ? `Colored full ${fillInfo.partLabel}` : `Painted ${colorName}`;
+    return {
+      ok: true,
+      statusText,
+      undoRecord: { type: 'paint', label: statusText, revertFn }
+    };
+  }
+
+  function clearAllPaint() {
+    for (const mesh of paintedMeshes) {
+      const pa = mesh?.geometry?.attributes?.aPaintRGBA;
+      if (pa) { pa.array.fill(0); pa.needsUpdate = true; }
+    }
+    paintedMeshes.clear();
+    activeSession = null;
+  }
+
+  APP.coloringBrush = {
+    beginPaintSession,
+    paintStrokeStep,
+    finishPaintSession,
+    clearAllPaint
+  };
+
+  APP._coloringBrushCleanup = () => {
+    clearAllPaint();
+    APP.coloringBrush = null;
+  };
+})();
+@end
