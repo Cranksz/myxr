@@ -1,15 +1,17 @@
 # ======================================================================
-# generating_brush.txt — Intelligent GLB Catalog & Aligned Spawn Brush
-#   - Scans ALL folders in assets/glb/ (animals, art, characters,
-#     food, objects, scenes, etc.) + localStorage rate-limit backup
-#   - Uses sclupt_training.txt + 10-slice silhouette + color zones
-#     + AI semantic catalog reranker to pick the CLOSEST real GLB
-#   - SkinnedMesh-safe cloning + PCA/bend tight-bounds alignment
+# generating_brush.txt — Intelligent GLB Catalog & Aligned Spawn Brush (v3)
+#   - Scans ALL folders inside assets/glb/ (animals, art, characters,
+#     food, objects, scenes, etc.) + assets/ + APP.importedGLBs
+#   - Supports files >1MB on private repos via Git Blobs API (sha) +
+#     signed download_url + public raw.githubusercontent.com
+#   - Uses sclupt_training.txt / sculpt_training.txt + 10-slice profile
+#     + color zones + forced AI catalog matching (JSON + plain text)
+#   - Clear diagnostic toasts so you always know what matched or failed
 # ======================================================================
 
 @ability: sculpt_generating_brush_core
 @autorun
-@desc: Generating Brush: analyzes drawing details & colors using sclupt_training.txt, picks the closest GLB from assets/glb/*, aligns & morphs it.
+@desc: Generating Brush: analyzes drawing details & colors using sculpt_training.txt, picks the closest GLB from assets/glb/*, aligns & morphs it.
 @match: generating brush core | glb generating brush
 @code:
 (function () {
@@ -18,7 +20,7 @@
   const V3 = THREE.Vector3;
   const UP = new V3(0, 1, 0);
   const clamp = (x, a, b) => Math.max(a, Math.min(b, x));
-  const toast = (m, ms = 2400) => { try { APP.ui?.toast?.(m, ms); } catch (_) {} };
+  const toast = (m, ms = 2600) => { try { APP.ui?.toast?.(m, ms); } catch (_) {} };
   const normName = (s) => String(s || '')
     .replace(/\.(glb|gltf)$/i, '')
     .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
@@ -26,7 +28,7 @@
     .replace(/[^a-z0-9]+/g, ' ')
     .trim();
 
-  const GLB_INDEX_CACHE_KEY = 'APP_CACHE_GLB_INDEX_V2';
+  const GLB_INDEX_CACHE_KEY = 'APP_CACHE_GLB_INDEX_V3';
   const COMMON_SUBFOLDERS = [
     'animals', 'art', 'characters', 'food', 'objects', 'scenes',
     'vehicles', 'weapons', 'furniture', 'nature', 'plants', 'tools',
@@ -81,12 +83,13 @@
     return String(p || '').split('/').map((seg) => encodeURIComponent(seg)).join('/');
   }
 
-  function addEntry(map, name, pathStr, url, repoMeta) {
+  function upsertEntry(map, name, pathStr, url, repoMeta, sha = '') {
     const clean = normName(name);
     if (!clean) return;
     const cat = detectCategory(pathStr || url);
     const key = `${cat}:${clean}:${name.toLowerCase()}`;
-    if (!map.has(key)) {
+    const existing = map.get(key);
+    if (!existing) {
       map.set(key, {
         name,
         cleanName: clean,
@@ -94,8 +97,14 @@
         path: pathStr || url,
         category: cat,
         url,
+        sha: sha || '',
         repoMeta: repoMeta || null
       });
+    } else {
+      // Upgrade with signed download_url or git blob sha if previously missing
+      if (url && url.includes('token=')) existing.url = url;
+      if (sha && !existing.sha) existing.sha = sha;
+      if (repoMeta && !existing.repoMeta) existing.repoMeta = repoMeta;
     }
   }
 
@@ -124,7 +133,7 @@
       const subDirs = [];
       for (const it of list) {
         if (it.type === 'file' && /\.(glb|gltf)$/i.test(it.name)) {
-          addEntry(map, it.name, it.path, it.download_url || `./${it.path}`, { ...r, branch });
+          upsertEntry(map, it.name, it.path, it.download_url || `./${it.path}`, { ...r, branch }, it.sha || '');
         } else if (it.type === 'dir' && depth < 4) {
           subDirs.push(it.path);
         }
@@ -154,7 +163,7 @@
       try { if (APP.importedGLBs && APP.importedGLBs.size === 0) await APP.scanRepoAssets?.(); } catch (_) {}
       APP.importedGLBs && APP.importedGLBs.forEach((v, k) => {
         const fname = v.name || k;
-        if (/\.(glb|gltf)$/i.test(fname) || v.url) addEntry(map, fname, v.path || v.url, v.url, r);
+        if (/\.(glb|gltf)$/i.test(fname) || v.url) upsertEntry(map, fname, v.path || v.url, v.url, r, v.sha || '');
       });
 
       if (r && r.owner && r.name) {
@@ -174,7 +183,7 @@
                   if (it.type === 'blob' && /\.(glb|gltf)$/i.test(it.path)) {
                     const fname = it.path.split('/').pop();
                     const rawUrl = `https://raw.githubusercontent.com/${r.owner}/${r.name}/${encodeURIComponent(branch)}/${encodePath(it.path)}`;
-                    addEntry(map, fname, it.path, rawUrl, { ...r, branch });
+                    upsertEntry(map, fname, it.path, rawUrl, { ...r, branch }, it.sha || '');
                   }
                 }
                 break;
@@ -183,6 +192,7 @@
           } catch (_) {}
         }
 
+        // For private repos (or if git/trees failed/was empty), also fetch signed download_urls via Contents API
         if (!treeOk || map.size === 0 || r.pat) {
           const okGlb = await scanContentsDir(r, branch, 'assets/glb', headers, map, 0);
           if (!okGlb) await scanContentsDir(r, branch, 'assets', headers, map, 0);
@@ -192,14 +202,16 @@
       if (map.size > 0) {
         glbEntries = Array.from(map.values());
         try {
-          localStorage.setItem(GLB_INDEX_CACHE_KEY, JSON.stringify({ repoSig, ts: now, entries: glbEntries.map((e) => ({ name: e.name, path: e.path, url: e.url, category: e.category })) }));
+          localStorage.setItem(GLB_INDEX_CACHE_KEY, JSON.stringify({
+            repoSig, ts: now,
+            entries: glbEntries.map((e) => ({ name: e.name, path: e.path, url: e.url, category: e.category, sha: e.sha }))
+          }));
         } catch (_) {}
       } else {
-        // Fallback to cached catalog if GitHub API was temporarily rate-limited
         try {
           const cached = JSON.parse(localStorage.getItem(GLB_INDEX_CACHE_KEY) || 'null');
           if (cached && Array.isArray(cached.entries) && cached.entries.length) {
-            for (const c of cached.entries) addEntry(map, c.name, c.path, c.url, r);
+            for (const c of cached.entries) upsertEntry(map, c.name, c.path, c.url, r, c.sha || '');
           }
         } catch (_) {}
         glbEntries = Array.from(map.values());
@@ -262,13 +274,12 @@
     if (prefNorm) {
       const exactPref = list.find((e) => e.cleanName === prefNorm || normName(e.name) === prefNorm);
       if (exactPref) return exactPref;
-      // Fuzzy match if AI returned slight variation of catalog filename
       let bestFuzzy = null, bestRatio = 0;
       for (const e of list) {
         if (e.cleanName.includes(prefNorm) || prefNorm.includes(e.cleanName)) return e;
         const d = editDistance(e.cleanName, prefNorm);
         const sim = 1 - d / Math.max(e.cleanName.length, prefNorm.length, 1);
-        if (sim > 0.72 && sim > bestRatio) { bestRatio = sim; bestFuzzy = e; }
+        if (sim > 0.68 && sim > bestRatio) { bestRatio = sim; bestFuzzy = e; }
       }
       if (bestFuzzy) return bestFuzzy;
     }
@@ -297,9 +308,9 @@
     const training = aiMod.getTrainingContext ? aiMod.getTrainingContext() : '';
     const sys = [
       'You match a 3D drawing to the SINGLE CLOSEST existing GLB file in the repository.',
-      'Do NOT invent missing filenames (like person_in_jeans.glb); pick the closest actual file from the catalog.',
-      training ? `Training Rules & Memory (from sclupt_training.txt):\n${training}` : '',
-      'Reply ONLY with 1 compact JSON object: {"match":"exact_glb_name_without_ext_or_none","reason":"short reason"}'
+      'Do NOT invent missing filenames; you MUST pick the closest real file from the catalog below.',
+      training ? `Training Rules & Memory:\n${training}` : '',
+      'Reply ONLY with JSON: {"match":"exact_glb_name_without_ext","reason":"short reason"}'
     ].filter(Boolean).join('\n');
     const usr = [
       `Drawing analysis: label="${spec.label}", details="${spec.details || ''}", colors="${colorProf?.summary || ''}"`,
@@ -309,12 +320,21 @@
     try {
       const raw = await aiMod.callAI(sys, usr, snap);
       const parsed = aiMod.extractJSON(raw);
-      const m = String(parsed?.match || '').trim();
-      if (!m || m.toLowerCase() === 'none') return null;
-      return matchLocalCatalog(list, [m], m, '');
-    } catch (_) {
-      return null;
-    }
+      let m = String(parsed?.match || '').trim();
+      if (m && m.toLowerCase() !== 'none') {
+        const hit = matchLocalCatalog(list, [m], m, '');
+        if (hit) return hit;
+      }
+      // Plain-text fallback: scan AI text directly for any catalog filename
+      const rawLow = String(raw || '').toLowerCase();
+      const sorted = [...list].sort((a, b) => b.cleanName.length - a.cleanName.length);
+      for (const e of sorted) {
+        if (rawLow.includes(e.name.toLowerCase()) || new RegExp(`\\b${e.cleanName}\\b`, 'i').test(rawLow)) {
+          return e;
+        }
+      }
+    } catch (_) {}
+    return null;
   }
 
   async function findGLB(keywords, preferredMatch = '', categoryHint = '') {
@@ -324,7 +344,6 @@
     const hit = matchLocalCatalog(list, keywords, preferredMatch, categoryHint);
     if (hit) return hit;
 
-    // Relative static file probe fallback
     const expanded = expandKeywords(keywords);
     for (const kw of expanded.slice(0, 4)) {
       const slug = kw.replace(/\s+/g, ''), slugDash = kw.replace(/\s+/g, '_');
@@ -357,10 +376,27 @@
     return clone;
   }
 
-  async function fetchGLBAsBlobIfNeeded(entryOrUrl) {
+  async function resolveLoadableUrl(entryOrUrl) {
     const entry = typeof entryOrUrl === 'string' ? { url: entryOrUrl } : entryOrUrl;
     if (!entry.repoMeta?.pat) return entry.url;
+
+    // 1. If we already have a signed download_url from Contents API, prefer it!
+    if (entry.url && entry.url.includes('token=')) return entry.url;
+
     const r = entry.repoMeta;
+    // 2. For private repos & files > 1MB, GitHub Blobs API supports up to 100 MB!
+    if (entry.sha) {
+      try {
+        const blobApi = `https://api.github.com/repos/${r.owner}/${r.name}/git/blobs/${entry.sha}`;
+        const res = await fetch(blobApi, { headers: { Authorization: 'Bearer ' + r.pat, Accept: 'application/vnd.github.raw' } });
+        if (res.ok) {
+          const bUrl = URL.createObjectURL(await res.blob());
+          createdBlobUrls.push(bUrl);
+          return bUrl;
+        }
+      } catch (_) {}
+    }
+    // 3. Fallback to Contents API for small files
     if (entry.path && !entry.path.startsWith('http')) {
       try {
         const apiUrl = `https://api.github.com/repos/${r.owner}/${r.name}/contents/${encodePath(entry.path)}?ref=${encodeURIComponent(r.branch || 'main')}`;
@@ -379,7 +415,7 @@
     const key = typeof entryOrUrl === 'string' ? entryOrUrl : (entryOrUrl.path || entryOrUrl.url);
     if (!glbCache.has(key)) {
       glbCache.set(key, (async () => {
-        const resolvedUrl = await fetchGLBAsBlobIfNeeded(entryOrUrl);
+        const resolvedUrl = await resolveLoadableUrl(entryOrUrl);
         return await new Promise((res, rej) => {
           APP.gltfLoader.load(
             resolvedUrl,
@@ -558,11 +594,16 @@
     if (!aiMod) throw new Error('ai_mode.txt not loaded');
     const list = await collectGLBs(glbEntries.length === 0);
 
+    if (!list.length) {
+      const r = inferRepoInfo();
+      toast(`⚠ 0 GLBs found (${r ? `${r.owner}/${r.name}` : 'no APP.repo'}) — using AI fallback`, 3400);
+    }
+
     const fallbackHex = activeColor?.hex || '#b89c72';
     let spec = hint ? aiMod.specFromHint(hint, colorProf, customColorPicked, fallbackHex) : null;
 
     if (!spec) {
-      onStatus && onStatus('Analyzing details + colors + GLB catalog…', 'busy');
+      onStatus && onStatus(`Matching against ${list.length} GLBs…`, 'busy');
       spec = await aiMod.recognizeFast(snap, base, strokes, nearby, colorProf, {
         catalogHint: getCatalogSummary(),
         forceCatalogPick: list.length > 0,
@@ -572,15 +613,14 @@
       aiMod.trainShapeSignature(spec, base, strokes, colorProf, nearby?.[0]);
     }
 
-    toast(`Recognized: "${spec.label}"`, 1600);
-    onStatus && onStatus(`Matching GLB for "${spec.label}"…`, 'busy');
+    toast(`AI saw: "${spec.label}"${spec.catalogMatch ? ` → ${spec.catalogMatch}` : ''}`, 1900);
+    onStatus && onStatus(`Searching GLBs for "${spec.label}"…`, 'busy');
 
     let hit = await findGLB(spec.keywords.concat([spec.label]), spec.catalogMatch, spec.category || '');
     if (!alive()) return null;
 
-    // Semantic catalog reranker fallback: if local token scoring missed, ask AI to pick the closest actual file!
     if (!hit && list.length > 0) {
-      onStatus && onStatus('Finding closest GLB match…', 'busy');
+      onStatus && onStatus('Picking closest GLB from repo…', 'busy');
       hit = await pickClosestCatalogWithAI(list, spec, colorProf, snap);
       if (!alive()) return null;
     }
@@ -590,19 +630,18 @@
         onStatus && onStatus(`Loading ${hit.name}…`, 'busy');
         const loaded = await loadGLB(hit);
         if (!alive()) return null;
-        toast(`Matrix Morphing → ${hit.name} (${hit.category})`, 1900);
+        toast(`✓ Spawning ${hit.name} (${hit.category})`, 2000);
         const holder = conformAndFitToDrawing(loaded.model, base);
-        spec.label = spec.label || normName(hit.name);
+        spec.label = normName(hit.name) || spec.label;
         return { holder, spec, animations: loaded.animations || [], glbHit: hit };
       } catch (e) {
         console.warn('[generating_brush] GLB load failed:', hit.path, e);
-        toast(`GLB load error (${hit.name}): ${e?.message || e}`, 3000);
+        toast(`GLB load error (${hit.name}): ${e?.message || e}`, 3600);
+        return { abortedByError: true };
       }
     }
 
-    const r = inferRepoInfo();
-    const diag = !r ? 'No GitHub repo info' : `${glbEntries.length} GLBs indexed`;
-    toast(`No GLB match for "${spec.label}" (${diag}) — AI fallback`, 2800);
+    toast(`No GLB matched "${spec.label}" (${list.length} GLBs indexed) — AI fallback`, 3000);
     return null;
   }
 
