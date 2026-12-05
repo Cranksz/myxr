@@ -1,15 +1,14 @@
 # ======================================================================
-# ai_mode.txt — Fast AI 4-View + Rational Context + Alignment Engine (v4)
-#   - Safe SkinnedMesh world-vertex evaluation (no double-scaling)
-#   - detectCharacterFrontDir(): finds real character front direction
-#     (foot/toe & face skewness) so hats/glasses/beards never go on back
-#   - detectAttachmentOrientation(): aligns cap visor & glasses forward
-#   - analyzeCharacterRegions() + enforceRationalContext()
+# ai_mode.txt — Fast AI 4-View + Rational Context + Training Engine (v5)
+#   - Budgeted renderObjectViews (never stalls on multi-mesh GLBs)
+#   - sculpt_training.txt + AI geometric intelligence improvisation
+#   - Safe SkinnedMesh world-vertex evaluation + fake-mesh filtering
+#   - Yaw-safe front/attachment alignment (never flips upside-down)
 # ======================================================================
 
 @ability: sculpt_ai_mode_core
 @autorun
-@desc: Pure AI 3D recognition & sculpting with rational spatial context, true front-direction & attachment orientation alignment, and sculpt_training.txt memory.
+@desc: Pure AI 3D recognition & sculpting driven by sculpt_training.txt + AI intelligence, rational spatial context, and yaw-safe alignment.
 @match: sculpt ai mode | ai mode core
 @code:
 (function () {
@@ -21,9 +20,29 @@
   const shade = (hex, f) => '#' + [1, 3, 5].map((i) => Math.round(parseInt(hex.slice(i, i + 2), 16) * f).toString(16).padStart(2, '0')).join('');
   const safeColor = (c, d) => { try { return new THREE.Color(c).getHexString(); } catch (_) { return d; } };
   const r3 = (a) => a.map((x) => +x.toFixed(3));
-  const strokeLen = (s) => { let l = 0; for (let i = 1; i < s.pts.length; i++) l += s.pts[i].distanceTo(s.pts[i - 1]); return l; };
   const toast = (m, ms = 2400) => { try { APP.ui?.toast?.(m, ms); } catch (_) {} };
   const withTimeout = (p, ms, msg) => new Promise((res, rej) => { const t = setTimeout(() => rej(new Error(msg)), ms); p.then((v) => { clearTimeout(t); res(v); }, (e) => { clearTimeout(t); rej(e); }); });
+
+  function isRealVisibleMesh(m, stopAt = null) {
+    if (!m || !m.isMesh || !m.geometry?.attributes?.position || m.geometry.attributes.position.count < 3) return false;
+    if (/collider|hitbox|proxy|bounds|helper|gizmo|debug|shadow_plane|workfloor|outline|active_vfx|warp_lens/i.test(m.name || '')) return false;
+    let cur = m, depth = 0;
+    while (cur && depth++ < 32) {
+      if (cur.visible === false) return false;
+      if (cur === stopAt) break;
+      cur = cur.parent;
+    }
+    const mats = Array.isArray(m.material) ? m.material : [m.material];
+    return mats.some((mt) => !mt || (mt.visible !== false && !(mt.transparent && mt.opacity <= 0.02)));
+  }
+
+  function yawQuatFromDirs(fromDir, toDir) {
+    const a = fromDir.clone().setY(0), b = toDir.clone().setY(0);
+    if (a.lengthSq() < 1e-6 || b.lengthSq() < 1e-6) return new THREE.Quaternion();
+    a.normalize(); b.normalize();
+    const angle = Math.atan2(a.z * b.x - a.x * b.z, a.x * b.x + a.z * b.z);
+    return new THREE.Quaternion().setFromAxisAngle(UP, angle);
+  }
 
   // ------------------------------------------------------------------ Training Memory (sculpt_training.txt / sclupt_training.txt)
   const TRAIN_FILES = ['sculpt_training.txt', 'sclupt_training.txt'];
@@ -52,12 +71,19 @@
     } catch (_) {}
   }
 
-  function getTrainingContext() {
+  function getTrainingContext(focusLabel = '') {
     try {
       const raw = getRawTrainingText(); if (!raw) return '';
-      const lines = raw.split(/\r?\n/).filter((l) => l && !l.startsWith('[SHAPE_SIG]'));
-      if (lines.length <= 44) return lines.join('\n').slice(0, 2200);
-      return (lines.slice(0, 26).join('\n') + '\n...\n' + lines.slice(-16).join('\n')).slice(0, 2200);
+      const lines = raw.split(/\r?\n/).map((l) => l.trim()).filter((l) => l && !l.startsWith('[SHAPE_SIG]'));
+      if (!lines.length) return '';
+      const kw = String(focusLabel || '').toLowerCase().trim();
+      if (!kw) {
+        if (lines.length <= 55) return lines.join('\n').slice(0, 3600);
+        return (lines.slice(0, 30).join('\n') + '\n...\n' + lines.slice(-24).join('\n')).slice(0, 3600);
+      }
+      const focused = lines.filter((l) => l.toLowerCase().includes(kw) || /^\[?(RULE|CORRECTION|MISTAKE|STYLE|TRAIN)/i.test(l));
+      const general = lines.filter((l) => !focused.includes(l));
+      return focused.slice(-30).concat(general.slice(-20)).join('\n').slice(0, 3600);
     } catch (_) { return ''; }
   }
 
@@ -206,7 +232,7 @@
     return out.fromBufferAttribute(posAttr, i).applyMatrix4(m.matrixWorld);
   }
 
-  // ------------------------------------------------------------------ 4-View Renderers (96x96 fast render)
+  // ------------------------------------------------------------------ 4-View Renderers (Total-Triangle-Budgeted, Freeze-Proof)
   function render3Views(out, strokes, yawQ, fallbackColor) {
     const PW = 96, cv = document.createElement('canvas'); cv.width = PW * 4; cv.height = PW;
     const c = cv.getContext('2d'), Pp = out.positions, I = out.indices, nT = I.length / 3, nV = Pp.length / 3;
@@ -265,19 +291,32 @@
   function renderObjectViews(rootObj, opts = {}) {
     if (!rootObj) return null;
     rootObj.updateMatrixWorld(true);
-    rootObj.traverse((m) => { if (m.isSkinnedMesh) { try { m.skeleton?.update?.(); } catch (_) {} } });
+    const meshes = [];
+    let totalTriAll = 0;
+    rootObj.traverse((m) => {
+      if (!isRealVisibleMesh(m, rootObj)) return;
+      if (m.isSkinnedMesh) { try { m.skeleton?.update?.(); } catch (_) {} }
+      const g = m.geometry, pos = g.attributes.position, idx = g.index;
+      const tc = idx ? Math.floor(idx.count / 3) : Math.floor(pos.count / 3);
+      if (tc > 0) { meshes.push({ m, g, pos, idx, tc }); totalTriAll += tc; }
+    });
+
     const PW = 96, cv = document.createElement('canvas'); cv.width = PW * 4; cv.height = PW;
     const c = cv.getContext('2d'), tris = [], bounds = new THREE.Box3();
     const va = new V3(), vb = new V3(), vc = new V3(), e1 = new V3(), e2 = new V3(), nrm = new V3();
+    const MAX_TOTAL_TRIS = 1600;
 
-    rootObj.traverse((m) => {
-      if (!m.isMesh || !m.geometry?.attributes?.position) return;
-      const g = m.geometry, pos = g.attributes.position, idx = g.index, paintAttr = g.attributes.aPaintRGBA || null;
+    for (const item of meshes) {
+      const { m, g, pos, idx, tc } = item;
+      const quota = Math.max(12, Math.round((tc / Math.max(1, totalTriAll)) * MAX_TOTAL_TRIS));
+      const stride = Math.max(1, Math.ceil(tc / quota));
+      const paintAttr = g.attributes.aPaintRGBA || null;
       const matObj = Array.isArray(m.material) ? m.material[0] : m.material;
       const baseHex = matObj?.color ? [matObj.color.r * 210, matObj.color.g * 210, matObj.color.b * 210] : [175, 185, 198];
-      const triCount = idx ? idx.count / 3 : pos.count / 3, stride = Math.max(1, Math.ceil(triCount / 450));
-      for (let t = 0; t < triCount; t += stride) {
+
+      for (let t = 0; t < tc; t += stride) {
         const ia = idx ? idx.getX(t * 3) : t * 3, ib = idx ? idx.getX(t * 3 + 1) : t * 3 + 1, ic = idx ? idx.getX(t * 3 + 2) : t * 3 + 2;
+        if (ia >= pos.count || ib >= pos.count || ic >= pos.count) continue;
         safeReadWorldVert(m, pos, ia, va); safeReadWorldVert(m, pos, ib, vb); safeReadWorldVert(m, pos, ic, vc);
         if (!Number.isFinite(va.x) || !Number.isFinite(vb.x) || !Number.isFinite(vc.x)) continue;
         bounds.expandByPoint(va); bounds.expandByPoint(vb); bounds.expandByPoint(vc);
@@ -287,7 +326,7 @@
         else if (paintAttr && paintAttr.getW(ia) > 0.08) { const a = clamp(paintAttr.getW(ia), 0, 1); r = r * (1 - a) + paintAttr.getX(ia) * 255 * a; gg = gg * (1 - a) + paintAttr.getY(ia) * 255 * a; b = b * (1 - a) + paintAttr.getZ(ia) * 255 * a; }
         tris.push({ ax: va.x, ay: va.y, az: va.z, bx: vb.x, by: vb.y, bz: vb.z, cx: vc.x, cy: vc.y, cz: vc.z, nx: nrm.x, ny: nrm.y, nz: nrm.z, r: clamp(r, 20, 255), g: clamp(gg, 20, 255), b: clamp(b, 20, 255) });
       }
-    });
+    }
 
     const strokes = opts.strokes || []; for (const s of strokes) for (const p of s.pts) bounds.expandByPoint(p);
     if (bounds.isEmpty()) return null;
@@ -399,8 +438,8 @@
     rootObj.traverse((m) => { if (m.isSkinnedMesh) { try { m.skeleton?.update?.(); } catch (_) {} } });
     const invP = rootObj.matrixWorld.clone().invert(), box = new THREE.Box3(), v = new V3();
     rootObj.traverse((m) => {
-      if (!m.isMesh || !m.geometry?.attributes?.position) return;
-      const pos = m.geometry.attributes.position, step = Math.max(1, Math.floor(pos.count / 450));
+      if (!isRealVisibleMesh(m, rootObj)) return;
+      const pos = m.geometry.attributes.position, step = Math.max(1, Math.floor(pos.count / 320));
       for (let i = 0; i < pos.count; i += step) {
         safeReadWorldVert(m, pos, i, v).applyMatrix4(invP);
         if (Number.isFinite(v.x) && Number.isFinite(v.y) && Number.isFinite(v.z)) box.expandByPoint(v);
@@ -413,14 +452,13 @@
   function detectCharacterFrontDir(rootObj, regions, drawLocalCenter = null) {
     rootObj.updateMatrixWorld(true);
     const invRoot = rootObj.matrixWorld.clone().invert();
-    const hb = regions.headBox, hCtr = regions.headCenter, fb = regions.fullBox, fSz = regions.fullSize, fCtr = regions.fullCenter;
+    const hCtr = regions.headCenter, fb = regions.fullBox, fSz = regions.fullSize, fCtr = regions.fullCenter;
     const footPts = [], headPts = regions.headPts || [], vTmp = new V3();
 
-    // 1. Feet/Toes protrusion test (strongest indicator on any standing character: toes stick out 3x more than heels!)
     if (regions.isFullBody) {
       rootObj.traverse((m) => {
-        if (!m.isMesh || !m.geometry?.attributes?.position) return;
-        const pos = m.geometry.attributes.position, step = Math.max(1, Math.floor(pos.count / 450));
+        if (!isRealVisibleMesh(m, rootObj)) return;
+        const pos = m.geometry.attributes.position, step = Math.max(1, Math.floor(pos.count / 350));
         for (let i = 0; i < pos.count; i += step) {
           safeReadWorldVert(m, pos, i, vTmp).applyMatrix4(invRoot);
           if (!Number.isFinite(vTmp.x)) continue;
@@ -436,18 +474,15 @@
       let mx = 0, mz = 0;
       testPts.forEach((p) => { mx += p.x - refCtr.x; mz += p.z - refCtr.z; });
       mx /= testPts.length; mz /= testPts.length;
-      // Also measure skewness (max protrusion relative to mean)
       let xMin = Infinity, xMax = -Infinity, zMin = Infinity, zMax = -Infinity;
       testPts.forEach((p) => {
         const dx = p.x - (refCtr.x + mx), dz = p.z - (refCtr.z + mz);
         if (dx < xMin) xMin = dx; if (dx > xMax) xMax = dx;
         if (dz < zMin) zMin = dz; if (dz > zMax) zMax = dz;
       });
-      const skewX = xMax + xMin, skewZ = zMax + zMin;
-      const sx = mx * 0.4 + skewX, sz = mz * 0.4 + skewZ;
+      const sx = mx * 0.4 + (xMax + xMin), sz = mz * 0.4 + (zMax + zMin);
       if (Math.hypot(sx, sz) > 0.012) {
         const dir = Math.abs(sz) >= Math.abs(sx) ? new V3(0, 0, sz >= 0 ? 1 : -1) : new V3(sx >= 0 ? 1 : -1, 0, 0);
-        // If user drew in front of face (e.g. for glasses/beard/mustache), verify consistency!
         if (drawLocalCenter) {
           const toDraw = new V3(drawLocalCenter.x - hCtr.x, 0, drawLocalCenter.z - hCtr.z);
           if (toDraw.lengthSq() > 1e-4 && toDraw.dot(dir) < -0.25) {
@@ -463,7 +498,6 @@
         return Math.abs(toDraw.z) >= Math.abs(toDraw.x) ? new V3(0, 0, toDraw.z >= 0 ? 1 : -1) : new V3(toDraw.x >= 0 ? 1 : -1, 0, 0);
       }
     }
-    // Default: face toward camera!
     if (APP.camera) {
       const camLocal = APP.camera.getWorldPosition(new V3()).applyMatrix4(invRoot).sub(hCtr).setY(0);
       if (camLocal.lengthSq() > 1e-4) return Math.abs(camLocal.z) >= Math.abs(camLocal.x) ? new V3(0, 0, camLocal.z >= 0 ? 1 : -1) : new V3(camLocal.x >= 0 ? 1 : -1, 0, 0);
@@ -471,46 +505,42 @@
     return new V3(0, 0, 1);
   }
 
-  // Orients an attachment asset (cap, hat, glasses) so its front (+Z) & up (+Y) are canonical!
   function orientAttachmentCanonical(partObj, role) {
     partObj.updateMatrixWorld(true);
     const pts = [], vTmp = new V3(), box = new THREE.Box3();
     partObj.traverse((m) => {
-      if (!m.isMesh || !m.geometry?.attributes?.position) return;
-      const pos = m.geometry.attributes.position, step = Math.max(1, Math.floor(pos.count / 450));
+      if (!isRealVisibleMesh(m, partObj)) return;
+      const pos = m.geometry.attributes.position, step = Math.max(1, Math.floor(pos.count / 350));
       for (let i = 0; i < pos.count; i += step) {
         safeReadWorldVert(m, pos, i, vTmp);
         if (Number.isFinite(vTmp.x)) { pts.push(vTmp.clone()); box.expandByPoint(vTmp); }
       }
     });
     if (pts.length < 8 || box.isEmpty()) return;
-    const sz = box.getSize(new V3()), ctr = box.getCenter(new V3());
+    const sz = box.getSize(new V3());
 
     if (role === 'glasses') {
-      // Widest horizontal axis must be X (left-right); front end (+Z) has more vertices (lenses/bridge vs temple tips)!
       if (sz.z > sz.x * 1.15) partObj.rotation.y += Math.PI * 0.5;
       partObj.updateMatrixWorld(true);
       const pts2 = [], b2 = new THREE.Box3();
       partObj.traverse((m) => {
-        if (!m.isMesh || !m.geometry?.attributes?.position) return;
-        const pos = m.geometry.attributes.position, step = Math.max(1, Math.floor(pos.count / 300));
+        if (!isRealVisibleMesh(m, partObj)) return;
+        const pos = m.geometry.attributes.position, step = Math.max(1, Math.floor(pos.count / 240));
         for (let i = 0; i < pos.count; i += step) { safeReadWorldVert(m, pos, i, vTmp); pts2.push(vTmp.clone()); b2.expandByPoint(vTmp); }
       });
       const c2 = b2.getCenter(new V3());
-      let zMean = 0; pts2.forEach((p) => { zMean += p.z - c2.z; }); zMean /= pts2.length;
+      let zMean = 0; pts2.forEach((p) => { zMean += p.z - c2.z; }); zMean /= Math.max(1, pts2.length);
       if (zMean < -0.002) partObj.rotation.y += Math.PI;
     } else if (role === 'hat') {
-      // Check if cap visor protrudes along X instead of Z -> rotate Y so visor points along +Z!
       if (sz.x > sz.z * 1.15) partObj.rotation.y += Math.PI * 0.5;
       partObj.updateMatrixWorld(true);
       const pts2 = [], b2 = new THREE.Box3();
       partObj.traverse((m) => {
-        if (!m.isMesh || !m.geometry?.attributes?.position) return;
-        const pos = m.geometry.attributes.position, step = Math.max(1, Math.floor(pos.count / 300));
+        if (!isRealVisibleMesh(m, partObj)) return;
+        const pos = m.geometry.attributes.position, step = Math.max(1, Math.floor(pos.count / 240));
         for (let i = 0; i < pos.count; i += step) { safeReadWorldVert(m, pos, i, vTmp); pts2.push(vTmp.clone()); b2.expandByPoint(vTmp); }
       });
-      const c2 = b2.getCenter(new V3()), s2 = b2.getSize(new V3());
-      // Lower half (brim/visor) skews forward (+Z) relative to upper crown center!
+      const s2 = b2.getSize(new V3());
       let crownZ = 0, crownN = 0, brimZ = 0, brimN = 0;
       pts2.forEach((p) => {
         const ny = (p.y - b2.min.y) / Math.max(s2.y, 1e-4);
@@ -536,9 +566,9 @@
 
     const headPts = [], torsoPts = [];
     rootObj.traverse((m) => {
-      if (!m.isMesh || !m.geometry?.attributes?.position) return;
+      if (!isRealVisibleMesh(m, rootObj)) return;
       const g = m.geometry, pos = g.attributes.position, si = g.attributes.skinIndex, sw = g.attributes.skinWeight;
-      const bones = m.isSkinnedMesh ? m.skeleton?.bones : null, step = Math.max(1, Math.floor(pos.count / 900));
+      const bones = m.isSkinnedMesh ? m.skeleton?.bones : null, step = Math.max(1, Math.floor(pos.count / 650));
 
       for (let i = 0; i < pos.count; i += step) {
         let boneName = '';
@@ -563,12 +593,12 @@
     let headBox;
     if (headPts.length >= 8) headBox = new THREE.Box3().setFromPoints(headPts);
     else if (isFullBody) {
-      const estW = clamp(fullSz.y * 0.16, 0.08, fullSz.x * 0.42);
+      const estW = clamp(fullSz.y * 0.16, 0.02, fullSz.x * 0.42);
       headBox = new THREE.Box3(new V3(fullCtr.x - estW * 0.5, fullBox.min.y + fullSz.y * 0.82, fullCtr.z - estW * 0.55), new V3(fullCtr.x + estW * 0.5, fullBox.max.y, fullCtr.z + estW * 0.55));
     } else headBox = fullBox.clone();
 
     const headSz = headBox.getSize(new V3()), headCtr = headBox.getCenter(new V3());
-    const maxAllowedHeadW = isFullBody ? Math.max(0.08, fullSz.y * 0.24) : headSz.x;
+    const maxAllowedHeadW = isFullBody ? Math.max(0.02, fullSz.y * 0.22) : headSz.x;
     const rawSkullW = Math.min(headSz.x, maxAllowedHeadW);
 
     let bx0 = Infinity, bx1 = -Infinity, bz0 = Infinity, bz1 = -Infinity, bCnt = 0, crownY = headBox.max.y, crownXSum = 0, crownZSum = 0, crownCnt = 0;
@@ -595,9 +625,9 @@
       isFullBody, fullBox, fullSize: fullSz, fullCenter: fullCtr,
       headBox, headSize: headSz, headCenter: headCtr, headPts,
       skullW, skullD, crownY, crownXZ,
-      eyeY: headBox.min.y + headSz.y * 0.59,
-      mustacheY: headBox.min.y + headSz.y * 0.37,
-      chinY: headBox.min.y + headSz.y * 0.17,
+      eyeY: headBox.min.y + headSz.y * 0.56,
+      mustacheY: headBox.min.y + headSz.y * 0.30,
+      chinY: headBox.min.y + headSz.y * 0.15,
       torsoBox
     };
   }
@@ -610,7 +640,6 @@
     if (localPt.y >= hb.min.y - hSz.y * 0.15) {
       const hy = (localPt.y - hb.min.y) / Math.max(hSz.y, 1e-4);
       const hx = (localPt.x - hCtr.x) / Math.max(regions.skullW * 0.5, 1e-4);
-      const hz = (localPt.z - hCtr.z) / Math.max(regions.skullD * 0.5, 1e-4);
       if (hy >= 0.72) return { zone: 'top-of-head / scalp / crown', zoneKey: 'face:top_head', anchor: 'top_head' };
       if (hy >= 0.48 && hy < 0.72) return { zone: 'eye / brow / bridge area', zoneKey: 'face:eyes', anchor: 'eyes' };
       if (hy >= 0.30 && hy < 0.48 && Math.abs(hx) <= 0.75) return { zone: 'upper-lip / nose / mustache area', zoneKey: 'face:mustache', anchor: 'mustache' };
@@ -651,7 +680,7 @@
       fallbackLabel: 'mustache', fallbackMat: 'hair', hintPrompt: 'MUST be upper-lip feature (mustache, smile, pipe, mask).'
     },
     torso: {
-      allowed: /\b(shirt|t-shirt|jacket|coat|hoodie|vest|sweater|armor|dress|cape|wings|backpack|tie|scarf|necklace|clothes|outfit|robe|suit)\b/i,
+      allowed: /\b(shirt|t-shirt|jacket|coat|hoodie|vest|sweater|armor|dress|cape|wings|backpack|backbag|bag|tie|scarf|necklace|clothes|outfit|robe|suit|jetpack)\b/i,
       forbidden: /\b(teapot|car|chair|table|tree|banana)\b/i,
       fallbackLabel: 'jacket', fallbackMat: 'fabric', hintPrompt: 'MUST be upper-body clothing/wearable (shirt, jacket, hoodie, armor, cape, wings, backpack).'
     }
@@ -679,7 +708,7 @@
     const addCandidate = (root, label, rec) => {
       if (!root || !root.parent || seenRoots.has(root)) return;
       const lbl = String(label || root.name || '').replace(/^sculpt_/i, '').trim();
-      if (!lbl || /raw_strokes|workfloor|vr_panel|pointer|cursor/i.test(lbl)) return;
+      if (!lbl || /raw_strokes|workfloor|vr_panel|pointer|cursor|active_vfx|warp_lens/i.test(lbl)) return;
       seenRoots.add(root);
 
       const box = new THREE.Box3().setFromObject(root); if (box.isEmpty()) return;
@@ -744,10 +773,9 @@
     if (reg && ['chin', 'mustache', 'eyes', 'top_head', 'front_face', 'ears'].includes(anchor)) {
       const hBox = reg.headBox, hSz = reg.headSize, hCtr = reg.headCenter, skullW = reg.skullW;
       const frontLocal = detectCharacterFrontDir(pRoot, reg, target.localPt);
-      const faceYawQ = new THREE.Quaternion().setFromUnitVectors(new V3(0, 0, 1), frontLocal);
+      const faceYawQ = yawQuatFromDirs(new V3(0, 0, 1), frontLocal);
       outQuat = target.quat.clone().multiply(faceYawQ);
 
-      // Compute exact surface depth along frontLocal on headBox!
       const faceRadiusAlongFront = Math.abs(frontLocal.x) * (hSz.x * 0.5) + Math.abs(frontLocal.z) * (hSz.z * 0.5);
 
       if (anchor === 'eyes') {
@@ -785,7 +813,7 @@
     return { centerWorld: worldPos, yawQ: outQuat, snappedTo: target.label, anchor, wearable };
   }
 
-  // ------------------------------------------------------------------ AI Call & Recognition
+  // ------------------------------------------------------------------ AI Call, Recognition & Training-Driven Improvisation
   function stripThinking(t) { return String(t || '').replace(/<think>[\s\S]*?<\/think>/gi, '').trim(); }
   function extractJSON(t) {
     const raw = stripThinking(t).replace(/```(?:json)?/gi, '').replace(/```/g, '').trim();
@@ -805,17 +833,17 @@
     if (raw.includes('THREE.') && (raw.includes('return ') || raw.includes('new THREE.Group'))) return raw.replace(/^```[a-z]*\s*/i, '').replace(/```$/i, '').trim();
     return '';
   }
-  async function callAI(systemPrompt, userPrompt, imageB64) {
+  async function callAI(systemPrompt, userPrompt, imageB64, timeoutMs = 45000) {
     if (!APP.ai) throw new Error('APP.ai not loaded');
     const aiCaller = (APP.ai?.isLiveModelSelected?.() && APP.ai?.chatWithBuilder) ? APP.ai.chatWithBuilder : APP.ai.chat;
-    const res = await withTimeout(aiCaller.call(APP.ai, { systemPrompt, messages: [{ role: 'user', content: userPrompt }], prompt: userPrompt, imageB64: imageB64 || undefined, maxSteps: 1 }), 55000, 'AI timeout');
+    const res = await withTimeout(aiCaller.call(APP.ai, { systemPrompt, messages: [{ role: 'user', content: userPrompt }], prompt: userPrompt, imageB64: imageB64 || undefined, maxSteps: 1 }), timeoutMs, 'AI timeout');
     if (res && res.ok === false) throw new Error(res.error || 'AI error');
     return String(res?.text || res?.content || '');
   }
   function describeGeometry(base, strokes, colorProf, nearby) {
     const nearText = nearby?.length ? nearby.slice(0, 2).map((n) => `[${n.idx}] "${n.label}" (zone="${n.zone}", anchor="${n.anchor}")`).join(' | ') : '';
     const sy = base.sliceY || [], sliceWidths = sy.map((s) => +s.w.toFixed(2)), topAvg = sy.length >= 10 ? ((sy[8].w + sy[9].w) * 0.5) : 0.5, midAvg = sy.length >= 10 ? ((sy[4].w + sy[5].w + sy[6].w + sy[7].w) * 0.25) : 0.5;
-    return { size_m: r3(base.bbox.size), aspect: { w_h: +(base.bbox.size[0] / Math.max(base.bbox.size[1], 1e-4)).toFixed(2), d_h: +(base.bbox.size[2] / Math.max(base.bbox.size[1], 1e-4)).toFixed(2) }, sym: { mirrorX: +base.symmetry.mirrorX.toFixed(2) }, bend: +(base.pca?.bend?.mag || 0).toFixed(2), sliceWidths, headVsMid: +(topAvg / Math.max(midAvg, 0.05)).toFixed(2), colorSummary: colorProf?.summary || '', nearText, strokesCnt: strokes.length, asciiFront: base.ascii?.front || '' };
+    return { size_m: r3(base.bbox.size), aspect: { w_h: +(base.bbox.size[0] / Math.max(base.bbox.size[1], 1e-4)).toFixed(2), d_h: +(base.bbox.size[2] / Math.max(base.bbox.size[1], 1e-4)).toFixed(2) }, sym: { mirrorX: +base.symmetry.mirrorX.toFixed(2), radialY: +base.symmetry.radialY.toFixed(2) }, bend: +(base.pca?.bend?.mag || 0).toFixed(2), sliceWidths, headVsMid: +(topAvg / Math.max(midAvg, 0.05)).toFixed(2), colorSummary: colorProf?.summary || '', nearText, strokesCnt: strokes.length, asciiFront: base.ascii?.front || '' };
   }
   function execGeneratedJS(code, ctx, helpers) { const fn = new Function('THREE', 'ctx', 'helpers', '"use strict";\n' + code); let out = fn(THREE, ctx, helpers); if (typeof out === 'function') out = out(THREE, ctx, helpers); return out; }
   function finalizeGeneratedObj(obj, spec) {
@@ -832,12 +860,24 @@
     return meshCount;
   }
 
-  const REALISM_RULES = ['- CLEAN, PHOTOREALISTIC PROPORTIONS ONLY (front +Z, top +Y, centered X=0).', '- Use helpers.loft, helpers.shell, helpers.revolve, helpers.sweep, helpers.hairLock, helpers.arch, helpers.extrude, helpers.roundedBox & helpers.pbrMat(kind, hex1, hex2).', '- Build 10–18 clean interlocking sub-parts matching drawn colors. Wearables/clothes: curve/hollow back (-Z).'].join('\n');
+  const REALISM_RULES = [
+    '- CLEAN, PHOTOREALISTIC, STRUCTURALLY ACCURATE 3D PROPORTIONS (front +Z, top +Y, centered X=0, upright—NEVER upside down!).',
+    '- Use rich compound geometry: helpers.loft (organic/sculpted silhouettes), helpers.shell (hollow caps/cups/containers), helpers.revolve, helpers.sweep/tube, helpers.hairLock, helpers.arch, helpers.extrude, helpers.roundedBox, helpers.organic, and helpers.pbrMat(kind, hex1, hex2).',
+    '- Compose 10–18 clean interlocking anatomical/functional sub-parts matching ctx.size, ctx.slicesY silhouette, and ctx.colorProfile zones.',
+    '- Wearables/clothes/masks: curve cleanly and leave interior/back open or hollow so they fit without clipping.'
+  ].join('\n');
 
   async function recognizeFast(snap, base, strokes, nearby, colorProf, opts = {}) {
     const d = describeGeometry(base, strokes, colorProf, nearby), training = getTrainingContext(), nearAnchor = nearby?.[0]?.anchor || '', rationalHint = RATIONAL_ZONES[nearAnchor]?.hintPrompt || '';
-    const sys = ['Fast 3D sketch classifier. Use 4-view colored silhouette, 10-slice widths, colors by zone, and nearby model context.', rationalHint ? `STRICT RATIONAL CONSTRAINT: Drawing is at "${nearAnchor}" of "${nearby[0].label}". ${rationalHint}` : '', training ? `Rules:\n${training}` : '', opts.catalogHint ? `GLB Catalog:\n${opts.catalogHint}` : '', opts.forceCatalogPick ? 'Pick the SINGLE CLOSEST real GLB filename (including logical alternatives) from Catalog in "catalogMatch".' : '', 'Reply ONLY 1 JSON line: {"label":"noun","details":"proportions/colors","category":"characters|animals|objects|food|art|scenes|other","material":"hair|wood|metal|brushed_metal|chrome|gold|stone|ceramic|organic|skin|foliage|fabric|leather|glass|rubber","color":"#rrggbb","color2":"#rrggbb","keywords":["k1"],"catalogMatch":"","relation":{"targetIdx":0,"anchor":"chin|mustache|eyes|top_head|front_face|ears|surface_top|none"}}'].filter(Boolean).join('\n');
-    const usr = [d.nearText ? `Context: ${d.nearText}` : '', d.colorSummary ? `Colors: ${d.colorSummary}` : '', `wh=${d.aspect.w_h}, dh=${d.aspect.d_h}, symX=${d.sym.mirrorX}, bend=${d.bend}, headVsMid=${d.headVsMid}, slices=${JSON.stringify(d.sliceWidths)}, strokes=${d.strokesCnt}`, `FRONT:\n${d.asciiFront}`].filter(Boolean).join('\n');
+    const sys = [
+      'Fast 3D sketch classifier. Use 4-view colored silhouette, 10-slice widths, colors by zone, sculpt_training rules, and nearby model context.',
+      rationalHint ? `STRICT RATIONAL CONSTRAINT: Drawing is at "${nearAnchor}" of "${nearby[0].label}". ${rationalHint}` : '',
+      training ? `sculpt_training Rules & Memory:\n${training}` : '',
+      opts.catalogHint ? `GLB Catalog:\n${opts.catalogHint}` : '',
+      opts.forceCatalogPick ? 'Pick the SINGLE CLOSEST real GLB filename (including logical alternatives) from Catalog in "catalogMatch".' : '',
+      'Reply ONLY 1 JSON line: {"label":"noun","details":"proportions/colors","category":"characters|animals|objects|food|art|scenes|other","material":"hair|wood|metal|brushed_metal|chrome|gold|stone|ceramic|organic|skin|foliage|fabric|leather|glass|rubber","color":"#rrggbb","color2":"#rrggbb","keywords":["k1"],"catalogMatch":"","relation":{"targetIdx":0,"anchor":"chin|mustache|eyes|top_head|front_face|ears|surface_top|none"}}'
+    ].filter(Boolean).join('\n');
+    const usr = [d.nearText ? `Context: ${d.nearText}` : '', d.colorSummary ? `Colors: ${d.colorSummary}` : '', `wh=${d.aspect.w_h}, dh=${d.aspect.d_h}, symX=${d.sym.mirrorX}, radY=${d.sym.radialY}, bend=${d.bend}, headVsMid=${d.headVsMid}, slices=${JSON.stringify(d.sliceWidths)}, strokes=${d.strokesCnt}`, `FRONT:\n${d.asciiFront}`].filter(Boolean).join('\n');
     const raw = await callAI(sys, usr, snap), parsed = extractJSON(raw) || {};
     let lbl = String(parsed.label || 'sculpted object').replace(/artifact|sculpture|unknown/gi, '').trim() || 'sculpted object', mat = String(parsed.material || 'organic').toLowerCase(), catMatch = String(parsed.catalogMatch || '').trim();
     const rat = enforceRationalContext(lbl, nearAnchor, base, colorProf?.dominant?.hex);
@@ -848,8 +888,15 @@
 
   async function recognizeAndBuildOneShot(snap, base, strokes, alive, nearby, colorProf, customColorPicked, fallbackHex) {
     const d = describeGeometry(base, strokes, colorProf, nearby), training = getTrainingContext(), nearAnchor = nearby?.[0]?.anchor || '', rationalHint = RATIONAL_ZONES[nearAnchor]?.hintPrompt || '', userCol = customColorPicked ? (colorProf?.dominant?.hex || fallbackHex) : null;
-    const sys = ['Fast 3D sketch recognizer + photorealistic Three.js sculptor (PURE AI, no GLB).', rationalHint ? `STRICT RATIONAL CONSTRAINT: Drawing is at "${nearAnchor}" of "${nearby[0].label}". ${rationalHint}` : '', training ? `Rules:\n${training}` : '', 'Reply format:\n//SPEC:{"label":"noun","material":"...","color":"#rrggbb","color2":"#rrggbb","relation":{"targetIdx":0,"anchor":"chin|mustache|eyes|top_head|front_face|ears|surface_top|none"}}\n```js\n... (THREE, ctx, helpers) => return group;\n```', REALISM_RULES, userCol ? `- Honor user drawn colors (${d.colorSummary}).` : ''].filter(Boolean).join('\n');
-    const usr = [d.nearText ? `Context: ${d.nearText}` : '', d.colorSummary ? `Colors: ${d.colorSummary}` : '', `Size=${JSON.stringify(d.size_m)}, wh=${d.aspect.w_h}, bend=${d.bend}, headVsMid=${d.headVsMid}, slices=${JSON.stringify(d.sliceWidths)}`, `FRONT:\n${d.asciiFront}`].filter(Boolean).join('\n');
+    const sys = [
+      'Expert 3D sketch recognizer + photorealistic Three.js procedural sculptor (PURE AI improvisation guided by sculpt_training + spatial intelligence).',
+      rationalHint ? `STRICT RATIONAL CONSTRAINT: Drawing is at "${nearAnchor}" of "${nearby[0].label}". ${rationalHint}` : '',
+      training ? `Mandatory sculpt_training Rules & Learned Corrections:\n${training}` : '',
+      'Reply format:\n//SPEC:{"label":"noun","material":"...","color":"#rrggbb","color2":"#rrggbb","relation":{"targetIdx":0,"anchor":"chin|mustache|eyes|top_head|front_face|ears|surface_top|none"}}\n```js\n... (THREE, ctx, helpers) => return group;\n```',
+      REALISM_RULES,
+      userCol ? `- Honor user drawn colors (${d.colorSummary}).` : ''
+    ].filter(Boolean).join('\n');
+    const usr = [d.nearText ? `Context: ${d.nearText}` : '', d.colorSummary ? `Colors: ${d.colorSummary}` : '', `Size=${JSON.stringify(d.size_m)}, wh=${d.aspect.w_h}, dh=${d.aspect.d_h}, symX=${d.sym.mirrorX}, radY=${d.sym.radialY}, bend=${d.bend}, headVsMid=${d.headVsMid}, slices=${JSON.stringify(d.sliceWidths)}`, `FRONT:\n${d.asciiFront}`].filter(Boolean).join('\n');
     const raw = await callAI(sys, usr, snap); if (!alive()) return null;
     const specLine = raw.match(/\/\/\s*SPEC:\s*(\{[^\n]+\})/i), parsedSpec = specLine ? extractJSON(specLine[1]) : extractJSON(raw);
     let lbl = String(parsedSpec?.label || 'sculpted object').replace(/artifact|sculpture|unknown/gi, '').trim() || 'sculpted object', mat = String(parsedSpec?.material || (/beard|mustache|hair|fur/i.test(lbl) ? 'hair' : 'organic')).toLowerCase();
@@ -871,9 +918,16 @@
     const cachedBp = !opts.extraContext ? getLearnedBlueprint(spec.label) : null, helpers = reconHelpers(), targetSize = opts.targetSize || (base ? r3(base.bbox.size) : [0.22, 0.22, 0.22]);
     const ctx = { size: targetSize, slicesY: base?.sliceY || [], label: spec.label, material: spec.material, colors: colorProf?.palette?.length ? colorProf.palette.map((p) => p.hex) : ['#' + spec.c1.getHexString(), '#' + spec.c2.getHexString()], colorProfile: colorProf?.palette || [], nearby: nearby?.map((n) => ({ label: n.label, zone: n.zone })) || [] };
     if (cachedBp && cachedBp.code && cachedBp.verified && !opts.customColorPicked) { try { const obj = execGeneratedJS(cachedBp.code, ctx, helpers); if (obj && obj.isObject3D && finalizeGeneratedObj(obj, spec) > 0) { if (strokes && base) trainShapeSignature(spec, base, strokes, colorProf, nearby?.[0]); return obj; } } catch (_) {} }
-    const training = getTrainingContext(), relHint = opts.extraContext || (nearby?.[0] ? `Context: Placed at "${nearby[0].zone}" of "${nearby[0].label}".` : '');
-    const sys = ['Photorealistic Three.js 3D artist.', `Write ONLY \`\`\`js ... \`\`\` receiving (THREE, ctx, helpers) building multi-part "${spec.label}" and ending with \`return group;\`.`, relHint, training ? `Rules:\n${training}` : '', REALISM_RULES, `- Match ctx.size = ${JSON.stringify(targetSize)}.`].filter(Boolean).join('\n');
-    let code = extractJSCode(await callAI(sys, `Build "${spec.label}" (${spec.material}), palette=${JSON.stringify(ctx.colors)}, size=${JSON.stringify(targetSize)}.`, snap));
+    const training = getTrainingContext(spec.label), relHint = opts.extraContext || (nearby?.[0] ? `Context: Placed at "${nearby[0].zone}" of "${nearby[0].label}".` : '');
+    const sys = [
+      'Photorealistic Three.js 3D artist. Improvise high-craft 3D geometry strictly following sculpt_training rules + your own structural intelligence.',
+      `Write ONLY \`\`\`js ... \`\`\` receiving (THREE, ctx, helpers) building multi-part "${spec.label}" and ending with \`return group;\`.`,
+      relHint,
+      training ? `sculpt_training Rules & Learned Corrections:\n${training}` : '',
+      REALISM_RULES,
+      `- Match ctx.size = ${JSON.stringify(targetSize)} and follow ctx.colorProfile (${colorProf?.summary || 'default'}).`
+    ].filter(Boolean).join('\n');
+    let code = extractJSCode(await callAI(sys, `Build "${spec.label}" (${spec.material}), palette=${JSON.stringify(ctx.colors)}, size=${JSON.stringify(targetSize)}, slices=${JSON.stringify(ctx.slicesY)}.`, snap));
     for (let attempt = 0; attempt < 2; attempt++) {
       if (!alive()) return null;
       try { if (!code) throw new Error('Empty JS code'); const obj = execGeneratedJS(code, ctx, helpers); if (!obj || !obj.isObject3D) throw new Error('Did not return THREE.Group'); if (finalizeGeneratedObj(obj, spec) === 0) throw new Error('0 meshes'); if (strokes && base) trainShapeSignature(spec, base, strokes, colorProf, nearby?.[0]); if (!opts.extraContext) saveLearnedBlueprint(spec.label, spec.material, code, false); return obj; }
@@ -885,14 +939,14 @@
   function conformAndFitAI(obj, base) {
     const holder = new THREE.Group(), scaler = new THREE.Group(), pre = new THREE.Group();
     pre.add(obj); scaler.add(pre); holder.add(scaler); holder.updateMatrixWorld(true);
-    const box = new THREE.Box3().setFromObject(pre), sz = box.getSize(new V3()); pre.position.copy(box.getCenter(new V3())).negate();
+    const box = computeLocalMeshBox(pre), sz = box.getSize(new V3()); pre.position.copy(box.getCenter(new V3())).negate();
     const bs = base.bbox.size, rx = bs[0] / Math.max(sz.x, 1e-4), ry = bs[1] / Math.max(sz.y, 1e-4), rz = bs[2] / Math.max(sz.z, 1e-4), su = Math.cbrt(rx * ry * rz);
     scaler.scale.set(su * clamp(rx / su, 0.85, 1.16), su * clamp(ry / su, 0.85, 1.16), su * clamp(rz / su, 0.85, 1.16));
-    holder.updateMatrixWorld(true); scaler.position.sub(new THREE.Box3().setFromObject(holder).getCenter(new V3())); return holder;
+    holder.updateMatrixWorld(true); scaler.position.sub(computeLocalMeshBox(holder).getCenter(new V3())); return holder;
   }
 
   const AR_NOUN_MAP = { 'موزة': 'banana', 'موز': 'banana', 'بنان': 'banana', 'تفاحة': 'apple', 'تفاح': 'apple', 'سيارة': 'sports car', 'طوموبيل': 'sports car', 'شخص': 'human figure', 'انسان': 'human figure', 'راجل': 'man', 'رجل': 'man', 'طفل': 'boy', 'مرا': 'woman', 'وجه': 'face', 'راس': 'head', 'نظارات': 'glasses', 'نواضر': 'glasses', 'قبعة': 'hat', 'طربوش': 'hat', 'كاسكيطة': 'cap', 'لحية': 'beard', 'شارب': 'mustache', 'موسطاش': 'mustache', 'شعر': 'hair', 'خوذة': 'helmet', 'سيف': 'sword', 'سكين': 'knife', 'موس': 'knife', 'كاس': 'cup', 'كوب': 'mug', 'كرسي': 'chair', 'طاولة': 'table', 'شجرة': 'tree', 'قط': 'cat', 'كلب': 'dog', 'حصان': 'horse', 'بيت': 'house', 'سمكة': 'fish', 'طائرة': 'airplane', 'روبوت': 'robot', 'تاج': 'crown', 'سروال': 'pants', 'قميص': 'shirt', 'جاكيت': 'jacket', 'فضائي': 'alien', 'غوريلا': 'gorilla' };
-  const MAT_GUESS = { hair: ['beard', 'mustache', 'hair', 'wig', 'fur'], wood: ['chair', 'table', 'desk', 'wood', 'guitar'], brushed_metal: ['sword', 'knife', 'car', 'rocket', 'plane', 'robot', 'crown', 'shield', 'hammer', 'axe', 'glasses', 'helmet'], stone: ['rock', 'stone', 'statue', 'skull'], ceramic: ['cup', 'mug', 'vase', 'bowl', 'lamp'], glass: ['glass', 'bottle', 'sunglasses'], fabric: ['shirt', 'pants', 'jacket', 'hat', 'cap', 'shoe', 'scarf', 'clothes'], organic: ['person', 'face', 'head', 'man', 'guy', 'woman', 'girl', 'human', 'alien', 'gorilla', 'banana', 'apple', 'orange', 'tree', 'fish', 'dog', 'cat', 'horse', 'flower'] };
+  const MAT_GUESS = { hair: ['beard', 'mustache', 'hair', 'wig', 'fur'], wood: ['chair', 'table', 'desk', 'wood', 'guitar'], brushed_metal: ['sword', 'knife', 'car', 'rocket', 'plane', 'robot', 'crown', 'shield', 'hammer', 'axe', 'glasses', 'helmet'], stone: ['rock', 'stone', 'statue', 'skull'], ceramic: ['cup', 'mug', 'vase', 'bowl', 'lamp'], glass: ['glass', 'bottle', 'sunglasses'], fabric: ['shirt', 'pants', 'jacket', 'hat', 'cap', 'shoe', 'scarf', 'clothes', 'backpack'], organic: ['person', 'face', 'head', 'man', 'guy', 'woman', 'girl', 'human', 'alien', 'gorilla', 'banana', 'apple', 'orange', 'tree', 'fish', 'dog', 'cat', 'horse', 'flower'] };
   const COL_GUESS = { beard: '#1c1917', mustache: '#1c1917', hair: '#292524', banana: '#dfc148', apple: '#9e2a2b', orange: '#d96b27', person: '#cfa182', glasses: '#1e293b', tree: '#3b6e35', car: '#9b2226', mug: '#d8dde2', knife: '#cbd5e1', gorilla: '#292524', alien: '#4ade80', crown: '#cfa844' };
   const normalizeAr = (s) => String(s || '').toLowerCase().replace(/[\u064B-\u065F\u0670]/g, '').replace(/[أإآ]/g, 'ا').replace(/ة/g, 'ه').replace(/ى/g, 'ي');
 

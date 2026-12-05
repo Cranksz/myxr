@@ -1,18 +1,17 @@
 # ======================================================================
-# editing_brush.txt — GLB-First Visual Model Editor (v5.1)
+# editing_brush.txt — GLB-First Visual Model Editor (v6)
 #   - Strictly spawns closest logical GLB (narrow semantic families:
 #     helmet->cap OK, backpack->wings NEVER!)
-#   - Immune to fake/collider/transparent/T-pose geometry
+#   - Immune to fake/collider/transparent/T-pose/detached-skin geometry
 #   - Drawing Position + Rational Logic + 0ms Geometric Fit + 1-Pass
 #     Timeout-Safe Visual Pre-Test
-#   - Added/cloned parts are separated into independent movable entities;
-#     size/curve/retexture edits modify the target GLB directly
-#   - Active Generating-Style VFX + Textured ON/OFF Switch
+#   - Uses vfx.txt morphEditPart + Reality-Warp Lensing
+#   - Registers added/cloned parts via APP.registerEntity so they move alone
 # ======================================================================
 
 @ability: sculpt_editing_brush_core
 @autorun
-@desc: GLB-first Editing Brush with timeout-safe visual pre-verification, drawing+rational alignment, separated movable parts, VFX, and Textured switch.
+@desc: GLB-first Editing Brush with vfx.txt morphing, APP.registerEntity independent parts, visual pre-verification, and Textured ON/OFF state.
 @match: editing brush core | glb editing brush
 @code:
 (function () {
@@ -28,6 +27,15 @@
 
   let texturedMode = false;
   try { texturedMode = localStorage.getItem(TEXTURED_STORE_KEY) === '1'; } catch (_) {}
+
+  function setTexturedMode(val) {
+    texturedMode = !!val;
+    try { localStorage.setItem(TEXTURED_STORE_KEY, texturedMode ? '1' : '0'); } catch (_) {}
+    try { APP.emit?.('editingBrush:texturedChanged', texturedMode); } catch (_) {}
+    if (APP._inst4?.state) APP._inst4.state.dirty = true;
+    toast(texturedMode ? '🎨 Edit Textured: ON (matches drawn colors)' : '📦 Edit Textured: OFF (exact GLB)', 1800);
+    return texturedMode;
+  }
 
   function withTimeout(promise, ms, fallback = null) {
     let timer = null;
@@ -47,7 +55,7 @@
 
   function isRealVisibleMesh(m, stopAt = null) {
     if (!m || !m.isMesh || !m.geometry?.attributes?.position || m.geometry.attributes.position.count < 3) return false;
-    if (/collider|hitbox|proxy|bounds|helper|gizmo|debug|shadow_plane|workfloor|outline|active_vfx/i.test(m.name || '')) return false;
+    if (/collider|hitbox|proxy|bounds|helper|gizmo|debug|shadow_plane|workfloor|outline|active_vfx|warp_lens/i.test(m.name || '')) return false;
     let cur = m, depth = 0;
     while (cur && depth++ < 32) {
       if (cur.visible === false) return false;
@@ -67,8 +75,8 @@
   }
 
   const TRAIN_FILES = ['sculpt_training.txt', 'sclupt_training.txt'];
-  function getTrainingText() {
-    if (APP.sculptAIMode?.getTrainingContext) return APP.sculptAIMode.getTrainingContext();
+  function getTrainingText(focus = '') {
+    if (APP.sculptAIMode?.getTrainingContext) return APP.sculptAIMode.getTrainingContext(focus);
     try {
       for (const fn of TRAIN_FILES) {
         if (APP.modules?.[fn]) return APP.modules[fn];
@@ -92,155 +100,14 @@
     } catch (_) {}
   }
 
-  // ------------------------------------------------------------------ 0. Textured Switch UI (ON / OFF)
-  let switchBtnEl = null, switchPollTimer = null;
-
-  function syncSwitchButtonUI() {
-    if (!switchBtnEl) return;
-    const on = !!texturedMode;
-    switchBtnEl.innerHTML = `<span style="display:inline-block;width:9px;height:9px;border-radius:50%;background:${on ? '#22c55e' : '#94a3b8'};box-shadow:0 0 8px ${on ? '#22c55e' : 'transparent'};margin-right:7px;"></span>Textured: <b>${on ? 'ON' : 'OFF'}</b>`;
-    switchBtnEl.style.borderColor = on ? 'rgba(34,197,94,0.65)' : 'rgba(148,163,184,0.4)';
-    switchBtnEl.style.background = on ? 'rgba(15,40,28,0.88)' : 'rgba(15,23,42,0.85)';
-    switchBtnEl.title = on ? 'Textured ON: recolors spawned GLB to match your drawing color(s)' : 'Textured OFF: spawns the exact untouched GLB asset';
-  }
-
-  function setTexturedMode(val) {
-    texturedMode = !!val;
-    try { localStorage.setItem(TEXTURED_STORE_KEY, texturedMode ? '1' : '0'); } catch (_) {}
-    syncSwitchButtonUI();
-    try { APP.emit?.('editingBrush:texturedChanged', texturedMode); } catch (_) {}
-    if (APP._inst4?.state) APP._inst4.state.dirty = true;
-    toast(texturedMode ? '🎨 Edit Textured: ON (matches your drawing color)' : '📦 Edit Textured: OFF (exact GLB)', 1800);
-    return texturedMode;
-  }
-
-  function shouldShowSwitchUI() {
-    const inst = APP._inst4;
-    if (!inst) return false;
-    const st = inst.state || {};
-    if (st.active === false || st.open === false || st.enabled === false || st.visible === false) return false;
-    const modeVals = [st.mode, st.brush, st.tool, st.brushMode, st.activeMode, st.subMode]
-      .filter((v) => typeof v === 'string' && v.trim().length > 0).map((v) => v.toLowerCase());
-    if (modeVals.length > 0) return modeVals.some((m) => /edit/.test(m));
-    return true;
-  }
-
-  function mountTexturedSwitchUI() {
-    if (typeof document === 'undefined' || !document.body) return;
-    if (switchBtnEl && switchBtnEl.parentNode) switchBtnEl.parentNode.removeChild(switchBtnEl);
-    const btn = document.createElement('button');
-    btn.id = 'sculpt-edit-textured-switch';
-    btn.type = 'button';
-    btn.style.cssText = 'position:fixed;bottom:20px;right:20px;z-index:99999;display:none;align-items:center;padding:8px 14px;border-radius:999px;border:1px solid rgba(148,163,184,0.4);color:#f8fafc;font-family:system-ui,-apple-system,sans-serif;font-size:13px;letter-spacing:0.2px;cursor:pointer;backdrop-filter:blur(8px);box-shadow:0 6px 20px rgba(0,0,0,0.45);user-select:none;pointer-events:auto;transition:all 0.15s ease';
-    const stopEv = (e) => { e.stopPropagation(); };
-    btn.addEventListener('pointerdown', stopEv);
-    btn.addEventListener('mousedown', stopEv);
-    btn.addEventListener('touchstart', stopEv, { passive: true });
-    btn.addEventListener('click', (e) => { e.stopPropagation(); e.preventDefault(); setTexturedMode(!texturedMode); });
-    document.body.appendChild(btn);
-    switchBtnEl = btn;
-    syncSwitchButtonUI();
-    const updateVis = () => { if (switchBtnEl) switchBtnEl.style.display = shouldShowSwitchUI() ? 'inline-flex' : 'none'; };
-    updateVis();
-    switchPollTimer = setInterval(updateVis, 350);
-  }
-  mountTexturedSwitchUI();
-
-  // ------------------------------------------------------------------ 1. Active Generating-Style VFX While Editing
-  function makeRadialParticleTex() {
-    if (typeof document === 'undefined') return null;
-    const c = document.createElement('canvas'); c.width = c.height = 32;
-    const ctx = c.getContext('2d'), g = ctx.createRadialGradient(16, 16, 0, 16, 16, 16);
-    g.addColorStop(0, 'rgba(255,255,255,1)'); g.addColorStop(0.4, 'rgba(125,211,252,0.85)'); g.addColorStop(1, 'rgba(56,189,248,0)');
-    ctx.fillStyle = g; ctx.fillRect(0, 0, 32, 32);
-    return new THREE.CanvasTexture(c);
-  }
-
-  function findSceneRoot(obj) {
-    let cur = obj, depth = 0;
-    while (cur && cur.parent && depth++ < 32) cur = cur.parent;
-    return cur || APP.scene || null;
-  }
-
-  function startEditingVFX(strokes, target, alive) {
-    const center = target?.drawCenterWorld?.clone() || new V3();
-    const span = target?.drawSizeWorld?.length() || 0.3;
-    const radius = clamp(Math.max(span * 0.65, 0.16), 0.15, 0.72);
-    const scene = findSceneRoot(target?.root);
-    try { APP.sculptVFX?.spawnEffectBurst?.(center, radius * 0.75, 0x38bdf8); } catch (_) {}
-    if (!scene) return () => {};
-
-    const vfxGrp = new THREE.Group();
-    vfxGrp.name = 'sculpt_editing_active_vfx';
-    vfxGrp.position.copy(center);
-    const ringGeo = new THREE.TorusGeometry(radius, Math.max(0.004, radius * 0.025), 8, 36);
-    const ringMat1 = new THREE.MeshBasicMaterial({ color: 0x38bdf8, transparent: true, opacity: 0.78, blending: THREE.AdditiveBlending, depthWrite: false });
-    const ringMat2 = new THREE.MeshBasicMaterial({ color: 0x818cf8, transparent: true, opacity: 0.65, blending: THREE.AdditiveBlending, depthWrite: false });
-    const ring1 = new THREE.Mesh(ringGeo, ringMat1), ring2 = new THREE.Mesh(ringGeo, ringMat2);
-    ring1.rotation.x = Math.PI * 0.35; ring2.rotation.y = Math.PI * 0.4;
-
-    const scanGeo = new THREE.RingGeometry(radius * 0.88, radius * 1.02, 36);
-    const scanMat = new THREE.MeshBasicMaterial({ color: 0x22d3ee, side: THREE.DoubleSide, transparent: true, opacity: 0.55, blending: THREE.AdditiveBlending, depthWrite: false });
-    const scanMesh = new THREE.Mesh(scanGeo, scanMat);
-    scanMesh.rotation.x = -Math.PI * 0.5;
-
-    const pCount = 24, pPos = new Float32Array(pCount * 3), pPhase = new Float32Array(pCount);
-    for (let i = 0; i < pCount; i++) {
-      pPhase[i] = Math.random();
-      const ang = (i / pCount) * Math.PI * 2, rr = radius * (0.55 + Math.random() * 0.55);
-      pPos[i * 3] = Math.cos(ang) * rr; pPos[i * 3 + 1] = (Math.random() - 0.5) * radius * 1.4; pPos[i * 3 + 2] = Math.sin(ang) * rr;
-    }
-    const pGeo = new THREE.BufferGeometry(); pGeo.setAttribute('position', new THREE.BufferAttribute(pPos, 3));
-    const pTex = makeRadialParticleTex();
-    const pMat = new THREE.PointsMaterial({ size: clamp(radius * 0.22, 0.03, 0.11), map: pTex || undefined, color: 0x7dd3fc, transparent: true, opacity: 0.9, blending: THREE.AdditiveBlending, depthWrite: false });
-    const particles = new THREE.Points(pGeo, pMat);
-
-    vfxGrp.add(ring1, ring2, scanMesh, particles);
-    scene.add(vfxGrp);
-
-    let stopped = false, rafId = 0, lastT = performance.now(), elapsed = 0;
-    const tick = (now) => {
-      if (stopped || (typeof alive === 'function' && !alive())) { cleanup(); return; }
-      try {
-        const dt = Math.min(0.05, (now - lastT) * 0.001); lastT = now; elapsed += dt;
-        ring1.rotation.z += dt * 2.6; ring1.rotation.x = Math.PI * 0.35 + Math.sin(elapsed * 2.2) * 0.3;
-        ring2.rotation.x -= dt * 2.1; ring2.rotation.z = Math.cos(elapsed * 1.9) * 0.5;
-        const scanPhase = Math.sin(elapsed * 3.4);
-        scanMesh.position.y = scanPhase * radius * 0.65;
-        scanMesh.scale.setScalar(0.88 + 0.18 * Math.cos(elapsed * 4.5));
-        scanMat.opacity = 0.38 + 0.32 * (1 - Math.abs(scanPhase));
-        const attr = pGeo.attributes.position;
-        for (let i = 0; i < pCount; i++) {
-          pPhase[i] = (pPhase[i] + dt * 0.85) % 1;
-          const ang = elapsed * 2.2 + i * 0.9, rr = radius * (0.45 + 0.55 * Math.sin(pPhase[i] * Math.PI));
-          attr.setXYZ(i, Math.cos(ang) * rr, (pPhase[i] - 0.5) * radius * 1.8, Math.sin(ang) * rr);
-        }
-        attr.needsUpdate = true;
-      } catch (_) {}
-      rafId = requestAnimationFrame(tick);
-    };
-    rafId = requestAnimationFrame(tick);
-
-    function cleanup() {
-      if (stopped) return;
-      stopped = true;
-      if (rafId) cancelAnimationFrame(rafId);
-      if (vfxGrp.parent) vfxGrp.parent.remove(vfxGrp);
-      ringGeo.dispose(); ringMat1.dispose(); ringMat2.dispose();
-      scanGeo.dispose(); scanMat.dispose();
-      pGeo.dispose(); pMat.dispose(); pTex?.dispose?.();
-    }
-    return cleanup;
-  }
-
-  // ------------------------------------------------------------------ 2. Closest 3D Model Detection
+  // ------------------------------------------------------------------ 1. Closest 3D Model Detection
   function gatherCandidateModels() {
     const out = [], seen = new Set();
     const rawGrp = APP._inst4?.getRawGroup?.(), undoList = APP._inst4?.getUndoStack?.() || [];
     const add = (root, label, entity) => {
       if (!root || !root.parent || seen.has(root)) return;
       const lbl = String(label || root.name || '').replace(/^sculpt_/i, '').trim();
-      if (!lbl || /raw_strokes|workfloor|vr_panel|pointer|cursor|active_vfx/i.test(lbl)) return;
+      if (!lbl || /raw_strokes|workfloor|vr_panel|pointer|cursor|active_vfx|warp_lens/i.test(lbl)) return;
       let hasMesh = false;
       root.traverse((m) => { if (isRealVisibleMesh(m, root)) hasMesh = true; });
       if (!hasMesh) return;
@@ -260,12 +127,14 @@
     return out;
   }
 
-  function safeReadVert(m, pos, i, out) {
+  function safeReadWorldVert(m, pos, i, out) {
+    let usedSkin = false;
     if (m.isSkinnedMesh && typeof m.getVertexPosition === 'function' && !m.userData._skipSkinEval) {
-      try { m.getVertexPosition(i, out); if (Number.isFinite(out.x)) return out; }
-      catch (_) { m.userData._skipSkinEval = true; }
+      try { m.getVertexPosition(i, out); usedSkin = Number.isFinite(out.x); } catch (_) { m.userData._skipSkinEval = true; }
     }
-    return out.fromBufferAttribute(pos, i);
+    if (!usedSkin) out.fromBufferAttribute(pos, i);
+    if (!usedSkin || m.bindMode !== 'detached') out.applyMatrix4(m.matrixWorld);
+    return out;
   }
 
   function computeLocalBoundsSafe(root) {
@@ -278,7 +147,7 @@
       if (count <= 0) return;
       const step = Math.max(1, Math.floor(count / 240));
       for (let i = 0; i < count; i += step) {
-        safeReadVert(m, pos, i, vTmp).applyMatrix4(m.matrixWorld).applyMatrix4(invRoot);
+        safeReadWorldVert(m, pos, i, vTmp).applyMatrix4(invRoot);
         if (Number.isFinite(vTmp.x) && Number.isFinite(vTmp.y) && Number.isFinite(vTmp.z)) box.expandByPoint(vTmp);
       }
     });
@@ -311,7 +180,7 @@
         const step = Math.max(1, Math.floor(count / 80));
         subBox.makeEmpty();
         for (let i = 0; i < count; i += step) {
-          safeReadVert(m, pos, i, vTmp).applyMatrix4(m.matrixWorld);
+          safeReadWorldVert(m, pos, i, vTmp);
           if (!Number.isFinite(vTmp.x)) continue;
           subBox.expandByPoint(vTmp);
           for (let j = 0; j < strokePts.length; j += 2) {
@@ -359,7 +228,7 @@
     };
   }
 
-  // ------------------------------------------------------------------ 3. True Bone- & Visible-Surface Anatomical Analysis
+  // ------------------------------------------------------------------ 2. True Bone- & Visible-Surface Anatomical Analysis
   function inspectModelParts(target) {
     const root = target.root, invRoot = root.matrixWorld.clone().invert();
     const meshes = [], bones = [], seenBones = new Set(), vTmp = new V3();
@@ -369,7 +238,7 @@
         if (count > 0) {
           const step = Math.max(1, Math.floor(count / 100));
           for (let i = 0; i < count; i += step) {
-            safeReadVert(n, pos, i, vTmp).applyMatrix4(n.matrixWorld).applyMatrix4(invRoot);
+            safeReadWorldVert(n, pos, i, vTmp).applyMatrix4(invRoot);
             if (Number.isFinite(vTmp.x)) b.expandByPoint(vTmp);
           }
           if (!b.isEmpty()) {
@@ -428,7 +297,7 @@
       const quota = Math.max(Math.min(16, count), Math.round((count / totalVerts) * maxTotal));
       const step = Math.max(1, Math.floor(count / quota));
       for (let i = 0; i < count; i += step) {
-        safeReadVert(m, pos, i, vTmp).applyMatrix4(m.matrixWorld).applyMatrix4(invRoot);
+        safeReadWorldVert(m, pos, i, vTmp).applyMatrix4(invRoot);
         if (Number.isFinite(vTmp.x) && Number.isFinite(vTmp.y) && Number.isFinite(vTmp.z)) pts.push(vTmp.clone());
       }
     }
@@ -486,8 +355,7 @@
     if (headBoneInfo && allPts.length) {
       const hPos = headBoneInfo.localPos;
       const neckY = neckBoneInfo ? neckBoneInfo.localPos.y : (hPos.y - H * (isBust ? 0.16 : 0.04));
-      const maxVertY = target.localBox.max.y;
-      const maxRadialXZ = H * (isBust ? 0.45 : 0.145);
+      const maxVertY = target.localBox.max.y, maxRadialXZ = H * (isBust ? 0.45 : 0.145);
       headVerts = allPts.filter((p) => p.y >= neckY && p.y <= maxVertY + 0.001 && Math.hypot(p.x - hPos.x, p.z - hPos.z) <= maxRadialXZ);
     }
     if (headVerts.length < 14 && allPts.length) {
@@ -546,7 +414,7 @@
     };
   }
 
-  // ------------------------------------------------------------------ 4. GLB Self-Orientation & Surface Helpers
+  // ------------------------------------------------------------------ 3. GLB Self-Orientation & Surface Helpers
   function measureHatGeometry(partObj) {
     const pts = sampleAllVisibleVerticesLocal(partObj, 600);
     const box = new THREE.Box3();
@@ -601,7 +469,7 @@
       if (count <= 0) return;
       const step = Math.max(1, Math.floor(count / 240));
       for (let i = 0; i < count; i += step) {
-        safeReadVert(m, pos, i, vTmp).applyMatrix4(m.matrixWorld).applyMatrix4(invRoot);
+        safeReadWorldVert(m, pos, i, vTmp).applyMatrix4(invRoot);
         const d2 = vTmp.distanceToSquared(localPt);
         if (d2 < bestD2) {
           bestD2 = d2; bestPt = vTmp.clone();
@@ -613,7 +481,7 @@
     return { point: bestPt || localPt.clone(), normal: bestNormal || new V3(0, 1, 0), dist: Math.sqrt(bestD2) };
   }
 
-  // ------------------------------------------------------------------ 5. Strict Narrow Semantic Asset Resolver
+  // ------------------------------------------------------------------ 4. Strict Narrow Semantic Asset Resolver
   const ASSET_FAMILIES = [
     { name: 'headwear_hat', zones: ['top_head'], words: ['hat', 'cap', 'helmet', 'beanie', 'fedora', 'beret', 'crown', 'tiara', 'headband', 'turban', 'sombrero', 'hood', 'pirate', 'cowboy', 'wizard', 'santa', 'chef', 'hard', 'visor', 'bonnet', 'tophat', 'headgear'] },
     { name: 'headwear_hair', zones: [], words: ['hair', 'wig', 'afro', 'mohawk'] },
@@ -660,7 +528,7 @@
     const catalogStr = famMatches.length > 1 ? famMatches.map((e) => e.name.replace(/\.(glb|gltf)$/i, '')).join(', ') : gb.getCatalogSummary(plan.anchorZone);
 
     if (aiMod && catalogStr) {
-      const training = getTrainingText();
+      const training = getTrainingText(plan.partName);
       const sys = [
         'Pick the closest LOGICAL GLB from Catalog for the requested item.',
         'Substitutes in the SAME category are GOOD (e.g. cap/pirate_hat for helmet or hat; sunglasses for glasses; katana for sword).',
@@ -671,7 +539,7 @@
       ].filter(Boolean).join('\n');
       const usr = `Needed: "${plan.partName}" (zone="${plan.anchorZone}", target="${plan.targetLabel || 'model'}")\nCatalog:\n${catalogStr}`;
       try {
-        const raw = await withTimeout(aiMod.callAI(sys, usr, undefined), 6500, '');
+        const raw = await withTimeout(aiMod.callAI(sys, usr, undefined, 12000), 6500, '');
         if (raw) {
           const parsed = aiMod.extractJSON(raw), m = String(parsed?.match || '').trim();
           if (m && m.toLowerCase() !== 'none') {
@@ -690,7 +558,7 @@
     return null;
   }
 
-  // ------------------------------------------------------------------ 6. Texture / Color Transfer for Textured ON Mode
+  // ------------------------------------------------------------------ 5. Texture / Color Transfer for Textured ON Mode
   function extractStrokeColors(strokes, colorProf, fallbackHex) {
     const samples = [], distinct = [];
     let minX = Infinity, minY = Infinity, minZ = Infinity, maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
@@ -791,12 +659,12 @@
     });
   }
 
-  // ------------------------------------------------------------------ 7. Fast AI Edit Planner
+  // ------------------------------------------------------------------ 6. Fast AI Edit Planner
   async function analyzeAndBuildEditOneShot({ target, parts, strokes, colorProf, hint, activeColor }) {
     const aiMod = APP.sculptAIMode;
     const snap = aiMod.renderObjectViews(target.root, { strokes });
-    const training = getTrainingText();
-    await withTimeout(APP.generatingBrush?.collectGLBs?.(), 3500, []);
+    const training = getTrainingText(hint?.label || '');
+    await withTimeout(APP.generatingBrush?.collectGLBs?.(), 3000, []);
     const catalog = APP.generatingBrush?.getCatalogSummary?.(parts.guessedZone) || '';
     const rationalRule = aiMod.RATIONAL_ZONES?.[parts.guessedZone]?.hintPrompt || '';
     const meshDesc = parts.meshes.slice(0, 5).map((m) => m.name).join(', ');
@@ -806,7 +674,7 @@
     const sys = [
       'Fast 3D Model Editor AI. Target model + user strokes (cyan) shown in 4 views.',
       rationalRule ? `STRICT RATIONAL RULE for zone "${parts.guessedZone}": ${rationalRule}` : '',
-      training ? `Training Rules:\n${training}` : '',
+      training ? `sculpt_training Rules:\n${training}` : '',
       catalog ? `Available Repository GLB Assets:\n${catalog}` : '',
       'ASSET-FIRST RULE: If a GLB in Catalog belongs to the SAME category as the drawn item (e.g. cap/pirate_hat for helmet/hat, sunglasses for glasses), set "assetMatch" to that exact GLB name. NEVER set "assetMatch" to an unrelated item (e.g. NEVER pick wings for a backpack!).',
       'Inspect the 4 views visually: set "modelFront" to which local axis the model visually faces ("+Z", "-Z", "+X", "-X", or "unknown").',
@@ -822,7 +690,7 @@
       hint ? `User hint: "${hint.rawVoice || hint.label}"` : ''
     ].filter(Boolean).join('\n');
 
-    const raw = await aiMod.callAI(sys, usr, snap);
+    const raw = await aiMod.callAI(sys, usr, snap, 30000);
     const specLine = raw.match(/\/\/\s*SPEC:\s*(\{[^\n]+\})/i);
     const parsed = specLine ? (aiMod.extractJSON(specLine[1]) || {}) : (aiMod.extractJSON(raw) || {});
 
@@ -859,7 +727,7 @@
     };
   }
 
-  // ------------------------------------------------------------------ 8. 0ms Geometric Fit + Timeout-Safe 1-Pass Visual Pre-Test
+  // ------------------------------------------------------------------ 7. 0ms Geometric Fit + Timeout-Safe 1-Pass Visual Pre-Test
   function enforceGeometricFit(target, partHolder, reg, usedName, flags) {
     target.root.updateMatrixWorld(true);
     partHolder.updateMatrixWorld(true);
@@ -874,7 +742,6 @@
     const pH = Math.max(1e-4, pMaxY - pMinY);
 
     if (flags.isHatLike) {
-      // Measure actual crown height directly under crownXZ (ignores far hair/arms)
       let localSkullTop = reg.crownY;
       const rLim = reg.skullW * 0.38;
       let maxCrownUnderHat = -Infinity;
@@ -887,7 +754,6 @@
       const targetMinY = Math.max(reg.eyeY + reg.headSize.y * 0.10, localSkullTop - desiredOverlap);
       partHolder.position.y += (targetMinY - pMinY);
     } else if (flags.isGlasses) {
-      // Ensure glasses sit right in front of the actual eye surface along charForward (zero burying, zero floating!)
       const charFwd = reg.charForward.clone().normalize();
       let faceMaxFwd = -Infinity;
       for (const hv of reg.headVerts || []) {
@@ -931,19 +797,13 @@
   async function verifyAndRefinePlacementVisually(target, partHolder, reg, plan, usedName, alive, onStatus) {
     const aiMod = APP.sculptAIMode;
     if (!aiMod?.renderObjectViews || !aiMod?.callAI || !alive()) return;
-
-    const charFwd = reg.charForward.clone().normalize();
-    const charLeft = reg.charLeft.clone().normalize();
-
+    const charFwd = reg.charForward.clone().normalize(), charLeft = reg.charLeft.clone().normalize();
     try {
       onStatus && onStatus(`Visually testing "${usedName}"…`, 'busy');
       target.root.updateMatrixWorld(true);
       const snapCheck = aiMod.renderObjectViews(target.root, { strokes: [] });
       if (!snapCheck) return;
-
-      const partBox = computeLocalBoundsSafe(partHolder);
-      const pSz = partBox.getSize(new V3()).multiply(partHolder.scale);
-
+      const partBox = computeLocalBoundsSafe(partHolder), pSz = partBox.getSize(new V3()).multiply(partHolder.scale);
       const sys = [
         'Visual 3D Placement Inspector. Look at ALL 4 views showing the model WITH the newly placed part.',
         `Evaluate "${usedName}" on "${target.label}" (zone="${plan.anchorZone}"):`,
@@ -954,7 +814,7 @@
         'If it needs fixing, reply ONLY JSON: {"ok":false,"shiftUpRatio":0.0,"shiftFwdRatio":0.0,"shiftRightRatio":0.0,"scaleMul":1.0,"yawDeg":0}'
       ].join('\n');
 
-      const raw = await withTimeout(aiMod.callAI(sys, `Inspect "${usedName}" placement now.`, snapCheck), 5500, '');
+      const raw = await withTimeout(aiMod.callAI(sys, `Inspect "${usedName}" placement now.`, snapCheck, 10000), 5500, '');
       if (!raw || !alive()) return;
       const res = aiMod.extractJSON(raw);
       if (!res || res.ok === true) return;
@@ -973,11 +833,11 @@
     } catch (_) {}
   }
 
-  function detachToIndependentEntity(partHolder, target, usedName, refreshPhysics) {
+  function detachToIndependentEntity(partHolder, target, usedName, registerPartEntity, refreshPhysics) {
     target.root.updateMatrixWorld(true);
     partHolder.updateMatrixWorld(true);
     const finalWorldM = partHolder.matrixWorld.clone();
-    const worldParent = target.root.parent || findSceneRoot(target.root);
+    const worldParent = target.root.parent || APP.scene;
     if (partHolder.parent) partHolder.parent.remove(partHolder);
 
     if (worldParent) {
@@ -987,26 +847,23 @@
       worldParent.add(partHolder);
     }
 
-    const newEntity = {
-      id: 'edit_part_' + Date.now() + '_' + Math.floor(Math.random() * 9999),
-      name: usedName,
-      group: partHolder,
-      root: partHolder,
-      category: 'sculpt',
-      isPen: false,
-      movable: true,
-      selectable: true,
-      parentTarget: target.label
-    };
-    partHolder.userData.entity = newEntity;
     partHolder.userData._sculptEditPart = usedName;
-    partHolder.userData.movable = true;
-    if (Array.isArray(APP.entities)) APP.entities.push(newEntity);
-    try { if (typeof refreshPhysics === 'function') refreshPhysics(newEntity, partHolder); } catch (_) {}
-    return newEntity;
+    let ent = null;
+    if (typeof registerPartEntity === 'function') {
+      try { ent = registerPartEntity(partHolder, usedName); } catch (_) {}
+    } else if (typeof APP.registerEntity === 'function') {
+      try {
+        ent = APP.registerEntity(partHolder, {
+          name: usedName, category: 'sculpted', grabbable: true, holdable: false,
+          physics: { enabled: false, gravity: !!APP._inst4?.state?.gravityOn, vel: new V3() }
+        });
+      } catch (_) {}
+    }
+    try { if (ent && typeof refreshPhysics === 'function') refreshPhysics(ent, partHolder); } catch (_) {}
+    return ent;
   }
 
-  // ------------------------------------------------------------------ 9. Direct GLB & Improvised Edit Execution
+  // ------------------------------------------------------------------ 8. Direct GLB & Improvised Edit Execution
   function ensureEditableGeometry(mesh, backupsMap) {
     if (!backupsMap.has(mesh)) {
       if (!mesh.userData._editClonedGeo) { mesh.geometry = mesh.geometry.clone(); mesh.userData._editClonedGeo = true; }
@@ -1014,9 +871,9 @@
     }
   }
 
-  async function executeAddPart({ target, parts, plan, snap, strokes, colorProf, alive, onStatus, refreshPhysics }) {
+  async function executeAddPart({ target, parts, plan, snap, strokes, colorProf, rec, alive, onStatus, refreshPhysics, registerPartEntity }) {
     const aiMod = APP.sculptAIMode;
-    let builtObj = null, fromAsset = false, usedName = plan.partName;
+    let builtObj = null, fromAsset = false, usedName = plan.partName, animations = [], hasRig = false;
 
     onStatus && onStatus(`Finding closest GLB for "${plan.partName}"…`, 'busy');
     const hit = await resolveClosestAssetForEdit(plan, colorProf);
@@ -1028,6 +885,8 @@
         const loaded = await APP.generatingBrush.loadGLB(hit);
         if (!alive()) return null;
         builtObj = loaded.model;
+        animations = loaded.animations || [];
+        hasRig = !!APP.generatingBrush?.hasRig?.(builtObj);
         fromAsset = true;
         usedName = hit.cleanName || plan.partName;
         toast(`✓ Closest GLB: ${hit.name}${texturedMode ? ' (Textured)' : ' (Exact)'}`, 2100);
@@ -1062,7 +921,7 @@
     if (!builtObj || !alive()) return null;
 
     const partHolder = new THREE.Group();
-    partHolder.name = 'edit_part_' + usedName;
+    partHolder.name = 'sculpt_edit_' + usedName;
     const pre = new THREE.Group(); pre.add(builtObj); partHolder.add(pre);
     partHolder.updateMatrixWorld(true);
 
@@ -1134,29 +993,41 @@
     partHolder.scale.copy(scaleVec);
     target.root.add(partHolder);
 
-    // 1. Instant 0ms 3D vertex surface collision & gap enforcement
     enforceGeometricFit(target, partHolder, reg, usedName, { isHatLike, isGlasses, isBackpack, isWings });
-
-    // 2. Fast timeout-safe 4-view Visual Pre-Test before detaching
     await verifyAndRefinePlacementVisually(target, partHolder, reg, plan, usedName, alive, onStatus);
     if (!alive()) { if (partHolder.parent) partHolder.parent.remove(partHolder); disposeObj(partHolder); return null; }
 
-    // 3. Separate into independent movable entity
-    const newEntity = detachToIndependentEntity(partHolder, target, usedName, refreshPhysics);
-    const burstWorldPos = new V3();
-    partHolder.getWorldPosition(burstWorldPos);
-    APP.sculptVFX?.spawnEffectBurst?.(burstWorldPos, Math.max(0.16, pSz.length() * partHolder.scale.x * 0.55), fromAsset ? 0x22c55e : 0x38bdf8);
-    recordEditTraining('EDIT_ADD', `Added separated ${fromAsset ? 'asset:' + usedName : 'improvised:' + usedName} on "${target.label}" at ${plan.anchorZone}`);
+    // Detach to independent scene-level entity BEFORE morphing
+    const newEntity = detachToIndependentEntity(partHolder, target, usedName, registerPartEntity, refreshPhysics);
+    const burstWorldPos = new V3(); partHolder.getWorldPosition(burstWorldPos);
 
+    if (rec && APP.sculptVFX?.morphEditPart) {
+      await APP.sculptVFX.morphEditPart(rec, partHolder, alive);
+      if (!alive()) {
+        if (newEntity) try { APP.removeEntity?.(newEntity, false); } catch (_) {}
+        if (partHolder.parent) partHolder.parent.remove(partHolder);
+        disposeObj(partHolder);
+        return null;
+      }
+      if (rec.magicVFX) {
+        rec.magicVFX.emitBurst(burstWorldPos.x, burstWorldPos.y, burstWorldPos.z, 18, 30, 34);
+        APP.sculptVFX?.pushBurst?.(rec.magicVFX, 1.1);
+        rec.magicVFX = null;
+      }
+      APP.sculptVFX?.cleanHolo?.(rec);
+    } else {
+      APP.sculptVFX?.spawnEffectBurst?.(burstWorldPos, Math.max(0.16, pSz.length() * partHolder.scale.x * 0.55), fromAsset ? 0x22c55e : 0x38bdf8);
+    }
+
+    recordEditTraining('EDIT_ADD', `Added separated ${fromAsset ? 'asset:' + usedName : 'improvised:' + usedName} on "${target.label}" at ${plan.anchorZone}`);
     return {
       root: partHolder,
       entity: newEntity,
+      animations,
+      hasRig,
       revert: () => {
+        if (newEntity && typeof APP.removeEntity === 'function') { try { APP.removeEntity(newEntity, false); } catch (_) {} }
         if (partHolder.parent) partHolder.parent.remove(partHolder);
-        if (Array.isArray(APP.entities)) {
-          const idx = APP.entities.indexOf(newEntity);
-          if (idx !== -1) APP.entities.splice(idx, 1);
-        }
         disposeObj(partHolder);
       }
     };
@@ -1181,7 +1052,7 @@
       const centerMesh = centerLocalInRoot.clone().applyMatrix4(target.root.matrixWorld).applyMatrix4(invMesh);
       let hasHit = false;
       for (let i = 0; i < pos.count; i++) {
-        safeReadVert(m, pos, i, vWorld).applyMatrix4(m.matrixWorld);
+        safeReadWorldVert(m, pos, i, vWorld);
         vRoot.copy(vWorld).applyMatrix4(invRoot);
         if (vRoot.distanceTo(centerLocalInRoot) <= radiusLocal) { hasHit = true; break; }
       }
@@ -1189,7 +1060,7 @@
       ensureEditableGeometry(m, backupsMap);
       const pAttr = m.geometry.attributes.position, nAttr = m.geometry.attributes.normal, amt = (scaleFactor - 1.0);
       for (let i = 0; i < pAttr.count; i++) {
-        safeReadVert(m, pAttr, i, vWorld).applyMatrix4(m.matrixWorld);
+        safeReadWorldVert(m, pAttr, i, vWorld);
         vRoot.copy(vWorld).applyMatrix4(invRoot);
         const dist = vRoot.distanceTo(centerLocalInRoot); if (dist >= radiusLocal) continue;
         const w = smoothstep(radiusLocal, 0.0, dist), vx = pAttr.getX(i), vy = pAttr.getY(i), vz = pAttr.getZ(i);
@@ -1211,7 +1082,7 @@
       const pos = m.geometry.attributes.position, dirMesh = dDir.clone().transformDirection(target.root.matrixWorld).transformDirection(m.matrixWorld.clone().invert()).normalize();
       let hasHit = false;
       for (let i = 0; i < pos.count; i++) {
-        safeReadVert(m, pos, i, vWorld).applyMatrix4(m.matrixWorld);
+        safeReadWorldVert(m, pos, i, vWorld);
         vRoot.copy(vWorld).applyMatrix4(invRoot);
         if (vRoot.distanceTo(anchorLocalInRoot) <= radiusLocal) { hasHit = true; break; }
       }
@@ -1219,7 +1090,7 @@
       ensureEditableGeometry(m, backupsMap);
       const pAttr = m.geometry.attributes.position;
       for (let i = 0; i < pAttr.count; i++) {
-        safeReadVert(m, pAttr, i, vWorld).applyMatrix4(m.matrixWorld);
+        safeReadWorldVert(m, pAttr, i, vWorld);
         vRoot.copy(vWorld).applyMatrix4(invRoot);
         const rel = vRoot.clone().sub(anchorLocalInRoot), dist = rel.length(); if (dist >= radiusLocal) continue;
         const w = smoothstep(radiusLocal, 0.0, dist) * (0.35 + 0.65 * smoothstep(-radiusLocal * 0.45, radiusLocal * 0.45, rel.dot(dDir)));
@@ -1236,7 +1107,7 @@
     const g = srcMesh.geometry, pos = g.attributes.position, idx = g.index;
     const va = new V3(), vb = new V3(), vc = new V3(), outPos = [], outNorm = [], outUv = [];
     const normAttr = g.attributes.normal, uvAttr = g.attributes.uv, triCount = idx ? idx.count / 3 : pos.count / 3;
-    const readV = (vi, out) => safeReadVert(srcMesh, pos, vi, out).applyMatrix4(srcMesh.matrixWorld);
+    const readV = (vi, out) => safeReadWorldVert(srcMesh, pos, vi, out);
     for (let t = 0; t < triCount; t++) {
       const ia = idx ? idx.getX(t * 3) : t * 3, ib = idx ? idx.getX(t * 3 + 1) : t * 3 + 1, ic = idx ? idx.getX(t * 3 + 2) : t * 3 + 2;
       readV(ia, va); readV(ib, vb); readV(ic, vc);
@@ -1291,7 +1162,7 @@
     return { revert: () => { backups.forEach((arr, mesh) => { mesh.geometry.attributes.position.array.set(arr); mesh.geometry.attributes.position.needsUpdate = true; mesh.geometry.computeVertexNormals(); }); } };
   }
 
-  function executeClonePart({ target, parts, plan, refreshPhysics }) {
+  async function executeClonePart({ target, parts, plan, rec, alive, refreshPhysics, registerPartEntity }) {
     const root = target.root; root.updateMatrixWorld(true);
     const srcInfo = parts.meshes.find((m) => m.name.toLowerCase().includes(plan.targetPartHint.toLowerCase()) && parts.meshes.length > 1) || (parts.meshes.length > 1 ? parts.meshes[0] : null);
     let clonedMesh = null;
@@ -1312,32 +1183,35 @@
     }
     if (!clonedMesh) return null;
     const holder = new THREE.Group();
-    holder.name = 'cloned_' + plan.partName;
+    holder.name = 'sculpt_cloned_' + plan.partName;
     holder.add(clonedMesh);
     root.add(holder);
-    const newEntity = detachToIndependentEntity(holder, target, plan.partName, refreshPhysics);
-    APP.sculptVFX?.spawnEffectBurst?.(target.drawCenterWorld, 0.22, 0xa855f7);
+    const newEntity = detachToIndependentEntity(holder, target, plan.partName, registerPartEntity, refreshPhysics);
+
+    if (rec && APP.sculptVFX?.morphEditPart) {
+      await APP.sculptVFX.morphEditPart(rec, holder, alive);
+      APP.sculptVFX?.cleanHolo?.(rec);
+    } else {
+      APP.sculptVFX?.spawnEffectBurst?.(target.drawCenterWorld, 0.22, 0xa855f7);
+    }
+
     return {
       root: holder,
       entity: newEntity,
       revert: () => {
+        if (newEntity && typeof APP.removeEntity === 'function') { try { APP.removeEntity(newEntity, false); } catch (_) {} }
         if (holder.parent) holder.parent.remove(holder);
-        if (Array.isArray(APP.entities)) {
-          const idx = APP.entities.indexOf(newEntity);
-          if (idx !== -1) APP.entities.splice(idx, 1);
-        }
         disposeObj(holder);
       }
     };
   }
 
-  async function editClosestFromStrokes({ strokes, hint, activeColor, customColorPicked, alive, onStatus, refreshPhysics }) {
+  async function editClosestFromStrokes({ strokes, group, rec, hint, activeColor, customColorPicked, alive, onStatus, refreshPhysics, registerPartEntity }) {
     const aiMod = APP.sculptAIMode;
     if (!aiMod) throw new Error('ai_mode.txt not loaded');
     const target = findClosestEditableModel(strokes);
     if (!target) return { ok: false, reason: 'Draw closer to a 3D model to edit it!' };
 
-    const stopVFX = startEditingVFX(strokes, target, alive);
     try {
       const parts = inspectModelParts(target);
       const colorProf = aiMod.extractColorProfile(strokes, null, null, activeColor);
@@ -1348,13 +1222,18 @@
 
       toast(`🛠 ${plan.summary}`, 2100);
       let res = null;
-      if (plan.action === 'add_part') res = await executeAddPart({ target, parts, plan, snap, strokes, colorProf, alive, onStatus, refreshPhysics });
+      if (plan.action === 'add_part') res = await executeAddPart({ target, parts, plan, snap, strokes, colorProf, rec, alive, onStatus, refreshPhysics, registerPartEntity });
       else if (plan.action === 'retexture_part') res = executeRetexturePart({ target, parts, plan });
       else if (plan.action === 'grow_part' || plan.action === 'shrink_part') res = executeGrowOrShrink({ target, parts, plan });
       else if (plan.action === 'extend_part') res = executeExtendPart({ target, parts, plan });
-      else if (plan.action === 'clone_part') res = executeClonePart({ target, parts, plan, refreshPhysics });
+      else if (plan.action === 'clone_part') res = await executeClonePart({ target, parts, plan, rec, alive, refreshPhysics, registerPartEntity });
 
-      if (!res || !res.revert) return { ok: false, reason: `Could not apply "${plan.action}" on "${target.label}"` };
+      if (!res || !res.revert) {
+        if (rec) APP.sculptVFX?.cleanHolo?.(rec);
+        return { ok: false, reason: `Could not apply "${plan.action}" on "${target.label}"` };
+      }
+
+      if (rec) APP.sculptVFX?.cleanHolo?.(rec);
       if (target.entity && typeof refreshPhysics === 'function' && plan.action !== 'add_part' && plan.action !== 'clone_part') {
         refreshPhysics(target.entity, target.root);
       }
@@ -1364,6 +1243,8 @@
         summary: plan.summary,
         root: res.root || undefined,
         entity: res.entity || undefined,
+        animations: res.animations || undefined,
+        hasRig: !!res.hasRig,
         revertFn: () => {
           recordEditTraining('EDIT_CORRECTION', `User undid "${plan.summary}" on "${target.label}".`);
           res.revert();
@@ -1373,11 +1254,10 @@
         }
       };
     } catch (e) {
+      if (rec) try { APP.sculptVFX?.cleanHolo?.(rec); } catch (_) {}
       console.error('[editing_brush]', e);
       toast(`Edit error: ${e?.message || e}`, 3000);
       return { ok: false, reason: String(e?.message || e) };
-    } finally {
-      stopVFX();
     }
   }
 
@@ -1392,11 +1272,6 @@
     toggleTexturedMode: () => setTexturedMode(!texturedMode)
   };
 
-  APP._editingBrushCleanup = () => {
-    if (switchPollTimer) { clearInterval(switchPollTimer); switchPollTimer = null; }
-    if (switchBtnEl && switchBtnEl.parentNode) switchBtnEl.parentNode.removeChild(switchBtnEl);
-    switchBtnEl = null;
-    APP.editingBrush = null;
-  };
+  APP._editingBrushCleanup = () => { APP.editingBrush = null; };
 })();
 @end

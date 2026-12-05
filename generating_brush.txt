@@ -1,15 +1,14 @@
 # ======================================================================
-# generating_brush.txt — Fast Rational GLB Catalog & Spawn Brush (v6)
-#   - Scans ALL folders inside assets/glb/ (animals, art, characters,
-#     food, objects, scenes, etc.) + assets/ + APP.importedGLBs
-#   - Rational Zone Filtering (never puts teapot.glb on a man's head!)
-#   - Closest-Alternative Asset Resolver + 100MB Private Repo Blobs API
-#   - Crash-safe SkinnedMesh cloning & Point-Cloud + PCA 3D Alignment
+# generating_brush.txt — Fast Rational GLB Catalog & Spawn Brush (v7)
+#   - Scans ALL folders inside assets/glb/* + assets/ + APP.importedGLBs
+#   - Rational Zone Filtering + Closest-Alternative Asset Resolver
+#   - 360° yawQ-Synced Point-Cloud + PCA Alignment (never upside-down!)
+#   - Crash-safe SkinnedMesh cloning & rig detection (bones stay hidden)
 # ======================================================================
 
 @ability: sculpt_generating_brush_core
 @autorun
-@desc: Generating Brush: fast rational drawing-to-GLB matching across assets/glb/* with closest-alternative selection and point-cloud PCA alignment.
+@desc: Generating Brush: fast rational drawing-to-GLB matching across assets/glb/* with 360-degree upright point-cloud PCA alignment and rig detection.
 @match: generating brush core | glb generating brush
 @code:
 (function () {
@@ -29,9 +28,23 @@
 
   const GLB_INDEX_CACHE_KEY = 'APP_CACHE_GLB_INDEX_V4';
   const COMMON_SUBFOLDERS = ['animals', 'art', 'characters', 'food', 'objects', 'scenes', 'vehicles', 'weapons', 'furniture', 'nature', 'tools', 'clothes', 'accessories', 'props', 'other'];
+  const UPRIGHT_RE = /\b(person|man|woman|boy|girl|human|character|avatar|figure|robot|alien|gorilla|npc|hero|tree|plant|flower|bottle|cup|mug|glass|vase|chair|table|desk|lamp|house|building|tower|hat|cap|helmet|crown|cat|dog|horse|bear|bird|snowman)\b/i;
 
   let glbEntries = [], glbIndexPromise = null, lastScanAt = 0, lastRepoSig = '';
   const glbCache = new Map(), createdBlobUrls = [];
+
+  function isRealVisibleMesh(m, stopAt = null) {
+    if (!m || !m.isMesh || !m.geometry?.attributes?.position || m.geometry.attributes.position.count < 3) return false;
+    if (/collider|hitbox|proxy|bounds|helper|gizmo|debug|shadow_plane|workfloor|outline/i.test(m.name || '')) return false;
+    let cur = m, depth = 0;
+    while (cur && depth++ < 32) {
+      if (cur.visible === false) return false;
+      if (cur === stopAt) break;
+      cur = cur.parent;
+    }
+    const mats = Array.isArray(m.material) ? m.material : [m.material];
+    return mats.some((mt) => !mt || (mt.visible !== false && !(mt.transparent && mt.opacity <= 0.02)));
+  }
 
   function inferRepoInfo() {
     const raw = APP.repo || APP.github || APP.gh || APP.config?.repo || null;
@@ -208,7 +221,7 @@
     const aiMod = APP.sculptAIMode; if (!aiMod || !list.length) return null;
     const catalog = getCatalogSummary(filterAnchor);
     if (!catalog) return null;
-    const training = aiMod.getTrainingContext ? aiMod.getTrainingContext() : '';
+    const training = aiMod.getTrainingContext ? aiMod.getTrainingContext(spec.label) : '';
     const sys = [
       'Pick the SINGLE CLOSEST semantic/visual alternative GLB filename from Catalog.',
       training ? `Rules:\n${training}` : '',
@@ -265,6 +278,12 @@
     return clone;
   }
 
+  function hasRig(obj) {
+    let found = false;
+    obj?.traverse?.((n) => { if (n.isSkinnedMesh || n.isBone) found = true; });
+    return found;
+  }
+
   function loadViaGLTFLoader(url) {
     return new Promise((res, rej) => {
       APP.gltfLoader.load(url, (g) => { const scene = g?.scene || g?.scenes?.[0]; if (!scene) rej(new Error('Empty GLTF')); else res({ scene, animations: g.animations || [] }); }, undefined, (err) => rej(err instanceof Error ? err : new Error(String(err?.message || err || 'GLTFLoader failed'))));
@@ -290,10 +309,13 @@
   }
 
   function safeReadVertex(mesh, posAttr, idx, out) {
+    let usedSkin = false;
     if (mesh.isSkinnedMesh && typeof mesh.getVertexPosition === 'function' && !mesh.userData._skipSkinEval) {
-      try { mesh.getVertexPosition(idx, out); if (Number.isFinite(out.x)) return out; } catch (_) { mesh.userData._skipSkinEval = true; }
+      try { mesh.getVertexPosition(idx, out); usedSkin = Number.isFinite(out.x); } catch (_) { mesh.userData._skipSkinEval = true; }
     }
-    return out.fromBufferAttribute(posAttr, idx);
+    if (!usedSkin) out.fromBufferAttribute(posAttr, idx);
+    if (!usedSkin || mesh.bindMode !== 'detached') out.applyMatrix4(mesh.matrixWorld);
+    return out;
   }
 
   function computeTightMeshBounds(rootObj) {
@@ -301,10 +323,10 @@
     rootObj.traverse((m) => { if (m.isSkinnedMesh) { try { m.skeleton?.update?.(); } catch (_) {} } });
     const box = new THREE.Box3(), vTmp = new V3();
     rootObj.traverse((m) => {
-      if (!m.isMesh || !m.geometry?.attributes?.position) return;
-      const pos = m.geometry.attributes.position, step = Math.max(1, Math.floor(pos.count / 500));
+      if (!isRealVisibleMesh(m, rootObj)) return;
+      const pos = m.geometry.attributes.position, step = Math.max(1, Math.floor(pos.count / 400));
       for (let i = 0; i < pos.count; i += step) {
-        safeReadVertex(m, pos, i, vTmp).applyMatrix4(m.matrixWorld);
+        safeReadVertex(m, pos, i, vTmp);
         if (Number.isFinite(vTmp.x) && Number.isFinite(vTmp.y) && Number.isFinite(vTmp.z)) box.expandByPoint(vTmp);
       }
     });
@@ -312,14 +334,13 @@
     return box;
   }
 
-  // Proportionally sample vertices across ALL meshes by vertex count so tiny meshes don't skew PCA
   function sampleModelPoints(rootObj, maxTotal = 360) {
     rootObj.updateMatrixWorld(true);
     rootObj.traverse((m) => { if (m.isSkinnedMesh) { try { m.skeleton?.update?.(); } catch (_) {} } });
     const meshes = [];
     let totalVerts = 0;
     rootObj.traverse((m) => {
-      if (!m.isMesh || !m.geometry?.attributes?.position) return;
+      if (!isRealVisibleMesh(m, rootObj)) return;
       const c = m.geometry.attributes.position.count;
       if (c > 0) { meshes.push(m); totalVerts += c; }
     });
@@ -330,16 +351,15 @@
       const quota = Math.max(Math.min(12, pos.count), Math.round((pos.count / totalVerts) * maxTotal));
       const step = Math.max(1, Math.floor(pos.count / quota));
       for (let i = 0; i < pos.count; i += step) {
-        safeReadVertex(m, pos, i, vTmp).applyMatrix4(m.matrixWorld);
-        if (Number.isFinite(vTmp.x) && Number.isFinite(vTmp.y) && Number.isFinite(vTmp.z)) {
-          pts.push(new V3(vTmp.x, vTmp.y, vTmp.z));
-        }
+        safeReadVertex(m, pos, i, vTmp);
+        if (Number.isFinite(vTmp.x) && Number.isFinite(vTmp.y) && Number.isFinite(vTmp.z)) pts.push(new V3(vTmp.x, vTmp.y, vTmp.z));
       }
     }
     return pts;
   }
 
-  function sampleStrokePoints(strokes, maxTotal = 200) {
+  // Transform world-space strokes into base's yawQ-local space so strokes & base.pca share the exact same frame!
+  function sampleStrokePointsLocal(strokes, yawQ, drawCenterLocal, maxTotal = 160) {
     if (!Array.isArray(strokes) || !strokes.length) return [];
     const all = [];
     for (const s of strokes) {
@@ -347,9 +367,12 @@
       for (let i = 0; i < s.pts.length; i++) all.push(s.pts[i]);
     }
     if (!all.length) return [];
+    const invYaw = (yawQ || new THREE.Quaternion()).clone().invert();
     const step = Math.max(1, Math.floor(all.length / maxTotal));
     const out = [];
-    for (let i = 0; i < all.length; i += step) out.push(all[i].clone());
+    for (let i = 0; i < all.length; i += step) {
+      out.push(all[i].clone().applyQuaternion(invYaw).sub(drawCenterLocal));
+    }
     return out;
   }
 
@@ -382,7 +405,6 @@
     }
     const eg = jacobi3(C), ord = [0, 1, 2].sort((a, b) => eg.vals[b] - eg.vals[a]);
     const axes = ord.map((c) => new V3(eg.vecs[0][c], eg.vecs[1][c], eg.vecs[2][c]).normalize());
-    const vals = ord.map((c) => Math.max(0, eg.vals[c]));
     const skew = [0, 0, 0]; let pMin0 = Infinity, pMax0 = -Infinity;
     for (let i = 0; i < n; i++) {
       const dx = pts[i].x - mean[0], dy = pts[i].y - mean[1], dz = pts[i].z - mean[2];
@@ -408,7 +430,7 @@
       bendMag = bendDir.length() / span0;
       if (bendDir.lengthSq() > 1e-8) bendDir.normalize();
     }
-    return { axes, vals, bend: { dir: bendDir, mag: bendMag }, pts };
+    return { axes, bend: { dir: bendDir, mag: bendMag }, pts };
   }
 
   function projectSpans(pts, basis) {
@@ -422,7 +444,7 @@
     return [Math.max(1e-5, max0 - min0), Math.max(1e-5, max1 - min1), Math.max(1e-5, max2 - min2)];
   }
 
-  function conformAndFitToDrawing(obj, base, strokes = null) {
+  function conformAndFitToDrawing(obj, base, strokes = null, yawQ = null, labelHint = '') {
     const holder = new THREE.Group(), scaler = new THREE.Group(), pre = new THREE.Group();
     pre.add(obj); scaler.add(pre); holder.add(scaler); holder.updateMatrixWorld(true);
     let box = computeTightMeshBounds(pre), sz = box.getSize(new V3());
@@ -441,12 +463,13 @@
     const drawBendDir = base.pca?.bend?.dir ? new V3(...base.pca.bend.dir) : new V3();
     const drawBendMag = base.pca?.bend?.mag || 0;
 
-    // Prepare centered stroke point cloud for exact bidirectional Chamfer orientation check
-    const rawStrokePts = sampleStrokePoints(strokes, 140);
-    const drawCenter = base.bbox?.center ? new V3(...base.bbox.center) : new V3();
-    const strokeCentered = rawStrokePts.map((p) => p.clone().sub(drawCenter));
+    const drawCenterLocal = base.bbox?.center ? new V3(...base.bbox.center) : new V3();
+    const strokeCentered = sampleStrokePointsLocal(strokes, yawQ, drawCenterLocal, 140);
     const modPts = (modPCA?.pts?.length ? modPCA.pts : sampleModelPoints(pre, 160));
     const modSub = modPts.length > 150 ? modPts.filter((_, idx) => idx % Math.ceil(modPts.length / 150) === 0) : modPts;
+
+    const bs = base.bbox.size;
+    const mustStayUpright = UPRIGHT_RE.test(labelHint || '') || (sz.y >= Math.max(sz.x, sz.z) * 0.72) || (bs[1] >= Math.max(bs[0], bs[2]) * 0.65);
 
     let chosenScale = null;
 
@@ -454,24 +477,16 @@
       const mM = new THREE.Matrix4().makeBasis(modPCA.axes[0], modPCA.axes[1], modPCA.axes[2]);
       const mMt = mM.clone().transpose();
 
-      const bs = base.bbox.size;
       const dSpans = strokeCentered.length >= 6
         ? projectSpans(strokeCentered, drawAxes)
         : [Math.max(bs[0], bs[1], bs[2]), Math.min(Math.max(bs[0], bs[1]), Math.max(bs[1], bs[2])), Math.min(bs[0], bs[1], bs[2])];
       const isPlanarDraw = dSpans[2] < dSpans[0] * 0.16;
-      const drawIsUpright = Math.abs(drawAxes[0].y) > 0.55 || (bs[1] > Math.max(bs[0], bs[2]) * 0.68);
-      const camPos = (APP.camera?.position || APP._inst4?.camera?.position || null);
-      const toCam = camPos ? camPos.clone().sub(drawCenter).setY(0) : null;
-      if (toCam && toCam.lengthSq() > 1e-6) toCam.normalize();
-
-      // Normalize stroke points in drawing PCA space for aspect-invariant Chamfer fit
       const dDiag = isPlanarDraw ? Math.hypot(dSpans[0], dSpans[1]) : Math.hypot(dSpans[0], dSpans[1], dSpans[2]);
       const wPlane = isPlanarDraw ? [1.0, 1.0, 0.22] : [1.0, 1.0, 1.0];
 
       let bestRotM = null, bestScore = -1e9;
       const tmpRotPts = modSub.map(() => new V3());
 
-      // Evaluate all 24 proper octahedral basis alignments (mapping model PCA -> drawing PCA permutations & signs)
       for (let i0 = 0; i0 < 3; i0++) {
         for (const s0 of [1, -1]) {
           const c0 = drawAxes[i0].clone().multiplyScalar(s0);
@@ -483,19 +498,20 @@
               const tgtM = new THREE.Matrix4().makeBasis(c0, c1, c2);
               const candRot = new THREE.Matrix4().multiplyMatrices(tgtM, mMt);
 
-              // Rotate model sample points & measure extents in drawing PCA frame
+              const modelUpWorld = UP.clone().applyMatrix4(candRot);
+              // Hard upright guard: never flip characters/upright models upside-down / head-down!
+              if (mustStayUpright && modelUpWorld.y < -0.10) continue;
+
               for (let k = 0; k < modSub.length; k++) tmpRotPts[k].copy(modSub[k]).applyMatrix4(candRot);
               const mSpans = projectSpans(tmpRotPts, drawAxes);
               const mDiag = isPlanarDraw ? Math.hypot(mSpans[0], mSpans[1]) : Math.hypot(mSpans[0], mSpans[1], mSpans[2]);
               const candScale = clamp(dDiag / Math.max(mDiag, 1e-5), 0.0005, 500.0);
 
-              // 1. Aspect-ratio alignment score (strong penalty if long axis mapped to short axis)
               const r0 = Math.abs(Math.log(Math.max(mSpans[0] * candScale, 1e-4) / Math.max(dSpans[0], 1e-4)));
               const r1 = Math.abs(Math.log(Math.max(mSpans[1] * candScale, 1e-4) / Math.max(dSpans[1], 1e-4)));
               const r2 = isPlanarDraw ? 0 : Math.abs(Math.log(Math.max(mSpans[2] * candScale, 1e-4) / Math.max(dSpans[2], 1e-4)));
               const aspectScore = -(r0 * 1.4 + r1 * 1.1 + r2 * 0.7);
 
-              // 2. Bidirectional stroke-to-mesh point-cloud Chamfer fit (normalized by dDiag)
               let chamferScore = 0;
               if (strokeCentered.length >= 6 && tmpRotPts.length >= 6) {
                 let sumS2M = 0, sumM2S = 0;
@@ -503,14 +519,11 @@
                   const sp = strokeCentered[a];
                   let minD2 = Infinity;
                   for (let b = 0; b < tmpRotPts.length; b++) {
-                    const dx = (sp.x - tmpRotPts[b].x * candScale);
-                    const dy = (sp.y - tmpRotPts[b].y * candScale);
-                    const dz = (sp.z - tmpRotPts[b].z * candScale);
-                    // Project difference onto drawing PCA axes so planar sketches aren't penalized on flat depth axis
+                    const dx = sp.x - tmpRotPts[b].x * candScale, dy = sp.y - tmpRotPts[b].y * candScale, dz = sp.z - tmpRotPts[b].z * candScale;
                     const p0 = dx * drawAxes[0].x + dy * drawAxes[0].y + dz * drawAxes[0].z;
                     const p1 = dx * drawAxes[1].x + dy * drawAxes[1].y + dz * drawAxes[1].z;
                     const p2 = dx * drawAxes[2].x + dy * drawAxes[2].y + dz * drawAxes[2].z;
-                    const d2 = (p0 * p0 * wPlane[0] + p1 * p1 * wPlane[1] + p2 * p2 * wPlane[2]);
+                    const d2 = p0 * p0 * wPlane[0] + p1 * p1 * wPlane[1] + p2 * p2 * wPlane[2];
                     if (d2 < minD2) minD2 = d2;
                   }
                   sumS2M += Math.sqrt(minD2) / Math.max(dDiag, 1e-4);
@@ -523,33 +536,25 @@
                     const p0 = dx * drawAxes[0].x + dy * drawAxes[0].y + dz * drawAxes[0].z;
                     const p1 = dx * drawAxes[1].x + dy * drawAxes[1].y + dz * drawAxes[1].z;
                     const p2 = dx * drawAxes[2].x + dy * drawAxes[2].y + dz * drawAxes[2].z;
-                    const d2 = (p0 * p0 * wPlane[0] + p1 * p1 * wPlane[1] + p2 * p2 * wPlane[2]);
+                    const d2 = p0 * p0 * wPlane[0] + p1 * p1 * wPlane[1] + p2 * p2 * wPlane[2];
                     if (d2 < minD2) minD2 = d2;
                   }
                   sumM2S += Math.sqrt(minD2) / Math.max(dDiag, 1e-4);
                 }
-                const meanS2M = sumS2M / strokeCentered.length;
-                const meanM2S = sumM2S / tmpRotPts.length;
-                chamferScore = -(meanS2M * 5.2 + meanM2S * 3.4);
+                chamferScore = -((sumS2M / strokeCentered.length) * 5.2 + (sumM2S / tmpRotPts.length) * 3.4);
               }
 
-              // 3. Upright gravity prior (GLBs are Y-up; never flip upside-down from noisy skew!)
-              const modelUpWorld = UP.clone().applyMatrix4(candRot);
-              let upScore = modelUpWorld.y * (drawIsUpright ? 2.4 : 1.15);
-              if (modelUpWorld.y < -0.35) upScore -= (drawIsUpright ? 2.8 : 1.1);
+              let upScore = modelUpWorld.y * (mustStayUpright ? 3.2 : 1.6);
+              if (modelUpWorld.y < -0.20) upScore -= 5.0;
 
-              // 4. Curvature / bend matching
               let bendScore = 0;
               if (drawBendMag > 0.045 && modPCA.bend.mag > 0.035) {
-                bendScore = modPCA.bend.dir.clone().applyMatrix4(candRot).normalize().dot(drawBendDir) * 3.6;
+                bendScore = modPCA.bend.dir.clone().applyMatrix4(candRot).normalize().dot(drawBendDir) * 3.4;
               }
 
-              // 5. Camera-facing front tie-breaker (+Z of model toward camera when upright)
-              let frontScore = 0;
-              if (toCam) {
-                const modFront = new V3(0, 0, 1).applyMatrix4(candRot).setY(0);
-                if (modFront.lengthSq() > 1e-5) frontScore = modFront.normalize().dot(toCam) * 0.35;
-              }
+              // In yawQ-local space, +Z faces the viewer/camera! Prefer +Z front facing user when upright
+              const modFront = new V3(0, 0, 1).applyMatrix4(candRot).setY(0);
+              const frontScore = modFront.lengthSq() > 1e-5 ? modFront.normalize().z * 0.45 : 0;
 
               const total = aspectScore + chamferScore + upScore + bendScore + frontScore;
               if (total > bestScore) { bestScore = total; bestRotM = candRot; chosenScale = candScale; }
@@ -570,7 +575,7 @@
     }
 
     if (!chosenScale) {
-      const bs = base.bbox.size, dSorted = [bs[0], bs[1], bs[2]].sort((a, b) => b - a), mSorted = [sz.x, sz.y, sz.z].sort((a, b) => b - a);
+      const dSorted = [bs[0], bs[1], bs[2]].sort((a, b) => b - a), mSorted = [sz.x, sz.y, sz.z].sort((a, b) => b - a);
       chosenScale = clamp(Math.hypot(dSorted[0], dSorted[1]) / Math.max(Math.hypot(mSorted[0], mSorted[1]), 1e-5), 0.0005, 500.0);
     }
 
@@ -580,7 +585,7 @@
     return holder;
   }
 
-  async function manifestFromDrawing({ strokes, base, hint, snap, nearby, colorProf, customColorPicked, activeColor, alive, onStatus }) {
+  async function manifestFromDrawing({ strokes, base, hint, snap, yawQ, nearby, colorProf, customColorPicked, activeColor, alive, onStatus }) {
     const aiMod = APP.sculptAIMode;
     if (!aiMod) throw new Error('ai_mode.txt not loaded');
     const list = await collectGLBs(glbEntries.length === 0);
@@ -623,9 +628,10 @@
         const loaded = await loadGLB(hit);
         if (!alive()) return null;
         toast(`✓ Spawning ${hit.name} (${hit.category})`, 2000);
-        const holder = conformAndFitToDrawing(loaded.model, base, strokes);
+        const rigged = hasRig(loaded.model);
+        const holder = conformAndFitToDrawing(loaded.model, base, strokes, yawQ, normName(hit.name) || spec.label);
         spec.label = normName(hit.name) || spec.label;
-        return { holder, spec, animations: loaded.animations || [], glbHit: hit };
+        return { holder, spec, animations: loaded.animations || [], glbHit: hit, hasRig: rigged };
       } catch (e) {
         const msg = `GLB load error (${hit.name}): ${e?.message || e}`;
         console.error('[generating_brush]', hit.path, e);
@@ -639,7 +645,7 @@
   }
 
   APP.generatingBrush = {
-    collectGLBs, getCatalogSummary, findGLB, loadGLB, cloneGLBScene,
+    collectGLBs, getCatalogSummary, findGLB, loadGLB, cloneGLBScene, hasRig,
     computeTightMeshBounds, computeMeshPCA, conformAndFitToDrawing, manifestFromDrawing,
     getCount: () => glbEntries.length, getEntries: () => glbEntries
   };

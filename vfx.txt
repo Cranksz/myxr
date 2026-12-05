@@ -1,10 +1,10 @@
 # ======================================================================
-# vfx.txt — Matrix Morphing, Volumetric Smoke, Hologram & Burst VFX (v2)
+# vfx.txt — Reality-Warp Lensing, Stroke-to-Mesh Morph & Holo VFX (v3)
 # ======================================================================
 
 @ability: sculpt_vfx_core
 @autorun
-@desc: Volumetric Matrix-to-Reality morphing, holographic scan shaders, swirling smoke, sparks, and phase-beam VFX for 3D Sculpt.
+@desc: Reality-bending gravitational distortion, visible stroke-to-mesh morphing, holographic scan shaders, swirling smoke, and matrix bursts for Gen & Edit brushes.
 @match: sculpt vfx | matrix morph vfx
 @code:
 (function () {
@@ -84,8 +84,91 @@
     });
   }
 
+  // Reality-Bending Gravitational Lensing Bubble (refracts & ripples the real background behind it)
+  function makeRealityWarpBubble(center, radius) {
+    const rad = Math.max(0.11, radius || 0.24);
+    const geo = new THREE.IcosahedronGeometry(rad * 1.18, 4);
+    const uTime = { value: 0 };
+    const uIntensity = { value: 1.0 };
+
+    const mat = new THREE.MeshPhysicalMaterial({
+      color: new THREE.Color(0xe6fffb),
+      transmission: 0.96,
+      transparent: false,
+      ior: 1.58,
+      thickness: rad * 1.9,
+      roughness: 0.03,
+      metalness: 0.0,
+      clearcoat: 1.0,
+      clearcoatRoughness: 0.04,
+      iridescence: 0.92,
+      iridescenceIOR: 1.42,
+      attenuationColor: new THREE.Color(0x67e8f9),
+      attenuationDistance: rad * 3.8,
+      depthWrite: false
+    });
+    mat.customProgramCacheKey = () => 'nxr_reality_warp_lens_v3';
+    mat.onBeforeCompile = (shader) => {
+      shader.uniforms.uTime = uTime;
+      shader.uniforms.uIntensity = uIntensity;
+      shader.vertexShader = shader.vertexShader
+        .replace('#include <common>', '#include <common>\nuniform float uTime;\nuniform float uIntensity;')
+        .replace(
+          '#include <begin_vertex>',
+          '#include <begin_vertex>\nfloat w1 = sin(position.x * 18.0 + uTime * 4.6) * cos(position.y * 16.0 - uTime * 3.9);\nfloat w2 = sin(position.z * 21.0 - uTime * 5.2) * cos(position.x * 14.0 + uTime * 3.1);\nfloat ripple = (w1 * 0.6 + w2 * 0.4) * 0.095 * uIntensity;\ntransformed += normalize(position) * ripple;'
+        );
+    };
+
+    const lensMesh = new THREE.Mesh(geo, mat);
+    lensMesh.frustumCulled = false;
+    lensMesh.renderOrder = 14;
+
+    // Outer spacetime ripple halo ring
+    const haloGeo = new THREE.TorusGeometry(rad * 1.16, Math.max(0.003, rad * 0.018), 8, 64);
+    const haloMat = new THREE.ShaderMaterial({
+      transparent: true, depthWrite: false, blending: THREE.AdditiveBlending,
+      uniforms: { uTime, uIntensity, uCol1: { value: new THREE.Color(0x22d3ee) }, uCol2: { value: new THREE.Color(0xa855f7) } },
+      vertexShader: 'uniform float uTime; uniform float uIntensity; varying vec2 vUv; void main(){ vUv=uv; vec3 p=position; p.z += sin(uv.x*37.7+uTime*6.0)*0.025*uIntensity; gl_Position=projectionMatrix*modelViewMatrix*vec4(p,1.0); }',
+      fragmentShader: 'uniform float uTime; uniform float uIntensity; uniform vec3 uCol1, uCol2; varying vec2 vUv; void main(){ float wave = 0.5 + 0.5*sin(vUv.x*37.7 - uTime*7.5); vec3 col = mix(uCol1, uCol2, wave); gl_FragColor = vec4(col, (0.35 + 0.55*wave) * clamp(uIntensity, 0.0, 1.0)); }'
+    });
+    const haloRing = new THREE.Mesh(haloGeo, haloMat);
+    haloRing.frustumCulled = false;
+    haloRing.renderOrder = 19;
+
+    const grp = new THREE.Group();
+    grp.name = 'sculpt_reality_warp_lens';
+    grp.position.copy(center);
+    grp.add(lensMesh, haloRing);
+    APP.scene.add(grp);
+
+    return {
+      group: grp,
+      baseR: rad,
+      update(tNow, intensity = 1.0, scaleFactor = 1.0) {
+        uTime.value = tNow;
+        uIntensity.value = clamp(intensity, 0.0, 1.4);
+        mat.ior = 1.04 + 0.68 * clamp(intensity, 0, 1.2);
+        grp.scale.setScalar(Math.max(0.02, scaleFactor));
+        lensMesh.rotation.y = tNow * 0.85;
+        lensMesh.rotation.x = Math.sin(tNow * 1.3) * 0.25;
+        haloRing.rotation.x = Math.PI * 0.5 + Math.sin(tNow * 2.1) * 0.45;
+        haloRing.rotation.y = tNow * 1.7;
+      },
+      setTarget(ctr, r) {
+        grp.position.copy(ctr);
+        const s = Math.max(0.11, r || rad) / rad;
+        grp.scale.setScalar(s);
+      },
+      dispose() {
+        if (grp.parent) grp.parent.remove(grp);
+        geo.dispose(); mat.dispose();
+        haloGeo.dispose(); haloMat.dispose();
+      }
+    };
+  }
+
   function spawnMatrixVFXSystem(center, radius, accentHex) {
-    const SM_COUNT = 60, SP_COUNT = 140, MX_COUNT = 120;
+    const SM_COUNT = 64, SP_COUNT = 150, MX_COUNT = 130;
     const accent = new THREE.Color(accentHex || 0x10f5a8);
     const smPos = new Float32Array(SM_COUNT * 3).fill(-1000), smVel = new Float32Array(SM_COUNT * 3);
     const smSize = new Float32Array(SM_COUNT), smLife = new Float32Array(SM_COUNT), smSeed = new Float32Array(SM_COUNT);
@@ -130,7 +213,7 @@
     const rad = Math.max(0.10, radius || 0.24);
 
     return {
-      emitBurst(px, py, pz, countSmoke = 22, countSparks = 34, countMatrix = 38) {
+      emitBurst(px, py, pz, countSmoke = 22, countSparks = 36, countMatrix = 40) {
         waveRing.position.set(px, py, pz); auraSphere.position.set(px, py, pz); waveT = 0;
         for (let i = 0; i < countSmoke; i++) {
           const s = smHead; smHead = (smHead + 1) % SM_COUNT;
@@ -240,22 +323,23 @@
         '  float sy = uMinY + fract(uTime * 0.85) * uH; float band = exp(-abs(vW.y - sy) / (0.055 * uH + 0.005));',
         '  float seam = (uReveal > -999.0) ? exp(-abs(vW.y - uReveal) / (0.05 * uH + 0.005)) : 0.0;',
         '  vec3 col = mix(uCol2, uCol, clamp(band + seam + stream + (1.0 - edge), 0.0, 1.0)) * (0.48 + fr * 0.65 + band * 0.85 + seam * 1.2 + stream * 1.15 + grid * 0.25);',
-        '  float a = clamp((0.15 + fr * 0.36 + band * 0.32 + seam * 0.45 + stream * 0.36 + grid * 0.14) * (1.0 - uDissolve), 0.0, 0.80);',
+        '  float a = clamp((0.20 + fr * 0.42 + band * 0.34 + seam * 0.45 + stream * 0.38 + grid * 0.16) * (1.0 - uDissolve), 0.0, 0.86);',
         '  gl_FragColor = vec4(col, a);',
         '}'
       ].join('\n')
     });
-    rec.wireMat = new THREE.MeshBasicMaterial({ color: 0x34f5b8, wireframe: true, transparent: true, opacity: 0.34, depthWrite: false, clippingPlanes: [rec.planeAbove] });
+    rec.wireMat = new THREE.MeshBasicMaterial({ color: 0x34f5b8, wireframe: true, transparent: true, opacity: 0.38, depthWrite: false, clippingPlanes: [rec.planeAbove] });
     const sz = bounds.getSize(new V3()), ctr = bounds.getCenter(new V3());
-    const ringR = Math.max(0.09, Math.max(sz.x, sz.z) * 0.74);
+    const ringR = Math.max(0.11, Math.max(sz.x, sz.y, sz.z) * 0.72);
     rec.scanRing = new THREE.Group();
-    const rMain = new THREE.Mesh(new THREE.TorusGeometry(ringR, 0.0045, 8, 56), new THREE.MeshBasicMaterial({ color: 0x10f5a8, transparent: true, opacity: 0.78, depthWrite: false, blending: THREE.AdditiveBlending }));
+    const rMain = new THREE.Mesh(new THREE.TorusGeometry(ringR, 0.0045, 8, 56), new THREE.MeshBasicMaterial({ color: 0x10f5a8, transparent: true, opacity: 0.82, depthWrite: false, blending: THREE.AdditiveBlending }));
     rMain.rotation.x = Math.PI / 2;
-    const rSub = new THREE.Mesh(new THREE.TorusGeometry(ringR * 0.82, 0.0025, 6, 48), new THREE.MeshBasicMaterial({ color: 0x38bdf8, transparent: true, opacity: 0.55, depthWrite: false, blending: THREE.AdditiveBlending }));
+    const rSub = new THREE.Mesh(new THREE.TorusGeometry(ringR * 0.82, 0.0025, 6, 48), new THREE.MeshBasicMaterial({ color: 0x38bdf8, transparent: true, opacity: 0.58, depthWrite: false, blending: THREE.AdditiveBlending }));
     rSub.rotation.x = Math.PI / 2; rSub.position.y = 0.015;
     rec.scanRing.add(rMain, rSub); rec.scanRing.position.set(ctr.x, bounds.min.y, ctr.z); APP.scene.add(rec.scanRing);
     rec.scanBaseR = ringR;
     rec.magicVFX = spawnMatrixVFXSystem(ctr, ringR);
+    rec.warpBubble = makeRealityWarpBubble(ctr, ringR);
     rec.temps = rec.temps || []; rec.temps.push(rec.scanRing);
   }
 
@@ -267,11 +351,13 @@
   function holoBoundsUpdate(rec, obj) {
     const b = new THREE.Box3().setFromObject(obj);
     rec.holoMat.uniforms.uMinY.value = b.min.y; rec.holoMat.uniforms.uH.value = Math.max(b.max.y - b.min.y, 0.05);
+    const c = b.getCenter(new V3()), sz = b.getSize(new V3());
+    const r = Math.max(0.11, Math.max(sz.x, sz.y, sz.z) * 0.72);
     if (rec.scanRing) {
-      const c = b.getCenter(new V3()), sz = b.getSize(new V3());
       rec.scanRing.position.set(c.x, b.min.y, c.z);
-      rec.scanRing.scale.setScalar(Math.max(0.09, Math.max(sz.x, sz.z) * 0.74) / Math.max(0.09, rec.scanBaseR));
+      rec.scanRing.scale.setScalar(r / Math.max(0.09, rec.scanBaseR));
     }
+    if (rec.warpBubble) rec.warpBubble.setTarget(c, r);
   }
 
   function cleanHolo(rec) {
@@ -279,22 +365,22 @@
     if (rec.scanRing) rec.scanRing.traverse((c) => { if (c.isMesh) { c.geometry?.dispose(); c.material?.dispose(); } });
     rec.temps = []; rec.scanRing = null;
     if (rec.magicVFX) { rec.magicVFX.dispose(); rec.magicVFX = null; }
+    if (rec.warpBubble) { rec.warpBubble.dispose(); rec.warpBubble = null; }
     (rec.wired || []).forEach((m) => { if (m.userData.origMat) { m.material = m.userData.origMat; delete m.userData.origMat; } });
     rec.wired = []; rec.holoMat && rec.holoMat.dispose(); rec.wireMat && rec.wireMat.dispose(); rec.holoMat = rec.wireMat = null;
   }
 
-  // Builds a clean non-interleaved clone of any mesh geometry (safe for SkinnedMesh & Meshopt/Interleaved GLBs!)
   function buildCleanWorldGeo(m) {
     const srcG = m.geometry, srcPos = srcG.attributes.position;
     const n = srcPos.count;
     const posArr = new Float32Array(n * 3), v = new V3();
     for (let i = 0; i < n; i++) {
+      let usedSkin = false;
       if (m.isSkinnedMesh && typeof m.getVertexPosition === 'function' && !m.userData._skipSkinEval) {
-        try { m.getVertexPosition(i, v); } catch (_) { m.userData._skipSkinEval = true; v.fromBufferAttribute(srcPos, i); }
-      } else {
-        v.fromBufferAttribute(srcPos, i);
+        try { m.getVertexPosition(i, v); usedSkin = Number.isFinite(v.x); } catch (_) { m.userData._skipSkinEval = true; }
       }
-      v.applyMatrix4(m.matrixWorld);
+      if (!usedSkin) v.fromBufferAttribute(srcPos, i);
+      if (!usedSkin || m.bindMode !== 'detached') v.applyMatrix4(m.matrixWorld);
       posArr[i * 3] = Number.isFinite(v.x) ? v.x : 0;
       posArr[i * 3 + 1] = Number.isFinite(v.y) ? v.y : 0;
       posArr[i * 3 + 2] = Number.isFinite(v.z) ? v.z : 0;
@@ -311,126 +397,260 @@
     return g;
   }
 
-  function morphInto(rec, holder, base, label, alive, targetWorldPos, snapMeta, onFinalize) {
-    return new Promise((resolve) => {
-      try {
-        holder.updateMatrixWorld(true);
-        holder.traverse((m) => { if (m.isSkinnedMesh) { try { m.skeleton?.update?.(); } catch (_) {} } });
-        const P0 = base.positions, nP = P0.length / 3, stp = Math.max(1, Math.floor(nP / 360)), src = [];
-        for (let i = 0; i < nP; i += stp) src.push(P0[i * 3], P0[i * 3 + 1], P0[i * 3 + 2]);
-
-        const origOrigin = new V3(base.bbox.center[0], base.bbox.center[1], base.bbox.center[2]).applyQuaternion(rec.rawYawQ || rec.yawQ);
-        const morphOrigin = targetWorldPos ? targetWorldPos.clone() : origOrigin.clone();
-        if (!src.length) { onFinalize && onFinalize(rec, holder, label, morphOrigin, snapMeta); return resolve(); }
-
-        const invTargetQ = rec.yawQ.clone().invert();
-        const startShift = origOrigin.clone().sub(morphOrigin).applyQuaternion(invTargetQ);
-
-        const morphTime = { value: 0.0 };
-        const morphRoot = new THREE.Group();
-        morphRoot.quaternion.copy(rec.yawQ); morphRoot.position.copy(morphOrigin);
-
-        const parts = [];
-        let yMin = Infinity, yMax = -Infinity;
-        const nSrc = src.length / 3;
-
-        holder.traverse((m) => {
-          if (!m.isMesh || !m.geometry?.attributes?.position) return;
-          const g = buildCleanWorldGeo(m);
-          const posArr = g.attributes.position.array, n = posArr.length / 3;
-          const startArr = new Float32Array(posArr.length), delayArr = new Float32Array(n);
-          const srcStep = Math.max(1, Math.floor(nSrc / 140));
-          for (let i = 0; i < n; i++) {
-            const x = posArr[i * 3], y = posArr[i * 3 + 1], z = posArr[i * 3 + 2];
-            let bestD2 = Infinity, bestJ = 0;
-            for (let s = 0; s < nSrc; s += srcStep) {
-              const sx = src[s * 3] + startShift.x, sy = src[s * 3 + 1] + startShift.y, sz = src[s * 3 + 2] + startShift.z;
-              const d2 = (x - sx) ** 2 + (y - sy) ** 2 + (z - sz) ** 2;
-              if (d2 < bestD2) { bestD2 = d2; bestJ = s * 3; }
-            }
-            startArr[i * 3] = src[bestJ] + startShift.x;
-            startArr[i * 3 + 1] = src[bestJ + 1] + startShift.y;
-            startArr[i * 3 + 2] = src[bestJ + 2] + startShift.z;
-            if (y < yMin) yMin = y; if (y > yMax) yMax = y;
-          }
-          g.setAttribute('aMorphStart', new THREE.BufferAttribute(startArr, 3));
-          g.setAttribute('aMorphDelay', new THREE.BufferAttribute(delayArr, 1));
-          parts.push({ g, delayArr, posArr, n, origMat: m.material, mesh: null });
-        });
-
-        if (!parts.length) { onFinalize && onFinalize(rec, holder, label, morphOrigin, snapMeta); return resolve(); }
-        const H = Math.max(yMax - yMin, 1e-4);
-
-        for (const p of parts) {
-          for (let i = 0; i < p.n; i++) p.delayArr[i] = 0.38 * ((p.posArr[i * 3 + 1] - yMin) / H);
-          p.g.attributes.aMorphDelay.needsUpdate = true;
-          const orig = Array.isArray(p.origMat) ? p.origMat[0] : p.origMat;
-          const gpuMat = new THREE.MeshStandardMaterial({
-            color: orig?.color ? orig.color.clone() : new THREE.Color(0xc8dae8),
-            map: orig?.map || null, normalMap: orig?.normalMap || null,
-            roughness: typeof orig?.roughness === 'number' ? orig.roughness : 0.42,
-            metalness: typeof orig?.metalness === 'number' ? orig.metalness : 0.18,
-            transparent: true, opacity: 1.0
-          });
-          gpuMat.customProgramCacheKey = () => 'nxr_gpu_matrix_morph_v14';
-          gpuMat.onBeforeCompile = (shader) => {
-            shader.uniforms.uMorphT = morphTime;
-            shader.vertexShader = shader.vertexShader
-              .replace('#include <common>', '#include <common>\nattribute vec3 aMorphStart;\nattribute float aMorphDelay;\nuniform float uMorphT;\nvarying float vMorphE;\nvarying vec3 vMorphPos;')
-              .replace('#include <begin_vertex>', '#include <begin_vertex>\nfloat mE = clamp((uMorphT - aMorphDelay) / 1.05, 0.0, 1.0);\nfloat ease = mE * mE * (3.0 - 2.0 * mE);\nfloat swirl = sin(ease * 3.14159) * (1.0 - ease * 0.5) * 0.48;\nvec3 morphed = mix(aMorphStart, transformed, ease);\nfloat ang = swirl * 1.4;\nfloat ca = cos(ang), sa = sin(ang);\nvec2 rotXZ = mat2(ca, -sa, sa, ca) * morphed.xz;\nmorphed.x = mix(morphed.x, rotXZ.x, sin(ease * 3.14159) * 0.55);\nmorphed.z = mix(morphed.z, rotXZ.y, sin(ease * 3.14159) * 0.55);\ntransformed = morphed;\nvMorphE = ease;\nvMorphPos = transformed;');
-            shader.fragmentShader = shader.fragmentShader
-              .replace('#include <common>', '#include <common>\nvarying float vMorphE;\nvarying vec3 vMorphPos;')
-              .replace('#include <emissivemap_fragment>', '#include <emissivemap_fragment>\nfloat phaseBeam = exp(-pow((vMorphE - 0.65) * 8.5, 2.0));\nfloat mScan = smoothstep(0.0, 0.30, 1.0 - vMorphE) * 0.75 + phaseBeam * 1.35;\nfloat mCode = step(0.42, fract(sin(floor(vMorphPos.x * 54.0) * 19.3 + floor(vMorphPos.y * 54.0) * 73.1) * 43758.5453));\ntotalEmissiveRadiance += mix(vec3(0.04, 0.98, 0.58), vec3(0.24, 0.90, 1.0), mCode) * mScan * (1.0 - smoothstep(0.88, 1.0, vMorphE));')
-              .replace('#include <dithering_fragment>', '#include <dithering_fragment>\ngl_FragColor.a *= clamp(0.18 + vMorphE * 0.82, 0.0, 1.0);');
-          };
-          const mesh = new THREE.Mesh(p.g, gpuMat); mesh.frustumCulled = false;
-          p.mesh = mesh; p.gpuMat = gpuMat; morphRoot.add(mesh);
+  // Sample actual user strokes in morphRoot's local coordinate space so the mesh visibly pulls right out of the drawing!
+  function sampleStrokeAnchorPoints(rec, morphOrigin, targetQuat, base) {
+    const invQ = targetQuat.clone().invert(), pts = [], tmp = new V3();
+    if (Array.isArray(rec.strokes) && rec.strokes.length) {
+      for (const s of rec.strokes) {
+        if (!s?.pts?.length) continue;
+        const step = Math.max(1, Math.floor(s.pts.length / 45));
+        for (let i = 0; i < s.pts.length; i += step) {
+          tmp.copy(s.pts[i]).sub(morphOrigin).applyQuaternion(invQ);
+          pts.push(tmp.x, tmp.y, tmp.z);
         }
-
-        APP.scene.add(morphRoot);
-        if (rec.magicVFX) rec.magicVFX.emitBurst(morphOrigin.x, morphOrigin.y, morphOrigin.z, 26, 40, 48);
-
-        const TOT = 1.48;
-        let t = 0, settled = false, unsub = null;
-        const stop = () => { if (settled) return false; settled = true; try { unsub && unsub(); } catch (_) {} unsub = null; return true; };
-        const cancel = () => { if (stop()) { APP.scene.remove(morphRoot); parts.forEach((p) => { p.g.dispose(); p.gpuMat.dispose(); }); disposeDeep(holder); } resolve(); };
-        const done = () => {
-          if (!stop()) return;
-          APP.scene.remove(morphRoot);
-          parts.forEach((p) => { p.g.dispose(); p.gpuMat.dispose(); });
-          if (alive()) onFinalize && onFinalize(rec, holder, label, morphOrigin, snapMeta);
-          else disposeDeep(holder);
-          resolve();
-        };
-
-        unsub = APP.onUpdate((dt) => {
-          if (settled) return;
-          if (!alive()) return cancel();
-          const step = Math.min(dt, 0.05); t += step; const k = clamp(t / TOT, 0, 1);
-          morphTime.value = t;
-          if (rec.holoMat) { rec.holoMat.uniforms.uDissolve.value = smoothstep(0.14, 0.94, k); rec.holoMat.uniforms.uTime.value = performance.now() / 1000; }
-          if (rec.group) rec.group.visible = k < 0.22;
-          if (rec.wireMat) rec.wireMat.opacity = 0.36 * (1 - k);
-          if (rec.scanRing) {
-            rec.scanRing.position.y = morphOrigin.y + (yMin - 0.04) + (H + 0.08) * k;
-            rec.scanRing.rotation.y = t * 4.4;
-            rec.scanRing.scale.setScalar(1.0 + Math.sin(k * Math.PI) * 0.16);
-          }
-          if (rec.magicVFX) {
-            if (k < 0.88) {
-              rec.magicVFX.emitStream(morphOrigin.x, morphOrigin.y, morphOrigin.z, H);
-              rec.magicVFX.emitConvergeSparks(morphOrigin.x, morphOrigin.y, morphOrigin.z, H, 3);
-            }
-            rec.magicVFX.step(step, performance.now() / 1000);
-          }
-          if (t >= TOT) done();
-        });
-      } catch (err) {
-        console.warn('[vfx] morph fallback finalize:', err);
-        if (alive()) onFinalize && onFinalize(rec, holder, label, targetWorldPos || new V3(), snapMeta);
-        resolve();
+        const last = s.pts[s.pts.length - 1];
+        if (last) {
+          tmp.copy(last).sub(morphOrigin).applyQuaternion(invQ);
+          pts.push(tmp.x, tmp.y, tmp.z);
+        }
       }
+    }
+    if (pts.length < 9 && base?.positions?.length) {
+      const P0 = base.positions, nP = P0.length / 3, stp = Math.max(1, Math.floor(nP / 240));
+      const origOrigin = new V3(base.bbox.center[0], base.bbox.center[1], base.bbox.center[2]).applyQuaternion(rec.rawYawQ || rec.yawQ);
+      const shift = origOrigin.sub(morphOrigin).applyQuaternion(invQ);
+      for (let i = 0; i < nP; i += stp) pts.push(P0[i * 3] + shift.x, P0[i * 3 + 1] + shift.y, P0[i * 3 + 2] + shift.z);
+    }
+    return pts;
+  }
+
+  function buildMorphParts(holder, srcPts) {
+    holder.updateMatrixWorld(true);
+    holder.traverse((m) => { if (m.isSkinnedMesh) { try { m.skeleton?.update?.(); } catch (_) {} } });
+    const parts = [], nSrc = srcPts.length / 3;
+    let yMin = Infinity, yMax = -Infinity;
+    const morphTime = { value: 0.0 };
+
+    holder.traverse((m) => {
+      if (!m.isMesh || !m.geometry?.attributes?.position || m.visible === false) return;
+      const g = buildCleanWorldGeo(m);
+      const posArr = g.attributes.position.array, n = posArr.length / 3;
+      const startArr = new Float32Array(posArr.length), delayArr = new Float32Array(n);
+      const srcStep = Math.max(1, Math.floor(nSrc / 180));
+      for (let i = 0; i < n; i++) {
+        const x = posArr[i * 3], y = posArr[i * 3 + 1], z = posArr[i * 3 + 2];
+        let bestD2 = Infinity, bestJ = 0;
+        for (let s = 0; s < nSrc; s += srcStep) {
+          const sx = srcPts[s * 3], sy = srcPts[s * 3 + 1], sz = srcPts[s * 3 + 2];
+          const d2 = (x - sx) ** 2 + (y - sy) ** 2 + (z - sz) ** 2;
+          if (d2 < bestD2) { bestD2 = d2; bestJ = s * 3; }
+        }
+        startArr[i * 3] = srcPts[bestJ];
+        startArr[i * 3 + 1] = srcPts[bestJ + 1];
+        startArr[i * 3 + 2] = srcPts[bestJ + 2];
+        if (y < yMin) yMin = y; if (y > yMax) yMax = y;
+      }
+      g.setAttribute('aMorphStart', new THREE.BufferAttribute(startArr, 3));
+      g.setAttribute('aMorphDelay', new THREE.BufferAttribute(delayArr, 1));
+      parts.push({ g, delayArr, posArr, n, origMat: m.material, mesh: null });
     });
+
+    if (!parts.length) return null;
+    const H = Math.max(yMax - yMin, 1e-4);
+
+    for (const p of parts) {
+      for (let i = 0; i < p.n; i++) p.delayArr[i] = 0.28 * ((p.posArr[i * 3 + 1] - yMin) / H);
+      p.g.attributes.aMorphDelay.needsUpdate = true;
+      const orig = Array.isArray(p.origMat) ? p.origMat[0] : p.origMat;
+      const gpuMat = new THREE.MeshStandardMaterial({
+        color: orig?.color ? orig.color.clone() : new THREE.Color(0xc8dae8),
+        map: orig?.map || null, normalMap: orig?.normalMap || null,
+        roughness: typeof orig?.roughness === 'number' ? orig.roughness : 0.42,
+        metalness: typeof orig?.metalness === 'number' ? orig.metalness : 0.18,
+        transparent: true, opacity: 1.0
+      });
+      gpuMat.customProgramCacheKey = () => 'nxr_gpu_matrix_morph_v15';
+      gpuMat.onBeforeCompile = (shader) => {
+        shader.uniforms.uMorphT = morphTime;
+        shader.vertexShader = shader.vertexShader
+          .replace('#include <common>', '#include <common>\nattribute vec3 aMorphStart;\nattribute float aMorphDelay;\nuniform float uMorphT;\nvarying float vMorphE;\nvarying vec3 vMorphPos;')
+          .replace('#include <begin_vertex>', '#include <begin_vertex>\nfloat mE = clamp((uMorphT - aMorphDelay) / 1.25, 0.0, 1.0);\nfloat ease = mE * mE * (3.0 - 2.0 * mE);\nfloat arc = sin(ease * 3.14159);\nvec3 morphed = mix(aMorphStart, transformed, ease);\nfloat ang = arc * 2.1 * (1.0 - ease * 0.4);\nfloat ca = cos(ang), sa = sin(ang);\nvec2 rotXZ = mat2(ca, -sa, sa, ca) * morphed.xz;\nmorphed.x = mix(morphed.x, rotXZ.x, arc * 0.62);\nmorphed.z = mix(morphed.z, rotXZ.y, arc * 0.62);\nmorphed.y += arc * 0.045 * sin(transformed.x * 16.0 + uMorphT * 6.0);\ntransformed = morphed;\nvMorphE = ease;\nvMorphPos = transformed;');
+        shader.fragmentShader = shader.fragmentShader
+          .replace('#include <common>', '#include <common>\nvarying float vMorphE;\nvarying vec3 vMorphPos;')
+          .replace('#include <emissivemap_fragment>', '#include <emissivemap_fragment>\nfloat phaseBeam = exp(-pow((vMorphE - 0.72) * 7.5, 2.0));\nfloat mScan = smoothstep(0.0, 0.42, 1.0 - vMorphE) * 0.95 + phaseBeam * 1.55;\nfloat mCode = step(0.40, fract(sin(floor(vMorphPos.x * 54.0) * 19.3 + floor(vMorphPos.y * 54.0) * 73.1) * 43758.5453));\ntotalEmissiveRadiance += mix(vec3(0.04, 0.98, 0.58), vec3(0.24, 0.90, 1.0), mCode) * mScan * (1.0 - smoothstep(0.90, 1.0, vMorphE));')
+          .replace('#include <dithering_fragment>', '#include <dithering_fragment>\ngl_FragColor.a *= clamp(smoothstep(0.0, 0.14, vMorphE) * (0.32 + vMorphE * 0.68), 0.0, 1.0);');
+      };
+      const mesh = new THREE.Mesh(p.g, gpuMat); mesh.frustumCulled = false;
+      p.mesh = mesh; p.gpuMat = gpuMat;
+    }
+    return { parts, morphTime, yMin, H };
+  }
+
+  function runMorphAnimation({ rec, morphRoot, built, morphOrigin, alive, onDone }) {
+    APP.scene.add(morphRoot);
+    if (rec.magicVFX) rec.magicVFX.emitBurst(morphOrigin.x, morphOrigin.y, morphOrigin.z, 26, 42, 50);
+
+    const TOT = 1.72;
+    let t = 0, settled = false, unsub = null;
+    const stop = () => { if (settled) return false; settled = true; try { unsub && unsub(); } catch (_) {} unsub = null; return true; };
+    const cleanupParts = () => {
+      APP.scene.remove(morphRoot);
+      built.parts.forEach((p) => { p.g.dispose(); p.gpuMat.dispose(); });
+    };
+
+    return new Promise((resolve) => {
+      const cancel = () => { if (stop()) { cleanupParts(); onDone && onDone(false); } resolve(); };
+      const done = () => { if (!stop()) return; cleanupParts(); onDone && onDone(alive()); resolve(); };
+
+      unsub = APP.onUpdate((dt) => {
+        if (settled) return;
+        if (!alive()) return cancel();
+        const step = Math.min(dt, 0.05); t += step; const k = clamp(t / TOT, 0, 1);
+        const tNow = performance.now() / 1000;
+        built.morphTime.value = t;
+
+        if (rec.holoMat) {
+          rec.holoMat.uniforms.uDissolve.value = smoothstep(0.16, 0.62, k);
+          rec.holoMat.uniforms.uTime.value = tNow;
+        }
+        if (rec.group) rec.group.visible = k < 0.64;
+        if (rec.wireMat) rec.wireMat.opacity = 0.40 * (1 - smoothstep(0.15, 0.65, k));
+        if (rec.scanRing) {
+          rec.scanRing.position.y = morphOrigin.y + (built.yMin - 0.04) + (built.H + 0.08) * k;
+          rec.scanRing.rotation.y = t * 4.8;
+          rec.scanRing.scale.setScalar(1.0 + Math.sin(k * Math.PI) * 0.20);
+        }
+        if (rec.warpBubble) {
+          const warpAmp = Math.sin(k * Math.PI) * 1.25;
+          const warpScale = 0.85 + Math.sin(k * Math.PI) * 0.35 - smoothstep(0.75, 1.0, k) * 0.80;
+          rec.warpBubble.update(tNow, warpAmp, Math.max(0.04, warpScale));
+        }
+        if (rec.magicVFX) {
+          if (k < 0.88) {
+            rec.magicVFX.emitStream(morphOrigin.x, morphOrigin.y, morphOrigin.z, built.H);
+            rec.magicVFX.emitConvergeSparks(morphOrigin.x, morphOrigin.y, morphOrigin.z, built.H, 3);
+          }
+          rec.magicVFX.step(step, tNow);
+        }
+        if (t >= TOT) done();
+      });
+    });
+  }
+
+  function morphInto(rec, holder, base, label, alive, targetWorldPos, snapMeta, onFinalize) {
+    try {
+      const origOrigin = new V3(base.bbox.center[0], base.bbox.center[1], base.bbox.center[2]).applyQuaternion(rec.rawYawQ || rec.yawQ);
+      const morphOrigin = targetWorldPos ? targetWorldPos.clone() : origOrigin.clone();
+      const srcPts = sampleStrokeAnchorPoints(rec, morphOrigin, rec.yawQ, base);
+      if (!srcPts.length) { onFinalize && onFinalize(rec, holder, label, morphOrigin, snapMeta); return Promise.resolve(); }
+
+      const built = buildMorphParts(holder, srcPts);
+      if (!built) { onFinalize && onFinalize(rec, holder, label, morphOrigin, snapMeta); return Promise.resolve(); }
+
+      const morphRoot = new THREE.Group();
+      morphRoot.quaternion.copy(rec.yawQ); morphRoot.position.copy(morphOrigin);
+      built.parts.forEach((p) => morphRoot.add(p.mesh));
+
+      return runMorphAnimation({
+        rec, morphRoot, built, morphOrigin, alive,
+        onDone: (ok) => {
+          if (ok) onFinalize && onFinalize(rec, holder, label, morphOrigin, snapMeta);
+          else disposeDeep(holder);
+        }
+      });
+    } catch (err) {
+      console.warn('[vfx] morph fallback finalize:', err);
+      if (alive()) onFinalize && onFinalize(rec, holder, label, targetWorldPos || new V3(), snapMeta);
+      return Promise.resolve();
+    }
+  }
+
+  // Morphs Edit Brush strokes smoothly into a standalone edited/added 3D part in world space!
+  function morphEditPart(rec, partHolder, alive, onReveal) {
+    try {
+      partHolder.updateMatrixWorld(true);
+      const box = new THREE.Box3().setFromObject(partHolder);
+      const morphOrigin = box.isEmpty() ? partHolder.getWorldPosition(new V3()) : box.getCenter(new V3());
+      const idQ = new THREE.Quaternion();
+      const srcPts = sampleStrokeAnchorPoints(rec, morphOrigin, idQ, null);
+      if (!srcPts.length) { onReveal && onReveal(); return Promise.resolve(); }
+
+      // Build clean world geo anchored around morphOrigin
+      partHolder.visible = false;
+      const savedPos = partHolder.position.clone(), savedQuat = partHolder.quaternion.clone(), savedScale = partHolder.scale.clone();
+      const worldM = partHolder.matrixWorld.clone();
+
+      // Temporarily read world vertices centered around morphOrigin
+      const parts = [], nSrc = srcPts.length / 3;
+      let yMin = Infinity, yMax = -Infinity;
+      const morphTime = { value: 0.0 };
+
+      partHolder.traverse((m) => {
+        if (!m.isMesh || !m.geometry?.attributes?.position) return;
+        const g = buildCleanWorldGeo(m);
+        const posArr = g.attributes.position.array, n = posArr.length / 3;
+        const startArr = new Float32Array(posArr.length), delayArr = new Float32Array(n);
+        const srcStep = Math.max(1, Math.floor(nSrc / 160));
+        for (let i = 0; i < n; i++) {
+          const x = posArr[i * 3] - morphOrigin.x, y = posArr[i * 3 + 1] - morphOrigin.y, z = posArr[i * 3 + 2] - morphOrigin.z;
+          posArr[i * 3] = x; posArr[i * 3 + 1] = y; posArr[i * 3 + 2] = z;
+          let bestD2 = Infinity, bestJ = 0;
+          for (let s = 0; s < nSrc; s += srcStep) {
+            const d2 = (x - srcPts[s * 3]) ** 2 + (y - srcPts[s * 3 + 1]) ** 2 + (z - srcPts[s * 3 + 2]) ** 2;
+            if (d2 < bestD2) { bestD2 = d2; bestJ = s * 3; }
+          }
+          startArr[i * 3] = srcPts[bestJ]; startArr[i * 3 + 1] = srcPts[bestJ + 1]; startArr[i * 3 + 2] = srcPts[bestJ + 2];
+          if (y < yMin) yMin = y; if (y > yMax) yMax = y;
+        }
+        g.setAttribute('aMorphStart', new THREE.BufferAttribute(startArr, 3));
+        g.setAttribute('aMorphDelay', new THREE.BufferAttribute(delayArr, 1));
+        parts.push({ g, delayArr, posArr, n, origMat: m.material, mesh: null });
+      });
+
+      if (!parts.length) { partHolder.visible = true; onReveal && onReveal(); return Promise.resolve(); }
+      const H = Math.max(yMax - yMin, 1e-4);
+      for (const p of parts) {
+        for (let i = 0; i < p.n; i++) p.delayArr[i] = 0.25 * ((p.posArr[i * 3 + 1] - yMin) / H);
+        p.g.attributes.aMorphDelay.needsUpdate = true;
+        const orig = Array.isArray(p.origMat) ? p.origMat[0] : p.origMat;
+        const gpuMat = new THREE.MeshStandardMaterial({
+          color: orig?.color ? orig.color.clone() : new THREE.Color(0xc8dae8),
+          map: orig?.map || null, normalMap: orig?.normalMap || null,
+          roughness: typeof orig?.roughness === 'number' ? orig.roughness : 0.42,
+          metalness: typeof orig?.metalness === 'number' ? orig.metalness : 0.18,
+          transparent: true, opacity: 1.0
+        });
+        gpuMat.customProgramCacheKey = () => 'nxr_gpu_matrix_morph_v15';
+        gpuMat.onBeforeCompile = (shader) => {
+          shader.uniforms.uMorphT = morphTime;
+          shader.vertexShader = shader.vertexShader
+            .replace('#include <common>', '#include <common>\nattribute vec3 aMorphStart;\nattribute float aMorphDelay;\nuniform float uMorphT;\nvarying float vMorphE;\nvarying vec3 vMorphPos;')
+            .replace('#include <begin_vertex>', '#include <begin_vertex>\nfloat mE = clamp((uMorphT - aMorphDelay) / 1.25, 0.0, 1.0);\nfloat ease = mE * mE * (3.0 - 2.0 * mE);\nfloat arc = sin(ease * 3.14159);\nvec3 morphed = mix(aMorphStart, transformed, ease);\nfloat ang = arc * 2.1 * (1.0 - ease * 0.4);\nfloat ca = cos(ang), sa = sin(ang);\nvec2 rotXZ = mat2(ca, -sa, sa, ca) * morphed.xz;\nmorphed.x = mix(morphed.x, rotXZ.x, arc * 0.62);\nmorphed.z = mix(morphed.z, rotXZ.y, arc * 0.62);\nmorphed.y += arc * 0.045 * sin(transformed.x * 16.0 + uMorphT * 6.0);\ntransformed = morphed;\nvMorphE = ease;\nvMorphPos = transformed;');
+          shader.fragmentShader = shader.fragmentShader
+            .replace('#include <common>', '#include <common>\nvarying float vMorphE;\nvarying vec3 vMorphPos;')
+            .replace('#include <emissivemap_fragment>', '#include <emissivemap_fragment>\nfloat phaseBeam = exp(-pow((vMorphE - 0.72) * 7.5, 2.0));\nfloat mScan = smoothstep(0.0, 0.42, 1.0 - vMorphE) * 0.95 + phaseBeam * 1.55;\nfloat mCode = step(0.40, fract(sin(floor(vMorphPos.x * 54.0) * 19.3 + floor(vMorphPos.y * 54.0) * 73.1) * 43758.5453));\ntotalEmissiveRadiance += mix(vec3(0.04, 0.98, 0.58), vec3(0.24, 0.90, 1.0), mCode) * mScan * (1.0 - smoothstep(0.90, 1.0, vMorphE));')
+            .replace('#include <dithering_fragment>', '#include <dithering_fragment>\ngl_FragColor.a *= clamp(smoothstep(0.0, 0.14, vMorphE) * (0.32 + vMorphE * 0.68), 0.0, 1.0);');
+        };
+        const mesh = new THREE.Mesh(p.g, gpuMat); mesh.frustumCulled = false;
+        p.mesh = mesh; p.gpuMat = gpuMat;
+      }
+
+      const morphRoot = new THREE.Group();
+      morphRoot.position.copy(morphOrigin);
+      parts.forEach((p) => morphRoot.add(p.mesh));
+
+      return runMorphAnimation({
+        rec, morphRoot, built: { parts, morphTime, yMin, H }, morphOrigin, alive,
+        onDone: (ok) => {
+          partHolder.visible = ok;
+          if (ok && onReveal) onReveal();
+        }
+      });
+    } catch (err) {
+      partHolder.visible = true;
+      onReveal && onReveal();
+      return Promise.resolve();
+    }
   }
 
   function pushBurst(vfx, dur = 1.2) { if (vfx) activeBursts.push({ vfx, t: 0, dur }); }
@@ -449,8 +669,9 @@
   }
 
   APP.sculptVFX = {
-    getMatrixGlyphAtlas, spawnMatrixVFXSystem, makeHolo, holoize, holoBoundsUpdate, cleanHolo,
-    morphInto, pushBurst, stepBursts, clearBursts, spawnEffectBurst
+    getMatrixGlyphAtlas, makeRealityWarpBubble, spawnMatrixVFXSystem,
+    makeHolo, holoize, holoBoundsUpdate, cleanHolo,
+    morphInto, morphEditPart, pushBurst, stepBursts, clearBursts, spawnEffectBurst
   };
 
   APP._sculptVFXCleanup = () => {

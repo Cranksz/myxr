@@ -1,12 +1,13 @@
 # ======================================================================
-# instruction4.txt — AI-First 3D Spatial Sculpt-to-Realistic-Mesh v14.5
-#   Core Hub: VR/Desktop UI, 6 Brushes/Modes, Drawing, Live Erase,
-#             SDF Worker, Physics & Auto-Loader for All Sub-Modules
+# instruction4.txt — AI-First 3D Spatial Sculpt-to-Realistic-Mesh v15
+#   Core Hub: VR/Desktop UI, 6 Brushes, Fine-Line Brush, Working Erase,
+#             Reality-Warp + Morph VFX, Two-Trigger Scene Scaling,
+#             Textured & Rigging Switches (bones hidden)
 # ======================================================================
 
 @ability: sculpt_manifest_core
 @autorun
-@desc: Core 3D spatial drawing & brush hub with AI Mode, Generating Brush (GLB), Editing Brush, Coloring Brush (AI Fill), Erasing Brush (3D + AI Erase), VFX, and VR hand physics.
+@desc: Core 3D spatial drawing & brush hub with fine-line brush, fixed Erase Brush, Reality-Warp VFX, Two-Trigger scene scaling, Rigging & Textured switches.
 @match: sculpt manifest | spatial drawing | draw in the air | 3d drawing
 @code:
 (async function () {
@@ -14,8 +15,9 @@
 
   const V3 = THREE.Vector3;
   const UP = new V3(0, 1, 0);
-  const MIN_R = 0.004, MAX_R = 0.065;
-  const MIN_LENGTH = 0.075;
+  const MIN_R = 0.0008, MAX_R = 0.065;
+  const MIN_LENGTH = 0.065;
+  const TEXTURED_STORE_KEY = 'APP_EDIT_BRUSH_TEXTURED_V1';
 
   const COLORS = [
     { name: 'Black',   hex: '#111827' },
@@ -33,21 +35,26 @@
   ];
 
   const MODES = [
-    { id: 'A',     name: 'AI Mode',     sub: 'Pure AI'  },
-    { id: 'GEN',   name: 'Gen Brush',   sub: 'GLB Match'},
-    { id: 'EDIT',  name: 'Edit Brush',  sub: 'Edit GLB' },
-    { id: 'COLOR', name: 'Color Brush', sub: 'AI Fill'  },
-    { id: 'ERASE', name: 'Erase Brush', sub: '3D / AI'  },
-    { id: 'C',     name: 'Dynamic',     sub: 'Physics'  }
+    { id: 'A',     name: 'AI Mode',     sub: 'Pure AI',   icon: '✨' },
+    { id: 'GEN',   name: 'Gen Brush',   sub: 'GLB Match', icon: '🧊' },
+    { id: 'EDIT',  name: 'Edit Brush',  sub: 'Edit GLB',  icon: '🛠' },
+    { id: 'COLOR', name: 'Color Brush', sub: 'AI Fill',   icon: '🎨' },
+    { id: 'ERASE', name: 'Erase Brush', sub: '3D / AI',   icon: '🧹' },
+    { id: 'C',     name: 'Dynamic',     sub: 'Physics',   icon: '⚡' }
   ];
 
+  let initTextured = false;
+  try { initTextured = localStorage.getItem(TEXTURED_STORE_KEY) === '1'; } catch (_) {}
+
   const S = {
-    sculptOn: false, mode: 'A', brushRadius: 0.014, colorIdx: 0, customColorPicked: false,
+    sculptOn: false, mode: 'A', brushRadius: 0.010, colorIdx: 0, customColorPicked: false,
     gravityOn: false, micOn: false, glbAnimOn: true, awarenessFillOn: true, aiEraseOn: true,
-    state: 0, strokes: [], cur: new Map(), rawGroup: null,
+    texturedOn: initTextured, riggingOn: true,
+    sceneScale: 1.0, scalingActive: false, scalePrevDist: 0, scaleWaitRelease: false,
+    state: 0, strokes: [], erasePts: [], cur: new Map(), rawGroup: null,
     undo: [], active: null, busy: false, jobId: 0,
     keyG: false, mouse: { down: false, x: 0, y: 0, depth: 0.7 },
-    minimized: false, hover: null, dirty: true, status: 'Ready', lastPressT: 0, drag: null,
+    minimized: false, hudCollapsed: false, hover: null, dirty: true, status: 'Ready', lastPressT: 0, drag: null,
     sliderDragSide: null, prevTrig: { L: false, R: false }, prevNear: { L: false, R: false },
     uiPressGrip: { L: false, R: false },
     handFilter: {
@@ -108,7 +115,7 @@
       if (!res.ok) return null;
       const j = await res.json();
       if (j && j.content && j.encoding === 'base64') return decodeURIComponent(escape(atob(j.content.replace(/\n/g, ''))));
-      if (j && j.download_url) { const rawRes = await fetch(j.download_url); if (rawRes.ok) return await rawRes.text(); }
+      if (j && j.download_url) { const rawRes = await fetch(j.download_url); if (rawRes.ok) return await res.text(); }
     } catch (_) {}
     return null;
   }
@@ -148,11 +155,14 @@
   async function ensureAllModulesLoaded() {
     for (const [fn, chk] of SUB_MODULES) await ensureModuleLoaded(fn, chk);
     await ensureTrainingLoaded();
+    if (APP.editingBrush?.setTexturedMode) APP.editingBrush.setTexturedMode(S.texturedOn);
     S.dirty = true;
   }
   ensureAllModulesLoaded();
 
-  // ------------------------------------------------------------------ Web Worker (SDF res=28 + Surface Nets + PCA + Bend)
+  const unsubTex = APP.on?.('editingBrush:texturedChanged', (v) => { S.texturedOn = !!v; S.dirty = true; });
+
+  // ------------------------------------------------------------------ Web Worker (SDF res=28 + Line-Safe Minimum Thickness + Surface Nets + PCA)
   function workerMain() {
     'use strict';
     self.onmessage = function (e) {
@@ -161,13 +171,14 @@
       catch (err) { self.postMessage({ id: d.id, ok: false, err: String((err && err.message) || err) }); }
     };
     function smin(a, b, k) { if (k <= 0) return Math.min(a, b); var h = Math.max(k - Math.abs(a - b), 0) / k; return Math.min(a, b) - h * h * k * 0.25; }
-    function capD(px, py, pz, s, o) {
+    function capD(px, py, pz, s, o, minGridR) {
       var ax = s[o], ay = s[o + 1], az = s[o + 2], bx = s[o + 3], by = s[o + 4], bz = s[o + 5];
       var abx = bx - ax, aby = by - ay, abz = bz - az, l2 = abx * abx + aby * aby + abz * abz;
       var apx = px - ax, apy = py - ay, apz = pz - az;
       var t = l2 > 1e-12 ? (apx * abx + apy * aby + apz * abz) / l2 : 0; t = t < 0 ? 0 : (t > 1 ? 1 : t);
       var dx = apx - abx * t, dy = apy - aby * t, dz = apz - abz * t;
-      return Math.sqrt(dx * dx + dy * dy + dz * dz) - (s[o + 6] + (s[o + 7] - s[o + 6]) * t);
+      var r0 = Math.max(s[o + 6], minGridR), r1 = Math.max(s[o + 7], minGridR);
+      return Math.sqrt(dx * dx + dy * dy + dz * dz) - (r0 + (r1 - r0) * t);
     }
     function jacobi(A) {
       var V = [[1, 0, 0], [0, 1, 0], [0, 0, 1]], k;
@@ -195,20 +206,21 @@
         }
       }
       if (!segs.length) throw new Error('no strokes');
-      var S = new Float32Array(segs), nS = S.length / 8, K = d.smoothK > 0 ? d.smoothK : maxR, pad0 = K * 0.65 + 0.004;
+      var S = new Float32Array(segs), nS = S.length / 8, K = Math.max(0.004, d.smoothK > 0 ? d.smoothK : maxR), pad0 = K * 0.65 + 0.006;
       var ext = [mx[0] - mn[0] + 2 * pad0, mx[1] - mn[1] + 2 * pad0, mx[2] - mn[2] + 2 * pad0], cell = Math.max(ext[0], ext[1], ext[2]) / (d.res - 5);
+      var minGridR = cell * 0.72;
       var ox = mn[0] - pad0 - 2 * cell, oy = mn[1] - pad0 - 2 * cell, oz = mn[2] - pad0 - 2 * cell;
       var nx = Math.ceil(ext[0] / cell) + 5, ny = Math.ceil(ext[1] / cell) + 5, nz = Math.ceil(ext[2] / cell) + 5;
       var f = new Float32Array(nx * ny * nz).fill(1000);
       function lim(v, n) { return v < 0 ? 0 : (v > n - 1 ? n - 1 : v); }
       for (i = 0; i < nS; i++) {
-        var o = i * 8, rr = Math.max(S[o + 6], S[o + 7]) + K;
+        var o = i * 8, rr = Math.max(S[o + 6], S[o + 7], minGridR) + K;
         var x0 = lim(Math.floor((Math.min(S[o], S[o + 3]) - rr - ox) / cell), nx), x1 = lim(Math.ceil((Math.max(S[o], S[o + 3]) + rr - ox) / cell), nx);
         var y0 = lim(Math.floor((Math.min(S[o + 1], S[o + 4]) - rr - oy) / cell), ny), y1 = lim(Math.ceil((Math.max(S[o + 1], S[o + 4]) + rr - oy) / cell), ny);
         var z0 = lim(Math.floor((Math.min(S[o + 2], S[o + 5]) - rr - oz) / cell), nz), z1 = lim(Math.ceil((Math.max(S[o + 2], S[o + 5]) + rr - oz) / cell), nz);
         for (var z = z0; z <= z1; z++) for (var y = y0; y <= y1; y++) {
           var base = nx * (y + ny * z);
-          for (var x = x0; x <= x1; x++) { var q = base + x; f[q] = smin(f[q], capD(ox + x * cell, oy + y * cell, oz + z * cell, S, o), K); }
+          for (var x = x0; x <= x1; x++) { var q = base + x; f[q] = smin(f[q], capD(ox + x * cell, oy + y * cell, oz + z * cell, S, o, minGridR), K); }
         }
       }
       var cnt = 0, i0 = [1e9, 1e9, 1e9], i1 = [-1, -1, -1];
@@ -375,7 +387,8 @@
   function strokeMesh(s) {
     if (s.pts.length < 2) return;
     if (!S.rawGroup || !S.rawGroup.parent) newRawGroup();
-    const g = buildTubeGeo(s.pts, s.radii);
+    const radial = (s.radii[0] || 0.01) < 0.003 ? 6 : 10;
+    const g = buildTubeGeo(s.pts, s.radii, radial);
     if (!s.mesh) { s.mat = makeStrokeMat(s.color); s.mesh = new THREE.Mesh(g, s.mat); s.mesh.frustumCulled = false; s.mesh.userData.grabbable = false; S.rawGroup.add(s.mesh); }
     else { s.mesh.geometry.dispose(); s.mesh.geometry = g; }
   }
@@ -387,9 +400,9 @@
   function addPoint(s, pos, pr, force) {
     const baseR = S.mode === 'COLOR' ? Math.min(S.brushRadius * 0.45, 0.008) : S.brushRadius;
     const r = baseR * (0.85 + 0.30 * clamp(pr, 0, 1)), last = s.pts[s.pts.length - 1];
-    const minStep = S.mode === 'EDIT' ? Math.max(0.009, r * 0.65) : Math.max(0.015, r * 0.90);
+    const minStep = S.mode === 'EDIT' ? Math.max(0.005, r * 0.75) : Math.max(0.004, Math.min(0.015, r * 1.1));
     if (last && !force && last.distanceTo(pos) < minStep) return;
-    s.pts.push(last ? last.clone().lerp(pos, 0.45) : pos.clone()); s.radii.push(r);
+    s.pts.push(last ? last.clone().lerp(pos, 0.50) : pos.clone()); s.radii.push(r);
     const now = performance.now();
     if (S.mode !== 'COLOR' && S.mode !== 'ERASE' && s.pts.length >= 2 && now - s.lastBuild > 55) { s.lastBuild = now; strokeMesh(s); }
   }
@@ -406,7 +419,126 @@
     S.strokes = []; S.cur.clear(); S.dirty = true;
   }
 
-  // ------------------------------------------------------------------ Workbench Floor & Physics (Synced with vr_rigged_arms)
+  // Direct Built-In Raw Stroke Eraser (runs live alongside erasing_brush.txt so stroke erasing ALWAYS works!)
+  function eraseRawStrokesDirect(worldPt, radius) {
+    if (!worldPt || !S.strokes.length) return false;
+    let changed = false;
+    const newList = [];
+    for (const s of S.strokes) {
+      let hitAny = false;
+      const chunks = [];
+      let curPts = [], curRad = [];
+      for (let i = 0; i < s.pts.length; i++) {
+        if (s.pts[i].distanceTo(worldPt) <= radius) {
+          hitAny = true;
+          if (curPts.length >= 2) chunks.push({ pts: curPts, radii: curRad });
+          curPts = []; curRad = [];
+        } else {
+          curPts.push(s.pts[i]); curRad.push(s.radii[i]);
+        }
+      }
+      if (curPts.length >= 2) chunks.push({ pts: curPts, radii: curRad });
+      if (!hitAny) { newList.push(s); continue; }
+      changed = true;
+      if (s.mesh) { S.rawGroup?.remove(s.mesh); s.mesh.geometry?.dispose?.(); s.mat?.dispose?.(); }
+      for (const ch of chunks) {
+        const ns = { pts: ch.pts, radii: ch.radii, color: s.color, colorName: s.colorName, mesh: null, mat: null, lastBuild: 0 };
+        strokeMesh(ns);
+        newList.push(ns);
+      }
+    }
+    if (changed) { S.strokes = newList; S.dirty = true; }
+    return changed;
+  }
+
+  // ------------------------------------------------------------------ Two-Trigger Scene Scaling
+  function collectScalableRoots() {
+    const out = [], seen = new Set();
+    const add = (r) => { if (r && r.parent && !seen.has(r)) { seen.add(r); out.push(r); } };
+    for (const r of S.undo) if (r && !r.cancelled && r.root?.parent) add(r.root);
+    for (const e of APP.entities || []) {
+      if (!e || !e.group?.parent || e.isPen) continue;
+      if (e.category === 'sculpted' || String(e.group.name || '').startsWith('sculpt_')) add(e.group);
+    }
+    if (workFloor && workFloor.visible) add(workFloor);
+    return out;
+  }
+
+  function applySceneScaleStep(ds, pivot) {
+    const nextTotal = clamp(S.sceneScale * ds, 0.14, 7.5);
+    const actualDs = nextTotal / Math.max(S.sceneScale, 1e-4);
+    if (Math.abs(actualDs - 1.0) < 1e-5) return;
+    S.sceneScale = nextTotal;
+
+    const roots = collectScalableRoots();
+    for (const r of roots) {
+      r.position.sub(pivot).multiplyScalar(actualDs).add(pivot);
+      r.scale.multiplyScalar(actualDs);
+      r.updateMatrixWorld(true);
+    }
+
+    // Scale active raw strokes cleanly too
+    for (const s of S.strokes) {
+      for (let i = 0; i < s.pts.length; i++) {
+        s.pts[i].sub(pivot).multiplyScalar(actualDs).add(pivot);
+        s.radii[i] = clamp(s.radii[i] * actualDs, 0.0005, 0.25);
+      }
+      if (s.pts.length >= 2) strokeMesh(s);
+    }
+
+    for (const ent of rigidBodies) {
+      if (!ent?.rb) continue;
+      ent.rb.lastPos.copy(ent.group.position);
+      ent.rb.radius *= actualDs;
+      ent.rb.sleeping = false;
+    }
+    S.dirty = true;
+  }
+
+  function finishSceneScale() {
+    for (const ent of rigidBodies) {
+      if (ent?.group?.parent) initRigidBody(ent, ent.group, ent.rb?.pinnedToParent);
+    }
+    toast(`Scene Scale: ${S.sceneScale.toFixed(2)}x`, 1400);
+    setStatus(`Scene Scale: ${S.sceneScale.toFixed(2)}x`, 'ok');
+  }
+
+  // ------------------------------------------------------------------ Rigging Helper (Bones NEVER Visible)
+  function applyRiggingToRecord(rec, rigEnabled) {
+    if (!rec?.root) return;
+    let hasSkinned = false;
+    rec.root.traverse((n) => {
+      if (n.isSkinnedMesh) {
+        hasSkinned = true;
+        n.frustumCulled = !rigEnabled;
+        if (!rigEnabled && n.skeleton) { try { n.skeleton.pose(); } catch (_) {} }
+      }
+      // Explicitly ensure bones never get helper meshes or visibility flags
+      if (n.isBone && n.children) {
+        n.children.forEach((c) => { if (c.name && /skeletonhelper|bone_vis/i.test(c.name)) c.visible = false; });
+      }
+    });
+    if (hasSkinned) rec.hasRig = true;
+    if (rec.actions) rec.actions.forEach((a) => { a.paused = !(rigEnabled && S.glbAnimOn); });
+  }
+
+  function toggleRigging(force) {
+    S.riggingOn = typeof force === 'boolean' ? force : !S.riggingOn;
+    for (const r of S.undo) applyRiggingToRecord(r, S.riggingOn);
+    S.dirty = true;
+    toast('🦴 Rigging: ' + (S.riggingOn ? 'ON (GLB rigs active, bones hidden)' : 'OFF (Static pose)'), 2000);
+  }
+
+  function toggleTextured(force) {
+    const next = typeof force === 'boolean' ? force : !S.texturedOn;
+    S.texturedOn = next;
+    try { localStorage.setItem(TEXTURED_STORE_KEY, next ? '1' : '0'); } catch (_) {}
+    if (APP.editingBrush?.setTexturedMode) APP.editingBrush.setTexturedMode(next);
+    else toast(next ? '🎨 Edit Textured: ON' : '📦 Edit Textured: OFF (Exact GLB)', 1800);
+    S.dirty = true;
+  }
+
+  // ------------------------------------------------------------------ Workbench Floor & Physics
   let workFloor = null;
   function ensureWorkFloor() {
     if (workFloor) return workFloor;
@@ -458,7 +590,7 @@
     return waterY;
   }
   function stepRigidBodies(dt) {
-    if (APP.chronos?.frozen) return; const safeDt = Math.min(0.025, Math.max(0.004, dt || 0.016));
+    if (APP.chronos?.frozen || S.scalingActive) return; const safeDt = Math.min(0.025, Math.max(0.004, dt || 0.016));
     for (let i = rigidBodies.length - 1; i >= 0; i--) {
       const ent = rigidBodies[i]; if (!ent || !ent.group?.parent) { rigidBodies.splice(i, 1); continue; }
       ent.grabbable = true; const rb = ent.rb; if (!rb) continue;
@@ -480,7 +612,7 @@
       ent.group.position.addScaledVector(rb.vel, safeDt); const angSpd = rb.angVel.length();
       if (angSpd > 1e-4) { tmpAngQ.setFromAxisAngle(tmpVpt.copy(rb.angVel).divideScalar(angSpd), angSpd * safeDt); ent.group.quaternion.premultiply(tmpAngQ).normalize(); }
       const waterY = findWaterSurfaceAt(ent.group.position.x, ent.group.position.z); let supportY = 0; const px = ent.group.position.x, pz = ent.group.position.z;
-      if (workFloor && workFloor.visible) { const wfTop = workFloor.position.y + 0.012; if (Math.hypot(px - workFloor.position.x, pz - workFloor.position.z) <= 0.94 && rb.prevMinY >= wfTop - 0.12) supportY = Math.max(supportY, wfTop); }
+      if (workFloor && workFloor.visible) { const wfTop = workFloor.position.y + 0.012 * workFloor.scale.y; if (Math.hypot(px - workFloor.position.x, pz - workFloor.position.z) <= 0.94 * workFloor.scale.x && rb.prevMinY >= wfTop - 0.12) supportY = Math.max(supportY, wfTop); }
       for (const pl of APP.planes || []) if (pl.orientation === 'horizontal' && px >= pl.box.min.x && px <= pl.box.max.x && pz >= pl.box.min.z && pz <= pl.box.max.z && rb.prevMinY >= pl.pos.y - 0.10) supportY = Math.max(supportY, pl.pos.y);
       ent.group.updateMatrixWorld(true); let deepestPen = 0, hitCount = 0, minWorldY = Infinity, maxWorldY = -Infinity; const avgContact = new V3();
       for (let k = 0; k < rb.supportPts.length; k++) { tmpSupportPt.copy(rb.supportPts[k]).applyMatrix4(ent.group.matrixWorld); if (tmpSupportPt.y < minWorldY) minWorldY = tmpSupportPt.y; if (tmpSupportPt.y > maxWorldY) maxWorldY = tmpSupportPt.y; const pen = supportY - tmpSupportPt.y; if (pen > 0) { if (pen > deepestPen) deepestPen = pen; avgContact.add(tmpSupportPt); hitCount++; } }
@@ -530,7 +662,7 @@
   function getJointPos(xrHand, name, out) { const j = xrHand?.joints?.[name]; return (!j || j.visible === false) ? null : j.getWorldPosition(out || new V3()); }
   function tickProceduralHandGrab(dt) {
     if (APP.vrArms?.isEnabled?.() && APP.vrArms?.hasLoadedArms?.()) { if (handGrabs.L.ent) releaseProceduralHandGrab('L'); if (handGrabs.R.ent) releaseProceduralHandGrab('R'); return; }
-    const safeDt = Math.max(0.004, Math.min(0.05, dt || 0.016)), nowMs = performance.now(), hands = [['L', APP.hands?.left], ['R', APP.hands?.right]], isDrawingNow = S.sculptOn && S.state === 1;
+    const safeDt = Math.max(0.004, Math.min(0.05, dt || 0.016)), nowMs = performance.now(), hands = [['L', APP.hands?.left], ['R', APP.hands?.right]], isDrawingNow = (S.sculptOn && S.state === 1) || S.scalingActive;
     for (const [side, slot] of hands) {
       const hg = handGrabs[side];
       if (!slot || !slot.active || !slot.isHand || !slot.xrHand) { if (hg.ent) releaseProceduralHandGrab(side); hg.pinching = false; continue; }
@@ -562,13 +694,14 @@
       });
       initRigidBody(ent, root, !!snapMeta?.wearable); APP.emit?.('entity:created', ent);
     } catch (_) {}
-    rec.root = root; rec.entity = ent; rec.label = label; return ent;
+    if (rec) { rec.root = root; rec.entity = ent; rec.label = label; }
+    return ent;
   }
 
   function setupRecordAnimations(rec, root) {
     if (!rec.animations || !rec.animations.length) return;
     const mixer = new THREE.AnimationMixer(root);
-    const actions = rec.animations.map((clip) => { const act = mixer.clipAction(clip); act.play(); act.paused = !S.glbAnimOn; return act; });
+    const actions = rec.animations.map((clip) => { const act = mixer.clipAction(clip); act.play(); act.paused = !(S.glbAnimOn && S.riggingOn); return act; });
     rec.mixer = mixer; rec.actions = actions;
   }
 
@@ -580,6 +713,7 @@
     APP.scene.add(root); root.updateMatrixWorld(true);
     if (S.gravityOn && !snapMeta?.wearable) placeWorkFloorAtHandHeight(root.position);
     registerSculptedEntity(rec, root, label, snapMeta); setupRecordAnimations(rec, root);
+    applyRiggingToRecord(rec, S.riggingOn);
     if (rec.magicVFX) { rec.magicVFX.emitBurst(root.position.x, root.position.y, root.position.z, 16, 32, 36); APP.sculptVFX?.pushBurst?.(rec.magicVFX, 1.25); rec.magicVFX = null; }
     APP.sculptVFX?.cleanHolo?.(rec); toast('✓ ' + label + ' manifested', 2400);
     setTimeout(() => { if (!S.disposed && !rec.cancelled && rec.root?.parent) APP.sculptAIMode?.verifyLearnedRecord?.(rec); }, 6500);
@@ -609,19 +743,51 @@
     if (S.busy) return;
 
     if (S.mode === 'ERASE') {
-      S.state = 0;
+      const erasePts = S.erasePts.slice(); S.erasePts = []; S.state = 0;
       await ensureModuleLoaded('erasing_brush.txt', () => !!APP.erasingBrush);
-      if (!APP.erasingBrush) { toast('erasing_brush.txt not loaded!', 2600); return; }
       const hint = S.nameMode === 'said' ? S.hint : null; S.hint = null; S.busy = true; S.dirty = true;
       setStatus(S.aiEraseOn ? 'AI Erase processing…' : 'Finalizing erase…', 'busy');
       try {
-        const res = await APP.erasingBrush.finishEraseSession({
-          strokes: S.strokes, aiEraseOn: S.aiEraseOn, hint,
-          rawGroup: S.rawGroup, buildTubeGeo, makeStrokeMat,
-          onStatus: setStatus, refreshPhysics: (ent, root) => initRigidBody(ent, root, false)
-        });
+        let res = null;
+        if (APP.erasingBrush) {
+          res = await APP.erasingBrush.finishEraseSession({
+            strokes: S.strokes, erasePts, aiEraseOn: S.aiEraseOn, hint,
+            rawGroup: S.rawGroup, undoList: S.undo, entities: APP.entities,
+            buildTubeGeo, makeStrokeMat, onStatus: setStatus,
+            refreshPhysics: (ent, root) => initRigidBody(ent, root, false)
+          });
+        }
+        // Fallback: if erasing_brush missed or wasn't loaded, handle touched models or raw strokes cleanly!
+        if ((!res || !res.ok) && erasePts.length) {
+          const eraseR = Math.max(0.035, S.brushRadius * 2.4);
+          let hitRec = null;
+          for (let i = S.undo.length - 1; i >= 0; i--) {
+            const r = S.undo[i];
+            if (!r || r.cancelled || !r.root?.parent) continue;
+            const b = new THREE.Box3().setFromObject(r.root);
+            if (!b.isEmpty() && erasePts.some((p) => b.distanceToPoint(p) <= eraseR)) { hitRec = r; break; }
+          }
+          if (hitRec) {
+            const savedRoot = hitRec.root, savedEnt = hitRec.entity, savedParent = savedRoot.parent;
+            savedParent.remove(savedRoot);
+            if (savedEnt) savedEnt.grabbable = false;
+            APP.sculptVFX?.spawnEffectBurst?.(erasePts[Math.floor(erasePts.length / 2)], 0.22, 0xfb7185);
+            res = {
+              ok: true, statusText: `Erased ${hitRec.label || 'model'}`,
+              undoRecord: {
+                type: 'erase_model', label: hitRec.label || 'Model',
+                revertFn: () => { if (savedParent) savedParent.add(savedRoot); if (savedEnt) savedEnt.grabbable = true; }
+              }
+            };
+          } else {
+            let erasedAny = false;
+            for (const p of erasePts) if (eraseRawStrokesDirect(p, eraseR)) erasedAny = true;
+            if (erasedAny) res = { ok: true, statusText: 'Erased strokes!' };
+          }
+        }
         if (res?.undoRecord) { S.undo.push(res.undoRecord); if (S.undo.length > 16) S.undo.shift(); }
         setStatus(res?.ok ? (res.statusText || 'Erased!') : 'Ready to erase', 'ok');
+        if (res?.ok) toast('🧹 ' + (res.statusText || 'Erased!'), 1800);
       } catch (e) {
         console.warn('[inst4] erase error', e); toast('Erase error: ' + (e?.message || e), 2800); setStatus('Erase error', 'warn');
       } finally { S.busy = false; S.state = 0; S.dirty = true; }
@@ -646,38 +812,58 @@
 
     const strokes = S.strokes.slice(), group = S.rawGroup;
     let total = 0; strokes.forEach((s) => { total += strokeLen(s); });
-    const minLen = S.mode === 'EDIT' ? 0.025 : MIN_LENGTH;
+    const minLen = S.mode === 'EDIT' ? 0.020 : MIN_LENGTH;
     if (!strokes.length || total < minLen) { discardStrokes(); S.state = 0; if (strokes.length) toast('Drawing too small — cancelled'); return; }
 
     S.state = 2; const hint = S.nameMode === 'said' ? S.hint : null; S.hint = null; S.dirty = true;
     const fwd = S.viewFwd || flatFwd(), yawQ = yawQuatFor(fwd), inv = yawQ.clone().invert(), tmp = new V3();
 
-    if (S.mode === 'EDIT') {
-      await ensureModuleLoaded('editing_brush.txt', () => !!APP.editingBrush);
-      await ensureModuleLoaded('ai_mode.txt', () => !!APP.sculptAIMode);
-      await ensureTrainingLoaded();
-      if (!APP.editingBrush) { discardStrokes(); S.state = 0; toast('editing_brush.txt not loaded!', 2800); return; }
-      const rec = { id: ++S.jobId, type: 'edit', strokes, group, yawQ, viewFwd: fwd, cancelled: false };
-      S.undo.push(rec); if (S.undo.length > 16) S.undo.shift();
-      S.active = rec; S.busy = true; S.strokes = []; S.viewFwd = null; newRawGroup(); group.userData.locked = true;
-      const alive = () => S.active === rec && !rec.cancelled;
-      try {
-        setStatus('Scanning closest 3D model…', 'busy');
-        const editRes = await APP.editingBrush.editClosestFromStrokes({ strokes, group, yawQ, hint, activeColor: activeColor(), customColorPicked: S.customColorPicked, alive, onStatus: setStatus, refreshPhysics: (ent, root) => initRigidBody(ent, root, false) });
-        if (!alive()) return;
-        group.visible = false;
-        if (editRes?.ok) { rec.revertFn = editRes.revertFn; rec.label = editRes.summary || 'Edit'; setStatus('Edited: ' + rec.label, 'ok'); toast('✓ ' + rec.label, 2600); }
-        else { S.undo.pop(); group.visible = true; setStatus(editRes?.reason || 'No editable model nearby', 'warn'); toast(editRes?.reason || 'Draw closer to a 3D model to edit it!', 2800); }
-      } catch (e) { console.error('[inst4] edit failed', e); toast('Edit Brush Error: ' + (e?.message || e), 4500); restoreRawAfterAbort('Edit err: ' + (e?.message || e)); }
-      finally { if (S.active === rec) { S.busy = false; S.active = null; } S.state = 0; S.dirty = true; }
-      return;
-    }
-
     await ensureModuleLoaded('vfx.txt', () => !!APP.sculptVFX);
     await ensureModuleLoaded('ai_mode.txt', () => !!APP.sculptAIMode);
     await ensureTrainingLoaded();
 
-    const rec = { id: ++S.jobId, strokes, group, temps: [], wired: [], yawQ, rawYawQ: yawQ.clone(), viewFwd: fwd, cancelled: false, finalized: false, mode: S.mode, root: null, entity: null, hinted: !!hint, animations: null, mixer: null, actions: null, material: 'organic' };
+    if (S.mode === 'EDIT') {
+      await ensureModuleLoaded('editing_brush.txt', () => !!APP.editingBrush);
+      if (!APP.editingBrush) { discardStrokes(); S.state = 0; toast('editing_brush.txt not loaded!', 2800); return; }
+      APP.editingBrush.setTexturedMode?.(S.texturedOn);
+
+      const rec = { id: ++S.jobId, type: 'edit', strokes, group, temps: [], wired: [], yawQ, viewFwd: fwd, cancelled: false, animations: null, mixer: null, actions: null, hasRig: false };
+      S.undo.push(rec); if (S.undo.length > 16) S.undo.shift();
+      S.active = rec; S.busy = true; S.strokes = []; S.viewFwd = null; newRawGroup(); group.userData.locked = true;
+      const alive = () => S.active === rec && !rec.cancelled;
+      try {
+        const wb = new THREE.Box3().setFromObject(group);
+        APP.sculptVFX?.makeHolo?.(rec, wb);
+        strokes.forEach((s) => s.mesh && APP.sculptVFX?.holoize?.(rec, s.mesh));
+        const ctrW = wb.getCenter(new V3());
+        if (rec.magicVFX) rec.magicVFX.emitBurst(ctrW.x, ctrW.y, ctrW.z, 20, 30, 34);
+
+        setStatus('Scanning closest 3D model…', 'busy');
+        const editRes = await APP.editingBrush.editClosestFromStrokes({
+          strokes, group, rec, yawQ, hint, activeColor: activeColor(), customColorPicked: S.customColorPicked,
+          alive, onStatus: setStatus,
+          refreshPhysics: (ent, root) => initRigidBody(ent, root, false),
+          registerPartEntity: (partHolder, partLabel) => registerSculptedEntity(null, partHolder, partLabel, { wearable: false })
+        });
+        if (!alive()) return;
+        group.visible = false; APP.sculptVFX?.cleanHolo?.(rec);
+        if (editRes?.ok) {
+          rec.revertFn = editRes.revertFn; rec.label = editRes.summary || 'Edit';
+          rec.root = editRes.root || null; rec.entity = editRes.entity || null;
+          if (editRes.animations?.length && rec.root) { rec.animations = editRes.animations; setupRecordAnimations(rec, rec.root); }
+          if (rec.root) applyRiggingToRecord(rec, S.riggingOn);
+          setStatus('Edited: ' + rec.label, 'ok'); toast('✓ ' + rec.label, 2600);
+        } else {
+          S.undo.pop(); group.visible = true;
+          setStatus(editRes?.reason || 'No editable model nearby', 'warn');
+          toast(editRes?.reason || 'Draw closer to a 3D model to edit it!', 2800);
+        }
+      } catch (e) { console.error('[inst4] edit failed', e); toast('Edit Brush Error: ' + (e?.message || e), 4500); restoreRawAfterAbort('Edit err: ' + (e?.message || e)); }
+      finally { APP.sculptVFX?.cleanHolo?.(rec); if (S.active === rec) { S.busy = false; S.active = null; } S.state = 0; S.dirty = true; }
+      return;
+    }
+
+    const rec = { id: ++S.jobId, strokes, group, temps: [], wired: [], yawQ, rawYawQ: yawQ.clone(), viewFwd: fwd, cancelled: false, finalized: false, mode: S.mode, root: null, entity: null, hinted: !!hint, animations: null, mixer: null, actions: null, hasRig: false, material: 'organic' };
     rec.payload = strokes.map((s) => { const p = new Float32Array(s.pts.length * 3), r = new Float32Array(s.pts.length); s.pts.forEach((v, i) => { tmp.copy(v).applyQuaternion(inv); p[i * 3] = tmp.x; p[i * 3 + 1] = tmp.y; p[i * 3 + 2] = tmp.z; r[i] = s.radii[i]; }); return { p, r }; });
     let rs = 0, rn = 0; strokes.forEach((s) => s.radii.forEach((r) => { rs += r; rn++; })); rec.avgR = rs / Math.max(rn, 1);
     S.undo.push(rec); if (S.undo.length > 10) { const old = S.undo.shift(); if (old.group && old.group !== S.rawGroup) disposeDeep(old.group); }
@@ -714,9 +900,9 @@
         const snapRes = aiMod.applyRelationSnap(holder, spec.label, drawCenterWorld, yawQ, nearby, spec.relation);
         rec.yawQ.copy(snapRes.yawQ);
         if (snapRes.snappedTo) toast(`✨ Fitted "${spec.label}" onto "${snapRes.snappedTo}" (${snapRes.anchor})`, 2400);
-        group.visible = false;
         if (APP.sculptVFX?.morphInto) await APP.sculptVFX.morphInto(rec, holder, base, spec.label, alive, snapRes.centerWorld, snapRes, finalize);
-        else finalize(rec, holder, spec.label, snapRes.centerWorld, snapRes);
+        else { group.visible = false; finalize(rec, holder, spec.label, snapRes.centerWorld, snapRes); }
+        group.visible = false;
       };
 
       if (S.mode === 'C') {
@@ -738,7 +924,7 @@
         const genRes = await APP.generatingBrush.manifestFromDrawing({ strokes, base, hint, snap, yawQ, nearby, colorProf, customColorPicked: S.customColorPicked, activeColor: activeColor(), alive, onStatus: setStatus });
         if (!alive()) return;
         if (genRes?.abortedByError) { restoreRawAfterAbort(genRes.errorMsg || 'GLB load failed'); return; }
-        if (genRes?.holder && genRes?.spec) { rec.animations = genRes.animations || []; await finishWithRelationAndMorph(genRes.holder, genRes.spec); return; }
+        if (genRes?.holder && genRes?.spec) { rec.animations = genRes.animations || []; rec.hasRig = !!genRes.hasRig; await finishWithRelationAndMorph(genRes.holder, genRes.spec); return; }
       }
 
       await aiMod.manifestAI({ strokes, base, hint, snap, yawQ, nearby, colorProf, customColorPicked: S.customColorPicked, activeColor: activeColor(), alive, onStatus: setStatus, finishWithRelationAndMorph });
@@ -811,7 +997,7 @@
     try {
       S.jobId++; pend.forEach((p) => { try { p.rej(new Error('cleared')); } catch (_) {} }); pend.clear();
       try { endAllStrokes(); } catch (_) {} S.cur.clear(); if (S.active) { S.active.cancelled = true; S.active = null; }
-      S.busy = false; S.state = 0; S.keyG = false; S.mouse.down = false; S.paintSessionActive = false;
+      S.busy = false; S.state = 0; S.keyG = false; S.mouse.down = false; S.paintSessionActive = false; S.erasePts = [];
       releaseProceduralHandGrab('L'); releaseProceduralHandGrab('R');
       while (S.undo.length) {
         const rec = S.undo.pop();
@@ -824,7 +1010,7 @@
       if (S.rawGroup) { try { if (S.rawGroup.parent) S.rawGroup.parent.remove(S.rawGroup); disposeDeep(S.rawGroup); } catch (_) {} }
       const leftovers = APP.scene.children.filter((c) => c && typeof c.name === 'string' && (c.name.startsWith('sculpt_') || c.name === 'sculpt_raw_strokes') && c !== P.root);
       for (const l of leftovers) { try { APP.scene.remove(l); disposeDeep(l); } catch (_) {} }
-      newRawGroup(); S.hint = null; S.dirty = true; setStatus('Cleared — ready!', 'ok'); toast('Cleared all drawings & sculpts');
+      newRawGroup(); S.sceneScale = 1.0; S.hint = null; S.dirty = true; setStatus('Cleared — ready!', 'ok'); toast('Cleared all drawings & sculpts');
     } finally { clearingNow = false; }
   }
   const origClearAllEntities = APP.clearAllEntities, origClearAllAlias = APP.clearAll;
@@ -841,7 +1027,7 @@
     /\b(draw|sketch|sculpt|paint|color|add|grow|extend|clone|erase|remove)\s+(a|an|the|me|his|her|its)?\s*/i,
     /^(راني رايح نرسم|راني باغي نرسم|راني حاب نرسم|راني نرسم|باغي نرسم|حاب نرسم|راح نرسم|غادي نرسم|سأرسم|ارسم|أرسم|نرسم|ندير|نخدم|أريد رسم|هيا نرسم|بغيت نرسم|حبيت نرسم|لون|نلون|عدل|كبر|طول|امسح|نمسح)\s+/i
   ];
-  const SCULPT_CMD_IGNORE_RE = /^(clear|clean|undo|gravity|mode|sculpt|mic|glb|anim|play|stop|pause|cancel|help|portal|matrix|construct|passthrough|geeny|delete|reset|spawn|create|make|open|close|move|load|turn|set|change|نظف|تراجع|جاذبية|ايقاف)/i;
+  const SCULPT_CMD_IGNORE_RE = /^(clear|clean|undo|gravity|mode|sculpt|mic|glb|anim|play|stop|pause|cancel|help|portal|matrix|construct|passthrough|geeny|delete|reset|spawn|create|make|open|close|move|load|turn|set|change|rig|rigging|textured|نظف|تراجع|جاذبية|ايقاف)/i;
 
   function parseVoiceHint(text) {
     if (APP.sculptAIMode?.parseHint) return APP.sculptAIMode.parseHint(text);
@@ -956,17 +1142,19 @@
         async (args) => { if (!S.sculptOn) return { ok: false, error: 'Sculpt Mode is OFF.' }; const lbl = String(args?.label || '').trim(); if (!lbl) return { ok: false }; if (args?.mode && MODES.some((m) => m.id === String(args.mode).toUpperCase())) setMode(String(args.mode).toUpperCase()); const h = setHint(lbl, true); return { ok: true, label: h?.label || lbl, mode: S.mode }; }
       );
       APP.bot.registerTool(
-        { name: 'sculpt_control', description: 'Control 3D Sculpt ON/OFF, brushes (A, GEN, EDIT, COLOR, ERASE, C), Gravity, Awareness Fill, AI Erase, GLB Anim, undo, clear.', parameters: { type: 'object', properties: { action: { type: 'string' }, mode: { type: 'string' } }, required: ['action'] } },
+        { name: 'sculpt_control', description: 'Control 3D Sculpt ON/OFF, brushes (A, GEN, EDIT, COLOR, ERASE, C), Gravity, Textured, Rigging, Awareness Fill, AI Erase, GLB Anim, undo, clear.', parameters: { type: 'object', properties: { action: { type: 'string' }, mode: { type: 'string' } }, required: ['action'] } },
         async (args) => {
           const act = String(args?.action || '').toLowerCase();
           if (act === 'on') toggleSculpt(true); else if (act === 'off') toggleSculpt(false); else if (act === 'toggle') toggleSculpt();
           else if (act === 'gravity_on') toggleGravity(true); else if (act === 'gravity_off') toggleGravity(false);
           else if (act === 'anim_on') toggleGlbAnim(true); else if (act === 'anim_off') toggleGlbAnim(false);
+          else if (act === 'rig_on') toggleRigging(true); else if (act === 'rig_off') toggleRigging(false);
+          else if (act === 'textured_on') toggleTextured(true); else if (act === 'textured_off') toggleTextured(false);
           else if (act === 'fill_on') toggleAwarenessFill(true); else if (act === 'fill_off') toggleAwarenessFill(false);
           else if (act === 'erase_ai_on') toggleAIErase(true); else if (act === 'erase_ai_off') toggleAIErase(false);
           else if (act === 'set_mode' && MODES.some((m) => m.id === String(args?.mode).toUpperCase())) setMode(String(args.mode).toUpperCase());
           else if (act === 'undo') undoLast(); else if (act === 'clear') clearAll();
-          return { ok: true, sculptOn: S.sculptOn, mode: S.mode, aiEraseOn: S.aiEraseOn, awarenessFillOn: S.awarenessFillOn };
+          return { ok: true, sculptOn: S.sculptOn, mode: S.mode, texturedOn: S.texturedOn, riggingOn: S.riggingOn, aiEraseOn: S.aiEraseOn, awarenessFillOn: S.awarenessFillOn };
         }
       );
     }
@@ -974,7 +1162,7 @@
   attachBotIntegration();
   const unsubMods = APP.on?.('modules:loaded', attachBotIntegration);
 
-  // ------------------------------------------------------------------ Hand / Controller Input & State Machine
+  // ------------------------------------------------------------------ Hand / Controller Input & Two-Trigger Scene Scale
   function vecOf(o) { if (!o) return null; if (o.isVector3) return o; if (o.position && o.position.isVector3) return o.position; if (o.getWorldPosition) { const v = new V3(); o.getWorldPosition(v); return v; } if (typeof o.x === 'number') return new V3(o.x, o.y, o.z); return null; }
   function readHand(h, side) {
     const flt = S.handFilter[side];
@@ -1016,7 +1204,7 @@
     let c = S.cursors.get(id);
     if (!c) { c = new THREE.Mesh(cursorGeo, cursorMat); c.frustumCulled = false; APP.scene.add(c); S.cursors.set(id, c); }
     cursorMat.color.set(S.mode === 'ERASE' ? '#fb7185' : activeColor().hex);
-    c.visible = !!(show && pos); if (pos) { c.position.copy(pos); c.scale.setScalar(rad || S.brushRadius); }
+    c.visible = !!(show && pos); if (pos) { c.position.copy(pos); c.scale.setScalar(Math.max(0.0025, rad || S.brushRadius)); }
   }
 
   const uiHoveredSides = new Set();
@@ -1024,31 +1212,94 @@
     if (!S.rawGroup || !S.rawGroup.parent) newRawGroup();
     if (!S.rawGroup.visible && !S.busy) S.rawGroup.visible = true;
     const lh = readHand(APP.hands?.left, 'L'), rh = readHand(APP.hands?.right, 'R'), ins = [lh, rh].filter(Boolean);
-    if (!S.sculptOn || S.busy) { endAllStrokes(); S.cursors.forEach((c) => (c.visible = false)); if (!S.busy) S.state = 0; return; }
+    if (!S.sculptOn || S.busy) {
+      if (S.scalingActive) { S.scalingActive = false; finishSceneScale(); }
+      endAllStrokes(); S.cursors.forEach((c) => (c.visible = false)); if (!S.busy) S.state = 0; return;
+    }
+
+    // Check Two-Trigger Scene Scale Gesture (Both triggers / pinches ON simultaneously -> disable drawing & scale sculpt scene!)
+    const bothTriggersOn = !!(lh && rh && lh.rawTrig && rh.rawTrig && lh.tip && rh.tip && !uiHoveredSides.has('L') && !uiHoveredSides.has('R'));
+    if (bothTriggersOn) {
+      // Cancel/drop any accidental short stroke started in the last few frames
+      for (const [id, st] of Array.from(S.cur.entries())) {
+        if (st.pts.length <= 4) {
+          S.cur.delete(id);
+          if (st.mesh) { S.rawGroup?.remove(st.mesh); st.mesh.geometry?.dispose?.(); st.mat?.dispose?.(); }
+        } else {
+          endStroke(id);
+        }
+      }
+      S.state = 0; S.scaleWaitRelease = true;
+      S.cursors.forEach((c) => (c.visible = false));
+
+      const dist = lh.tip.distanceTo(rh.tip);
+      const mid = new V3().lerpVectors(lh.tip, rh.tip, 0.5);
+      if (!S.scalingActive) {
+        S.scalingActive = true;
+        S.scalePrevDist = Math.max(0.03, dist);
+        setStatus(`Scaling Scene: ${S.sceneScale.toFixed(2)}x`, 'busy');
+      } else {
+        const ds = clamp(dist / Math.max(0.03, S.scalePrevDist), 0.80, 1.25);
+        S.scalePrevDist = Math.max(0.03, dist);
+        applySceneScaleStep(ds, mid);
+        setStatus(`Scaling Scene: ${S.sceneScale.toFixed(2)}x`, 'busy');
+      }
+      cursorAt('SCALE_L', lh.tip, true, 0.014);
+      cursorAt('SCALE_R', rh.tip, true, 0.014);
+      return;
+    }
+
+    if (S.scalingActive) {
+      S.scalingActive = false;
+      finishSceneScale();
+    }
+    if (S.scaleWaitRelease) {
+      if ((lh && lh.rawTrig) || (rh && rh.rawTrig)) {
+        S.cursors.forEach((c) => (c.visible = false));
+        return;
+      }
+      S.scaleWaitRelease = false;
+    }
+
     const usingHandTracking = ins.some((i) => i.isHand);
-    const startGrip = usingHandTracking ? !!(lh && lh.grip && !uiHoveredSides.has('L') && !S.uiPressGrip.L) : (ins.some((i) => i.grip && !uiHoveredSides.has(i.side) && !S.uiPressGrip[i.side]) || S.keyG);
-    const keepGrip = usingHandTracking ? !!(lh && lh.grip && !S.uiPressGrip.L) : (ins.some((i) => i.grip && !S.uiPressGrip[i.side]) || S.keyG);
+    const eraseQuickStart = (S.mode === 'ERASE') && ins.some((i) => i.trig && !uiHoveredSides.has(i.side));
+    const startGrip = usingHandTracking
+      ? !!(lh && lh.grip && !uiHoveredSides.has('L') && !S.uiPressGrip.L)
+      : (ins.some((i) => i.grip && !uiHoveredSides.has(i.side) && !S.uiPressGrip[i.side]) || eraseQuickStart || S.keyG);
+    const keepGrip = usingHandTracking
+      ? !!(lh && lh.grip && !S.uiPressGrip.L)
+      : (ins.some((i) => i.grip && !S.uiPressGrip[i.side]) || (S.mode === 'ERASE' && ins.some((i) => i.trig)) || S.keyG);
 
     if (S.state === 0 && startGrip) {
       S.state = 1; S.dirty = true;
       if (S.mode === 'COLOR') { S.paintSessionActive = true; APP.coloringBrush?.beginPaintSession?.(); }
-      else if (S.mode === 'ERASE') { APP.erasingBrush?.beginEraseSession?.(S.strokes); }
+      else if (S.mode === 'ERASE') { S.erasePts = []; APP.erasingBrush?.beginEraseSession?.(S.strokes); }
     }
 
     const paintStep = (id, worldPoint, rayOrigin, rayDir) => {
       if (S.mode !== 'COLOR' || !APP.coloringBrush?.paintStrokeStep) return null;
-      return APP.coloringBrush.paintStrokeStep({ strokeId: id, worldPoint, rayOrigin, rayDir, colorHex: activeColor().hex, radius: Math.max(0.022, S.brushRadius * 1.9) });
+      return APP.coloringBrush.paintStrokeStep({ strokeId: id, worldPoint, rayOrigin, rayDir, colorHex: activeColor().hex, radius: Math.max(0.020, S.brushRadius * 1.9) });
     };
 
     const eraseStep = (worldPoint, rayOrigin, rayDir) => {
-      if (S.mode !== 'ERASE' || !APP.erasingBrush) return null;
-      const rStroke = Math.max(0.024, S.brushRadius * 1.8);
-      const hpRaw = APP.erasingBrush.eraseRawStrokesStep({ strokes: S.strokes, worldPoint, rayOrigin, rayDir, radius: rStroke, rawGroup: S.rawGroup, buildTubeGeo, makeStrokeMat });
-      const hpMod = S.aiEraseOn ? APP.erasingBrush.eraseModelStep({ worldPoint, rayOrigin, rayDir, radius: Math.max(0.032, S.brushRadius * 2.1) }) : null;
+      if (S.mode !== 'ERASE') return null;
+      if (worldPoint) {
+        const lastE = S.erasePts[S.erasePts.length - 1];
+        if (!lastE || lastE.distanceTo(worldPoint) > 0.008) S.erasePts.push(worldPoint.clone());
+      }
+      const rStroke = Math.max(0.020, S.brushRadius * 1.9);
+      let hpRaw = null, hpMod = null;
+      if (APP.erasingBrush) {
+        hpRaw = APP.erasingBrush.eraseRawStrokesStep?.({ strokes: S.strokes, worldPoint, rayOrigin, rayDir, radius: rStroke, rawGroup: S.rawGroup, buildTubeGeo, makeStrokeMat });
+        hpMod = S.aiEraseOn ? APP.erasingBrush.eraseModelStep?.({ worldPoint, rayOrigin, rayDir, radius: Math.max(0.028, S.brushRadius * 2.2) }) : null;
+      }
+      if (!hpRaw && worldPoint) {
+        if (eraseRawStrokesDirect(worldPoint, rStroke)) hpRaw = worldPoint;
+      }
       return hpRaw || hpMod;
     };
 
-    const cursorR = S.mode === 'COLOR' ? Math.max(0.012, S.brushRadius * 0.9) : (S.mode === 'ERASE' ? Math.max(0.018, S.brushRadius * 1.4) : S.brushRadius);
+    const cursorR = S.mode === 'COLOR' ? Math.max(0.008, S.brushRadius * 0.9) : (S.mode === 'ERASE' ? Math.max(0.014, S.brushRadius * 1.5) : S.brushRadius);
 
     if (S.state === 1) {
       if (keepGrip) {
@@ -1086,7 +1337,7 @@
     if (S.state === 0) S.cursors.forEach((c) => (c.visible = false));
   }
 
-  // ------------------------------------------------------------------ Actions, Panel & Desktop HUD
+  // ------------------------------------------------------------------ Actions, Upgraded VR Panel & Sleek Desktop HUD
   function placePanel() {
     if (!P.root) return; const f = flatFwd(), right = new V3().crossVectors(f, UP).normalize(), h = headPos();
     P.root.position.copy(h).addScaledVector(f, 0.56).addScaledVector(right, -0.26); P.root.position.y = h.y - 0.10; faceHead();
@@ -1094,48 +1345,54 @@
   function faceHead() { const h = headPos(); P.root.rotation.set(0, Math.atan2(h.x - P.root.position.x, h.z - P.root.position.z), 0); }
   function toggleSculpt(force) {
     S.sculptOn = typeof force === 'boolean' ? force : !S.sculptOn; S.dirty = true;
-    if (!S.sculptOn) { endAllStrokes(); S.state = 0; }
+    if (!S.sculptOn) { endAllStrokes(); S.state = 0; S.scalingActive = false; }
     if (S.sculptOn && APP.xrMode !== 'none' && !S.panelMoved) placePanel();
     setStatus(S.sculptOn ? `Sculpt ON (${MODES.find((m) => m.id === S.mode)?.name})` : 'Sculpt OFF', 'ok');
-    toast(S.sculptOn ? 'Sculpt ON: Select Brush / Mode & draw!' : 'Sculpt OFF');
+    toast(S.sculptOn ? 'Sculpt ON: Select Brush & draw!' : 'Sculpt OFF');
   }
-  function toggleGlbAnim(force) { S.glbAnimOn = typeof force === 'boolean' ? force : !S.glbAnimOn; for (const r of S.undo) if (r.actions) r.actions.forEach((a) => { a.paused = !S.glbAnimOn; }); S.dirty = true; toast('GLB Animations: ' + (S.glbAnimOn ? 'ON' : 'OFF'), 1800); }
-  function toggleAwarenessFill(force) { S.awarenessFillOn = typeof force === 'boolean' ? force : !S.awarenessFillOn; S.dirty = true; toast('AI Awareness Fill: ' + (S.awarenessFillOn ? 'ON' : 'OFF (Manual)'), 1800); }
-  function toggleAIErase(force) { S.aiEraseOn = typeof force === 'boolean' ? force : !S.aiEraseOn; S.dirty = true; toast('AI Erase Mode: ' + (S.aiEraseOn ? 'ON (Edits models)' : 'OFF (Strokes only)'), 1900); }
+  function toggleGlbAnim(force) {
+    S.glbAnimOn = typeof force === 'boolean' ? force : !S.glbAnimOn;
+    for (const r of S.undo) if (r.actions) r.actions.forEach((a) => { a.paused = !(S.glbAnimOn && S.riggingOn); });
+    S.dirty = true; toast('🎬 GLB Animations: ' + (S.glbAnimOn ? 'ON' : 'OFF'), 1800);
+  }
+  function toggleAwarenessFill(force) { S.awarenessFillOn = typeof force === 'boolean' ? force : !S.awarenessFillOn; S.dirty = true; toast('🎨 AI Awareness Fill: ' + (S.awarenessFillOn ? 'ON' : 'OFF (Manual)'), 1800); }
+  function toggleAIErase(force) { S.aiEraseOn = typeof force === 'boolean' ? force : !S.aiEraseOn; S.dirty = true; toast('🧹 AI Erase Mode: ' + (S.aiEraseOn ? 'ON (Edits models)' : 'OFF (Strokes only)'), 1900); }
   const setMode = (id) => {
     const found = MODES.find((m) => m.id === id); if (!found) return;
     S.mode = id; S.dirty = true;
-    if (id === 'GEN') {
-      ensureModuleLoaded('generating_brush.txt', () => !!APP.generatingBrush).then(() => {
-        APP.generatingBrush?.collectGLBs?.().then((list) => toast(`Gen Brush ready: ${list?.length || 0} GLBs indexed`, 2200));
-      });
-    } else toast(`${found.name} (${found.sub})`, 1800);
+    if (id === 'GEN') ensureModuleLoaded('generating_brush.txt', () => !!APP.generatingBrush).then(() => APP.generatingBrush?.collectGLBs?.().then((l) => toast(`Gen Brush ready: ${l?.length || 0} GLBs`, 1800)));
+    else if (id === 'EDIT') ensureModuleLoaded('editing_brush.txt', () => !!APP.editingBrush).then(() => toast('Edit Brush ready', 1500));
+    else if (id === 'COLOR') ensureModuleLoaded('coloring_brush.txt', () => !!APP.coloringBrush).then(() => toast('Color Brush ready', 1500));
+    else if (id === 'ERASE') ensureModuleLoaded('erasing_brush.txt', () => !!APP.erasingBrush).then(() => toast('Erase Brush ready', 1500));
+    else toast(`${found.icon} ${found.name} (${found.sub})`, 1600);
   };
   const cycleMode = () => setMode(MODES[(MODES.findIndex((m) => m.id === S.mode) + 1) % MODES.length].id);
-  function setBrushRadius(r) { S.brushRadius = clamp(Number(r) || 0.014, MIN_R, MAX_R); S.dirty = true; }
+  function setBrushRadius(r) { S.brushRadius = clamp(Number(r) || 0.010, MIN_R, MAX_R); S.dirty = true; }
   function setColorIndex(idx) { S.colorIdx = ((Number(idx) || 0) % COLORS.length + COLORS.length) % COLORS.length; S.customColorPicked = true; S.dirty = true; toast('Color: ' + activeColor().name, 1100); }
   function setMinimized(b) { S.minimized = b; if (P.board) { P.board.visible = !b; P.orb.visible = b; } S.dirty = true; syncPokes(); }
 
-  const SLIDER_RECT = [24, 306, 976, 84], SLIDER_X0 = 290, SLIDER_X1 = 954;
-  const ALWAYS_CLICKABLE = new Set(['clear', 'undo', 'sculpt', 'min', 'mic_tog', 'glb_anim', 'fill_tog', 'ai_erase_tog']);
+  const SLIDER_RECT = [24, 302, 976, 84], SLIDER_X0 = 290, SLIDER_X1 = 954;
+  const ALWAYS_CLICKABLE = new Set(['clear', 'undo', 'sculpt', 'min', 'mic_tog', 'glb_anim', 'fill_tog', 'ai_erase_tog', 'tex_tog', 'rig_tog']);
 
   const BTN = [
-    { id: 'fill_tog',     row: 0, rect: [166, 14, 134, 64], label: () => (S.awarenessFillOn ? '🎨 Fill: ON' : '🎨 Fill: OFF'), active: () => S.awarenessFillOn, act: () => toggleAwarenessFill(), hud: false },
-    { id: 'ai_erase_tog', row: 0, rect: [310, 14, 162, 64], label: () => (S.aiEraseOn ? '🧹 AI Erase' : '🧹 StrokeOnly'), active: () => S.aiEraseOn, act: () => toggleAIErase(), hud: false },
-    { id: 'glb_anim',     row: 0, rect: [482, 14, 156, 64], label: () => (S.glbAnimOn ? '🎬 Anim: ON' : '🎬 Anim: OFF'), active: () => S.glbAnimOn, act: () => toggleGlbAnim(), hud: false },
-    { id: 'mic_tog',      row: 0, rect: [648, 14, 168, 64], label: () => (S.micOn ? '🎤 Mic: ON' : '🎤 Mic: OFF'), active: () => S.micOn, act: () => toggleSculptMic(), hud: false },
-    { id: 'min',          row: 0, rect: [880, 14, 120, 64], label: () => '—', act: () => setMinimized(true), hud: false },
-    { id: 'sculpt',       row: 1, rect: [24, 94, 240, 92], label: () => (S.sculptOn ? 'SCULPT: ON' : 'SCULPT: OFF'), active: () => S.sculptOn, act: () => toggleSculpt() },
-    { id: 'grav',         row: 1, rect: [276, 94, 198, 92], label: () => 'Gravity\n' + (S.gravityOn ? 'ON + Shelf' : 'OFF'), active: () => S.gravityOn, act: () => toggleGravity() },
-    { id: 'name',         row: 1, rect: [486, 94, 224, 92], label: () => (S.nameMode === 'said' ? 'I SAY IT\n' + (S.hint ? S.hint.label.slice(0, 12) : 'Speak…') : 'AUTO\nrecognise'), active: () => S.nameMode === 'said', act: () => setNameMode(S.nameMode === 'said' ? 'auto' : 'said') },
-    { id: 'undo',         row: 1, rect: [722, 94, 134, 92], label: () => '↶ Undo', act: () => undoLast() },
-    { id: 'clear',        row: 1, rect: [868, 94, 132, 92], label: () => '✕ Clear', act: () => clearAll() }
+    { id: 'fill_tog',     row: 0, rect: [154, 14, 110, 62], label: () => (S.awarenessFillOn ? '🎨 Fill' : '🎨 Manual'), active: () => S.awarenessFillOn, act: () => toggleAwarenessFill(), hud: false },
+    { id: 'ai_erase_tog', row: 0, rect: [272, 14, 128, 62], label: () => (S.aiEraseOn ? '🧹 AI Erase' : '🧹 Stroke'), active: () => S.aiEraseOn, act: () => toggleAIErase(), hud: false },
+    { id: 'tex_tog',      row: 0, rect: [408, 14, 124, 62], label: () => (S.texturedOn ? '🖼 Tex:ON' : '🖼 Tex:OFF'), active: () => S.texturedOn, act: () => toggleTextured(), hud: false },
+    { id: 'rig_tog',      row: 0, rect: [540, 14, 118, 62], label: () => (S.riggingOn ? '🦴 Rig:ON' : '🦴 Rig:OFF'), active: () => S.riggingOn, act: () => toggleRigging(), hud: false },
+    { id: 'glb_anim',     row: 0, rect: [666, 14, 114, 62], label: () => (S.glbAnimOn ? '🎬 Anim' : '🎬 Paused'), active: () => S.glbAnimOn, act: () => toggleGlbAnim(), hud: false },
+    { id: 'mic_tog',      row: 0, rect: [788, 14, 120, 62], label: () => (S.micOn ? '🎤 Mic:ON' : '🎤 Mic'), active: () => S.micOn, act: () => toggleSculptMic(), hud: false },
+    { id: 'min',          row: 0, rect: [916, 14, 84, 62],  label: () => '—', act: () => setMinimized(true), hud: false },
+    { id: 'sculpt',       row: 1, rect: [24, 90, 236, 88],  label: () => (S.sculptOn ? 'SCULPT: ON' : 'SCULPT: OFF'), active: () => S.sculptOn, act: () => toggleSculpt() },
+    { id: 'grav',         row: 1, rect: [272, 90, 192, 88], label: () => 'Gravity\n' + (S.gravityOn ? 'ON + Shelf' : 'OFF'), active: () => S.gravityOn, act: () => toggleGravity() },
+    { id: 'name',         row: 1, rect: [476, 90, 224, 88], label: () => (S.nameMode === 'said' ? 'I SAY IT\n' + (S.hint ? S.hint.label.slice(0, 12) : 'Speak…') : 'AUTO\nrecognise'), active: () => S.nameMode === 'said', act: () => setNameMode(S.nameMode === 'said' ? 'auto' : 'said') },
+    { id: 'undo',         row: 1, rect: [712, 90, 138, 88], label: () => '↶ Undo', act: () => undoLast() },
+    { id: 'clear',        row: 1, rect: [862, 90, 138, 88], label: () => '✕ Clear', act: () => clearAll() }
   ].concat(MODES.map((m, i) => ({
-    id: 'm' + m.id, row: 2, rect: [24 + i * 164, 200, 155, 90],
-    label: () => m.name + '\n' + m.sub, active: () => S.mode === m.id, act: () => setMode(m.id)
+    id: 'm' + m.id, row: 2, rect: [24 + i * 164, 194, 154, 92],
+    label: () => `${m.icon} ${m.name}\n${m.sub}`, active: () => S.mode === m.id, act: () => setMode(m.id)
   })))
     .concat([{ id: 'brush_slider', row: 3, rect: SLIDER_RECT, hud: false, allowHold: true, act: (px) => { const t = clamp((px - SLIDER_X0) / (SLIDER_X1 - SLIDER_X0), 0, 1); setBrushRadius(MIN_R + t * (MAX_R - MIN_R)); } }])
-    .concat(COLORS.map((c, i) => ({ id: 'col_' + i, row: 4, rect: [126 + i * 73, 410, 64, 70], color: c.hex, colorName: c.name, active: () => S.colorIdx === i, act: () => setColorIndex(i), hud: false })));
+    .concat(COLORS.map((c, i) => ({ id: 'col_' + i, row: 4, rect: [126 + i * 73, 406, 64, 72], color: c.hex, colorName: c.name, active: () => S.colorIdx === i, act: () => setColorIndex(i), hud: false })));
 
   function pressBtn(id, px, isHold) {
     const now = performance.now(), b = BTN.find((x) => x.id === id); if (!b) return;
@@ -1150,57 +1407,73 @@
   function rr(c, x, y, w, h, r) { c.beginPath(); c.moveTo(x + r, y); c.arcTo(x + w, y, x + w, y + h, r); c.arcTo(x + w, y + h, x, y + h, r); c.arcTo(x, y + h, x, y, r); c.arcTo(x, y, x + w, y, r); c.closePath(); }
   function drawPanel() {
     const c = P.ctx, W = 1024, H = 768; c.clearRect(0, 0, W, H);
-    const g = c.createLinearGradient(0, 0, 0, H); g.addColorStop(0, '#0f1c27'); g.addColorStop(1, '#070d13'); c.fillStyle = g; rr(c, 0, 0, W, H, 36); c.fill();
-    c.strokeStyle = '#2fd6ff'; c.lineWidth = 4; rr(c, 3, 3, W - 6, H - 6, 34); c.stroke();
-    c.fillStyle = '#8fe9ff'; c.font = 'bold 26px sans-serif'; c.textBaseline = 'middle'; c.textAlign = 'left'; c.fillText('✦ SCULPT', 24, 46);
+    const bg = c.createLinearGradient(0, 0, W, H); bg.addColorStop(0, '#09131d'); bg.addColorStop(0.5, '#0d1b2a'); bg.addColorStop(1, '#060c14');
+    c.fillStyle = bg; rr(c, 0, 0, W, H, 38); c.fill();
+    const brd = c.createLinearGradient(0, 0, W, 0); brd.addColorStop(0, '#22d3ee'); brd.addColorStop(0.5, '#10b981'); brd.addColorStop(1, '#818cf8');
+    c.strokeStyle = brd; c.lineWidth = 4; rr(c, 3, 3, W - 6, H - 6, 36); c.stroke();
+
+    c.fillStyle = '#67e8f9'; c.font = 'bold 24px sans-serif'; c.textBaseline = 'middle'; c.textAlign = 'left'; c.fillText('✦ SCULPT', 22, 45);
     const now = performance.now();
     for (const b of BTN) {
-      const [x, y, w, h] = b.rect, act = b.active && b.active(), hov = S.hover === b.id, fl = S.flash && S.flash.id === b.id && now - S.flash.t < 220;
+      const [x, y, w, h] = b.rect, act = b.active && b.active(), hov = S.hover === b.id, fl = S.flash && S.flash.id === b.id && now - S.flash.t < 200;
       if (b.id === 'brush_slider') {
-        c.fillStyle = hov ? '#193142' : '#112230'; rr(c, x, y, w, h, 20); c.fill();
-        c.strokeStyle = hov ? '#7dd3fc' : '#2f5a70'; c.lineWidth = 3; rr(c, x, y, w, h, 20); c.stroke();
-        c.fillStyle = '#d6f4ff'; c.font = 'bold 28px sans-serif'; c.textAlign = 'left';
-        c.fillText(`Brush: ${Math.round(S.brushRadius * 1000)} mm`, x + 20, y + h / 2);
+        c.fillStyle = hov ? '#183246' : '#0f2232'; rr(c, x, y, w, h, 22); c.fill();
+        c.strokeStyle = hov ? '#7dd3fc' : '#2b536b'; c.lineWidth = 2.5; rr(c, x, y, w, h, 22); c.stroke();
+        const mm = (S.brushRadius * 1000).toFixed(S.brushRadius < 0.005 ? 1 : 0);
+        c.fillStyle = '#e0f2fe'; c.font = 'bold 26px sans-serif'; c.textAlign = 'left';
+        c.fillText(`Size: ${mm} mm`, x + 22, y + h / 2);
         const t = clamp((S.brushRadius - MIN_R) / (MAX_R - MIN_R), 0, 1), kx = SLIDER_X0 + t * (SLIDER_X1 - SLIDER_X0), ky = y + h / 2;
-        c.fillStyle = '#091520'; rr(c, SLIDER_X0, ky - 8, SLIDER_X1 - SLIDER_X0, 16, 8); c.fill();
-        c.fillStyle = activeColor().hex; rr(c, SLIDER_X0, ky - 8, Math.max(12, kx - SLIDER_X0), 16, 8); c.fill();
-        c.beginPath(); c.arc(kx, ky, 18, 0, Math.PI * 2); c.fillStyle = '#ffffff'; c.fill();
-        c.lineWidth = 4; c.strokeStyle = activeColor().hex; c.stroke(); continue;
+        c.fillStyle = '#07131e'; rr(c, SLIDER_X0, ky - 9, SLIDER_X1 - SLIDER_X0, 18, 9); c.fill();
+        c.fillStyle = activeColor().hex; rr(c, SLIDER_X0, ky - 9, Math.max(12, kx - SLIDER_X0), 18, 9); c.fill();
+        c.beginPath(); c.arc(kx, ky, 20, 0, Math.PI * 2); c.fillStyle = '#ffffff'; c.fill();
+        c.lineWidth = 5; c.strokeStyle = activeColor().hex; c.stroke(); continue;
       }
-      if (b.color) { c.fillStyle = b.color; rr(c, x, y, w, h, 16); c.fill(); c.strokeStyle = act ? '#ffffff' : (hov ? '#7dd3fc' : '#475569'); c.lineWidth = act ? 6 : 3; rr(c, x, y, w, h, 16); c.stroke(); continue; }
-      c.fillStyle = fl ? '#ffffff' : act ? (b.id === 'mERASE' ? '#fb7185' : '#14a8c9') : hov ? '#27465a' : '#162a38'; rr(c, x, y, w, h, 20); c.fill();
-      c.strokeStyle = act ? '#9ff3ff' : '#2f5a70'; c.lineWidth = 3; rr(c, x, y, w, h, 20); c.stroke();
-      c.fillStyle = fl ? '#06202a' : act ? '#04141b' : '#d6f4ff'; c.textAlign = 'center'; const lines = b.label().split('\n');
-      c.font = (b.row === 0 ? 'bold 21px' : b.row === 2 ? 'bold 21px' : (lines.length > 1 ? 'bold 28px' : 'bold 26px')) + ' sans-serif';
-      lines.forEach((ln, i) => { if (i === 1) c.font = (b.row === 2 ? '18px' : '23px') + ' sans-serif'; c.fillText(ln, x + w / 2, y + h / 2 + (lines.length > 1 ? (i === 0 ? -15 : 19) : 0)); });
+      if (b.color) {
+        c.fillStyle = b.color; rr(c, x, y, w, h, 18); c.fill();
+        c.strokeStyle = act ? '#ffffff' : (hov ? '#7dd3fc' : '#334155'); c.lineWidth = act ? 6 : 2.5; rr(c, x, y, w, h, 18); c.stroke();
+        if (act) { c.strokeStyle = '#38bdf8'; c.lineWidth = 2; rr(c, x - 4, y - 4, w + 8, h + 8, 20); c.stroke(); }
+        continue;
+      }
+      const actBg = b.id === 'mERASE' ? '#f43f5e' : (b.id === 'sculpt' ? '#10b981' : '#0ea5e9');
+      c.fillStyle = fl ? '#ffffff' : act ? actBg : hov ? '#1e3a52' : '#122434';
+      rr(c, x, y, w, h, 20); c.fill();
+      c.strokeStyle = act ? '#a5f3fc' : (hov ? '#67e8f9' : '#26465c'); c.lineWidth = act ? 3 : 2; rr(c, x, y, w, h, 20); c.stroke();
+      c.fillStyle = fl ? '#06202a' : act ? '#04141b' : '#e0f2fe'; c.textAlign = 'center';
+      const lines = b.label().split('\n');
+      c.font = (b.row === 0 ? 'bold 18px' : b.row === 2 ? 'bold 19px' : (lines.length > 1 ? 'bold 26px' : 'bold 25px')) + ' sans-serif';
+      lines.forEach((ln, i) => { if (i === 1) c.font = (b.row === 2 ? '17px' : '21px') + ' sans-serif'; c.fillText(ln, x + w / 2, y + h / 2 + (lines.length > 1 ? (i === 0 ? -15 : 19) : 0)); });
     }
-    c.fillStyle = '#9fd7e8'; c.font = 'bold 24px sans-serif'; c.textAlign = 'left'; c.fillText(activeColor().name, 26, 445);
+    c.fillStyle = '#bae6fd'; c.font = 'bold 22px sans-serif'; c.textAlign = 'left'; c.fillText(activeColor().name, 26, 442);
+
+    c.fillStyle = '#0b1824'; rr(c, 24, 502, 976, 238, 24); c.fill();
+    c.strokeStyle = '#1e3a52'; c.lineWidth = 2; rr(c, 24, 502, 976, 238, 24); c.stroke();
+
     const glbCnt = APP.generatingBrush?.getCount?.() || 0, memCnt = APP.sculptAIMode?.getStats?.()?.sigs || 0;
-    c.font = '24px sans-serif'; c.fillStyle = '#9fd7e8';
-    c.fillText(`State: ${['Idle', 'Brushing', 'Processing…'][S.state]}  ·  GLBs: ${glbCnt}  ·  Mem: ${memCnt}  ·  ${strokeLenAll().toFixed(2)} m`, 28, 536);
-    c.fillStyle = S.busy ? '#ffd36b' : '#7be3a4'; c.fillText(S.status.slice(0, 58), 28, 592);
-    c.fillStyle = '#6d8fa0'; c.font = '20px sans-serif';
+    c.font = 'bold 23px sans-serif'; c.fillStyle = '#7dd3fc';
+    c.fillText(`State: ${S.scalingActive ? 'Scaling' : ['Idle', 'Brushing', 'Processing…'][S.state]}  ·  GLBs: ${glbCnt}  ·  Scale: ${S.sceneScale.toFixed(2)}x  ·  Mem: ${memCnt}`, 46, 548);
+    c.fillStyle = S.busy ? '#fde047' : '#4ade80'; c.fillText(S.status.slice(0, 62), 46, 600);
+    c.fillStyle = '#94a3b8'; c.font = '20px sans-serif';
     c.fillText({
-      A: 'AI Mode: Pure AI 3D sculpting (no GLB spawn)',
-      GEN: 'Gen Brush: Spawns closest rational GLB from assets/glb/',
-      EDIT: 'Edit Brush: Edits closest model (assets or improvised geometry)',
+      A: 'AI Mode: Improvises 3D geometry using sculpt_training + AI intelligence',
+      GEN: 'Gen Brush: Spawns upright rational GLB aligned to your drawing',
+      EDIT: 'Edit Brush: Spawns closest GLB/part onto model (Textured ON matches drawn colors)',
       COLOR: 'Color Brush: Paints 3D surface + AI Awareness Fill',
-      ERASE: 'Erase Brush: Erases parts of 3D strokes + AI Erase edits models!',
+      ERASE: 'Erase Brush: Erases 3D strokes & models (Trigger or Grip+Trigger)',
       C: 'Dynamic Mode: Physics-reactive animated creations'
-    }[S.mode] || '', 28, 654);
-    c.fillText('Hands: Full Pinch L+R (brush) · Grab/Lift/Throw with VR Arms!', 28, 700);
+    }[S.mode] || '', 46, 654);
+    c.fillStyle = '#64748b';
+    c.fillText('Both Triggers/Pinches: Move apart/together to Scale Scene · Rigging hides bones', 46, 700);
     P.tex.needsUpdate = true;
   }
-  const strokeLenAll = () => { let l = 0; S.strokes.forEach((s) => { l += strokeLen(s); }); return l; };
 
   function buildPanel() {
     const cv = document.createElement('canvas'); cv.width = 1024; cv.height = 768; P.cv = cv; P.ctx = cv.getContext('2d');
     P.tex = new THREE.CanvasTexture(cv); P.tex.anisotropy = 8; if (THREE.SRGBColorSpace) P.tex.colorSpace = THREE.SRGBColorSpace;
     P.root = new THREE.Group(); P.root.name = 'sculpt_vr_panel'; P.board = new THREE.Group(); P.root.add(P.board);
-    P.screen = new THREE.Mesh(new THREE.PlaneGeometry(0.44, 0.33), new THREE.MeshBasicMaterial({ map: P.tex, transparent: true, toneMapped: false })); P.screen.position.z = 0.008;
-    P.frame = new THREE.Mesh(new THREE.BoxGeometry(0.456, 0.346, 0.012), new THREE.MeshStandardMaterial({ color: 0x0a1016, metalness: 0.6, roughness: 0.35, emissive: 0x062a36 }));
-    P.bar = new THREE.Mesh(new THREE.BoxGeometry(0.22, 0.024, 0.018), new THREE.MeshStandardMaterial({ color: 0x1b6f86, emissive: 0x1fc8ee, emissiveIntensity: 0.7 })); P.bar.position.set(0, 0.194, 0.002);
-    P.orb = new THREE.Mesh(new THREE.SphereGeometry(0.035, 24, 16), new THREE.MeshStandardMaterial({ color: 0x1fc8ee, emissive: 0x1fc8ee, emissiveIntensity: 1, roughness: 0.3 })); P.orb.visible = false;
+    P.screen = new THREE.Mesh(new THREE.PlaneGeometry(0.50, 0.375), new THREE.MeshBasicMaterial({ map: P.tex, transparent: true, toneMapped: false })); P.screen.position.z = 0.008;
+    P.frame = new THREE.Mesh(new THREE.BoxGeometry(0.518, 0.393, 0.012), new THREE.MeshStandardMaterial({ color: 0x0a1016, metalness: 0.6, roughness: 0.35, emissive: 0x062a36 }));
+    P.bar = new THREE.Mesh(new THREE.BoxGeometry(0.26, 0.026, 0.020), new THREE.MeshStandardMaterial({ color: 0x1b6f86, emissive: 0x1fc8ee, emissiveIntensity: 0.75 })); P.bar.position.set(0, 0.22, 0.002);
+    P.orb = new THREE.Mesh(new THREE.SphereGeometry(0.038, 24, 16), new THREE.MeshStandardMaterial({ color: 0x1fc8ee, emissive: 0x1fc8ee, emissiveIntensity: 1, roughness: 0.3 })); P.orb.visible = false;
     P.board.add(P.frame, P.screen, P.bar); P.root.add(P.orb); APP.scene.add(P.root);
     P.screen.userData.onPoke = (hit) => { if (!hit || !hit.uv) return; const [px, py] = uvToPx(hit.uv), b = btnAt(px, py); if (b && (S.state !== 1 || ALWAYS_CLICKABLE.has(b.id) || b.id.startsWith('col_') || b.id === 'brush_slider')) pressBtn(b.id, px, false); };
     P.bar.userData.onPoke = () => {};
@@ -1219,7 +1492,7 @@
     for (const i of hands) {
       const h = i.h, side = i.side, targets = S.minimized ? [P.orb] : [P.screen, P.bar]; if (!i.grip) S.uiPressGrip[side] = false;
       let hit = null; if (h.rayOrigin && h.rayDir) { P.rc.set(h.rayOrigin, h.rayDir); hit = P.rc.intersectObjects(targets, false)[0] || null; }
-      let touch = null; if (!S.minimized && h.isHand && i.tip) { const l = P.screen.worldToLocal(i.tip.clone()); if (Math.abs(l.x) < 0.22 && Math.abs(l.y) < 0.165 && Math.abs(l.z) < 0.026) touch = { uv: { x: l.x / 0.44 + 0.5, y: l.y / 0.33 + 0.5 }, object: P.screen }; }
+      let touch = null; if (!S.minimized && h.isHand && i.tip) { const l = P.screen.worldToLocal(i.tip.clone()); if (Math.abs(l.x) < 0.25 && Math.abs(l.y) < 0.188 && Math.abs(l.z) < 0.040) touch = { uv: { x: l.x / 0.50 + 0.5, y: l.y / 0.375 + 0.5 }, object: P.screen }; }
       const target = hit || touch; if (target) { uiHoveredSides.add(side); if (i.grip && (!prevSide[side] || S.state === 0)) S.uiPressGrip[side] = true; }
       const frontPress = i.rawTrig && !prevFront[side], sidePress = i.grip && !prevSide[side], press = frontPress || sidePress || (!!touch && !S.prevNear[side]), holdingUi = i.rawTrig || (S.uiPressGrip[side] && i.grip) || !!touch;
       if (target && target.object === P.screen && target.uv) {
@@ -1237,55 +1510,93 @@
     if (hover !== S.hover) { S.hover = hover; S.dirty = true; }
   }
 
-  // ------------------------------------------------------------------ 2D Desktop HUD
+  // ------------------------------------------------------------------ Sleek Glassmorphic 2D Desktop HUD
   const hud = document.createElement('div'); hud.id = 'inst4-hud';
-  hud.style.cssText = 'position:fixed;left:12px;top:64px;z-index:9998;background:rgba(8,14,22,.92);color:#cfefff;border:1px solid #2fd6ff66;border-radius:12px;padding:9px 11px;font:12px system-ui,sans-serif;display:none;width:410px;user-select:none;backdrop-filter:blur(10px);';
+  hud.style.cssText = 'position:fixed;left:14px;top:64px;z-index:9998;background:linear-gradient(155deg,rgba(10,18,29,0.93),rgba(6,11,18,0.95));color:#e0f2fe;border:1px solid rgba(56,189,248,0.42);border-radius:16px;padding:10px 12px;font:12px system-ui,-apple-system,sans-serif;display:none;width:426px;user-select:none;backdrop-filter:blur(14px);box-shadow:0 12px 32px rgba(0,0,0,0.52),inset 0 1px 0 rgba(255,255,255,0.08);';
+
+  const hudHdr = document.createElement('div');
+  hudHdr.style.cssText = 'display:flex;align-items:center;justify-content:space-between;margin-bottom:6px;padding-bottom:6px;border-bottom:1px solid rgba(56,189,248,0.18);';
+  const hudTitle = document.createElement('span');
+  hudTitle.innerHTML = '<b style="color:#67e8f9;letter-spacing:0.6px;">✦ SCULPT STUDIO</b> <span style="opacity:.65;font-size:10.5px;">v15</span>';
+  const hudColBtn = document.createElement('button');
+  hudColBtn.textContent = '—';
+  hudColBtn.style.cssText = 'padding:2px 9px;border-radius:8px;border:1px solid #2b4c63;background:#102232;color:#93c5fd;cursor:pointer;font-weight:700;';
+  const hudBody = document.createElement('div');
+  hudColBtn.addEventListener('click', () => { S.hudCollapsed = !S.hudCollapsed; hudBody.style.display = S.hudCollapsed ? 'none' : 'block'; hudColBtn.textContent = S.hudCollapsed ? '+' : '—'; });
+  hudHdr.append(hudTitle, hudColBtn);
+  hud.appendChild(hudHdr);
+  hud.appendChild(hudBody);
+
   const hudBtns = [], hudRows = {};
   BTN.filter((b) => b.hud !== false).forEach((b) => {
-    if (!hudRows[b.row]) { const r = document.createElement('div'); r.style.cssText = 'display:flex;gap:4px;margin:4px 0;flex-wrap:wrap'; hud.appendChild(r); hudRows[b.row] = r; }
-    const el = document.createElement('button'); el.style.cssText = 'flex:1;min-width:56px;padding:5px 5px;border-radius:8px;border:1px solid #2f5a70;background:#162a38;color:#d6f4ff;cursor:pointer;font:inherit;font-weight:600;font-size:10.5px;';
-    el.addEventListener('click', () => pressBtn(b.id, 0, false)); hudRows[b.row].appendChild(el); hudBtns.push({ b, el });
+    if (!hudRows[b.row]) {
+      const r = document.createElement('div');
+      r.style.cssText = b.row === 2 ? 'display:grid;grid-template-columns:repeat(3,1fr);gap:5px;margin:6px 0;' : 'display:flex;gap:5px;margin:5px 0;flex-wrap:wrap;';
+      hudBody.appendChild(r); hudRows[b.row] = r;
+    }
+    const el = document.createElement('button');
+    el.style.cssText = 'flex:1;min-width:56px;padding:6px 6px;border-radius:10px;border:1px solid #27465c;background:#122434;color:#e0f2fe;cursor:pointer;font:inherit;font-weight:600;font-size:11px;transition:all 0.12s ease;';
+    el.addEventListener('click', () => pressBtn(b.id, 0, false));
+    hudRows[b.row].appendChild(el); hudBtns.push({ b, el });
   });
 
-  const sliderRow = document.createElement('div'); sliderRow.style.cssText = 'display:flex;align-items:center;gap:8px;margin:6px 0;';
-  const sliderLbl = document.createElement('span'); sliderLbl.style.cssText = 'min-width:78px;color:#9fd7e8;font-weight:600;';
-  const sliderEl = document.createElement('input'); sliderEl.type = 'range'; sliderEl.min = String(MIN_R); sliderEl.max = String(MAX_R); sliderEl.step = '0.001'; sliderEl.value = String(S.brushRadius);
+  const sliderRow = document.createElement('div'); sliderRow.style.cssText = 'display:flex;align-items:center;gap:8px;margin:7px 0;padding:5px 8px;background:rgba(15,34,50,0.75);border-radius:10px;border:1px solid #1e3a52;';
+  const sliderLbl = document.createElement('span'); sliderLbl.style.cssText = 'min-width:86px;color:#7dd3fc;font-weight:600;font-size:11px;';
+  const sliderEl = document.createElement('input'); sliderEl.type = 'range'; sliderEl.min = String(MIN_R); sliderEl.max = String(MAX_R); sliderEl.step = '0.0002'; sliderEl.value = String(S.brushRadius);
   sliderEl.style.cssText = 'flex:1;accent-color:#38bdf8;cursor:pointer;'; sliderEl.addEventListener('input', (e) => setBrushRadius(e.target.value));
-  sliderRow.append(sliderLbl, sliderEl); hud.appendChild(sliderRow);
+  sliderRow.append(sliderLbl, sliderEl); hudBody.appendChild(sliderRow);
 
-  const colRow = document.createElement('div'); colRow.style.cssText = 'display:flex;align-items:center;gap:5px;margin:6px 0;flex-wrap:wrap;';
-  const colBtns = COLORS.map((c, idx) => { const sw = document.createElement('button'); sw.title = c.name; sw.style.cssText = `width:22px;height:22px;border-radius:50%;background:${c.hex};border:2px solid #475569;cursor:pointer;padding:0;`; sw.addEventListener('click', () => setColorIndex(idx)); colRow.appendChild(sw); return sw; });
-  hud.appendChild(colRow);
+  const colRow = document.createElement('div'); colRow.style.cssText = 'display:flex;align-items:center;gap:6px;margin:6px 0;flex-wrap:wrap;';
+  const colBtns = COLORS.map((c, idx) => { const sw = document.createElement('button'); sw.title = c.name; sw.style.cssText = `width:22px;height:22px;border-radius:50%;background:${c.hex};border:2px solid #475569;cursor:pointer;padding:0;transition:transform 0.12s;`; sw.addEventListener('click', () => setColorIndex(idx)); colRow.appendChild(sw); return sw; });
+  hudBody.appendChild(colRow);
 
-  const voiceRow = document.createElement('div'); voiceRow.style.cssText = 'display:flex;gap:4px;margin-top:6px;flex-wrap:wrap;';
-  const mkTog = (txt, fn) => { const b = document.createElement('button'); b.textContent = txt; b.style.cssText = 'padding:5px 6px;border-radius:8px;border:1px solid #2fd6ff88;background:#14a8c9;color:#04141b;cursor:pointer;font-weight:600;white-space:nowrap;font-size:10.5px;'; b.addEventListener('click', fn); return b; };
+  const togRow = document.createElement('div'); togRow.style.cssText = 'display:flex;gap:4px;margin-top:6px;flex-wrap:wrap;';
+  const mkTog = (txt, fn) => { const b = document.createElement('button'); b.textContent = txt; b.style.cssText = 'flex:1;min-width:64px;padding:5px 6px;border-radius:9px;border:1px solid #2b4c63;background:#122434;color:#e0f2fe;cursor:pointer;font-weight:600;white-space:nowrap;font-size:10.5px;'; b.addEventListener('click', fn); return b; };
+  const texBtn = mkTog('🖼 Tex: OFF', () => toggleTextured());
+  const rigBtn = mkTog('🦴 Rig: ON', () => toggleRigging());
   const fillBtn = mkTog('🎨 Fill: ON', () => toggleAwarenessFill());
   const aiEraseBtn = mkTog('🧹 AI Erase', () => toggleAIErase());
   const animBtn = mkTog('🎬 Anim: ON', () => toggleGlbAnim());
   const voiceBtn = mkTog('🎤 Mic: OFF', () => toggleSculptMic());
-  const hudIn = document.createElement('input'); hudIn.placeholder = 'Hint: "hat", "pants"...'; hudIn.style.cssText = 'flex:1;min-width:85px;padding:5px 7px;border-radius:8px;border:1px solid #2f5a70;background:#0c1820;color:#d6f4ff;font:inherit;';
-  hudIn.addEventListener('keydown', (e) => { e.stopPropagation(); if (e.key === 'Enter') { setHint(hudIn.value, true); hudIn.value = ''; } });
-  voiceRow.append(fillBtn, aiEraseBtn, animBtn, voiceBtn, hudIn); hud.appendChild(voiceRow);
+  togRow.append(texBtn, rigBtn, fillBtn, aiEraseBtn, animBtn, voiceBtn);
+  hudBody.appendChild(togRow);
 
-  const hudStatus = document.createElement('div'); hudStatus.style.cssText = 'margin-top:5px;color:#9fd7e8;font-size:11px;'; hud.appendChild(hudStatus);
-  const hudHint = document.createElement('div'); hudHint.style.cssText = 'color:#6d8fa0;font-size:10.5px;margin-top:2px;'; hudHint.textContent = 'Hold G + drag mouse to draw/edit/paint/erase · release G to apply'; hud.appendChild(hudHint);
+  const voiceRow = document.createElement('div'); voiceRow.style.cssText = 'display:flex;gap:5px;margin-top:6px;';
+  const hudIn = document.createElement('input'); hudIn.placeholder = 'Hint: "cap", "glasses", "backpack"...'; hudIn.style.cssText = 'flex:1;padding:6px 9px;border-radius:9px;border:1px solid #27465c;background:#09131d;color:#e0f2fe;font:inherit;font-size:11.5px;';
+  hudIn.addEventListener('keydown', (e) => { e.stopPropagation(); if (e.key === 'Enter') { setHint(hudIn.value, true); hudIn.value = ''; } });
+  voiceRow.appendChild(hudIn); hudBody.appendChild(voiceRow);
+
+  const hudStatus = document.createElement('div'); hudStatus.style.cssText = 'margin-top:6px;color:#7dd3fc;font-size:11px;font-weight:600;'; hudBody.appendChild(hudStatus);
+  const hudHint = document.createElement('div'); hudHint.style.cssText = 'color:#64748b;font-size:10.5px;margin-top:2px;'; hudHint.textContent = 'Hold G + drag to draw/edit/erase · VR: Both Triggers scale scene'; hudBody.appendChild(hudHint);
   document.body.appendChild(hud);
 
   function refreshHud() {
-    hudBtns.forEach(({ b, el }) => { const a = b.active && b.active(); el.textContent = b.label().replace('\n', ' · '); el.style.background = a ? (b.id === 'mERASE' ? '#fb7185' : '#14a8c9') : '#162a38'; el.style.color = a ? '#04141b' : '#d6f4ff'; });
-    sliderLbl.textContent = `Brush: ${Math.round(S.brushRadius * 1000)}mm`; sliderEl.value = String(S.brushRadius);
-    colBtns.forEach((sw, i) => { sw.style.borderColor = S.colorIdx === i ? '#ffffff' : '#475569'; sw.style.transform = S.colorIdx === i ? 'scale(1.18)' : 'scale(1)'; });
-    fillBtn.textContent = S.awarenessFillOn ? '🎨 Fill: ON' : '🎨 Fill: OFF'; fillBtn.style.background = S.awarenessFillOn ? '#14a8c9' : '#162a38'; fillBtn.style.color = S.awarenessFillOn ? '#04141b' : '#d6f4ff';
-    aiEraseBtn.textContent = S.aiEraseOn ? '🧹 AI Erase' : '🧹 StrokeOnly'; aiEraseBtn.style.background = S.aiEraseOn ? '#fb7185' : '#162a38'; aiEraseBtn.style.color = S.aiEraseOn ? '#04141b' : '#d6f4ff';
-    animBtn.textContent = S.glbAnimOn ? '🎬 Anim: ON' : '🎬 Anim: OFF'; animBtn.style.background = S.glbAnimOn ? '#14a8c9' : '#162a38'; animBtn.style.color = S.glbAnimOn ? '#04141b' : '#d6f4ff';
-    voiceBtn.textContent = S.micOn ? '🎤 Mic: ON' : '🎤 Mic: OFF'; voiceBtn.style.background = S.micOn ? '#14a8c9' : '#162a38'; voiceBtn.style.color = S.micOn ? '#04141b' : '#d6f4ff';
+    hudBtns.forEach(({ b, el }) => {
+      const a = b.active && b.active();
+      el.textContent = b.label().replace('\n', ' · ');
+      el.style.background = a ? (b.id === 'mERASE' ? '#f43f5e' : (b.id === 'sculpt' ? '#10b981' : '#0ea5e9')) : '#122434';
+      el.style.color = a ? '#04141b' : '#e0f2fe';
+      el.style.borderColor = a ? '#a5f3fc' : '#27465c';
+    });
+    const mm = (S.brushRadius * 1000).toFixed(S.brushRadius < 0.005 ? 1 : 0);
+    sliderLbl.textContent = `Line/Brush: ${mm}mm`; sliderEl.value = String(S.brushRadius);
+    colBtns.forEach((sw, i) => { sw.style.borderColor = S.colorIdx === i ? '#ffffff' : '#475569'; sw.style.transform = S.colorIdx === i ? 'scale(1.20)' : 'scale(1)'; });
+
+    const setChip = (btn, on, lbl, col = '#0ea5e9') => { btn.textContent = lbl; btn.style.background = on ? col : '#122434'; btn.style.color = on ? '#04141b' : '#e0f2fe'; btn.style.borderColor = on ? '#a5f3fc' : '#27465c'; };
+    setChip(texBtn, S.texturedOn, S.texturedOn ? '🖼 Tex: ON' : '🖼 Tex: OFF', '#22c55e');
+    setChip(rigBtn, S.riggingOn, S.riggingOn ? '🦴 Rig: ON' : '🦴 Rig: OFF', '#38bdf8');
+    setChip(fillBtn, S.awarenessFillOn, S.awarenessFillOn ? '🎨 Fill: ON' : '🎨 Manual');
+    setChip(aiEraseBtn, S.aiEraseOn, S.aiEraseOn ? '🧹 AI Erase' : '🧹 Stroke', '#f43f5e');
+    setChip(animBtn, S.glbAnimOn, S.glbAnimOn ? '🎬 Anim: ON' : '🎬 Paused');
+    setChip(voiceBtn, S.micOn, S.micOn ? '🎤 Mic: ON' : '🎤 Mic: OFF');
+
     const glbCnt = APP.generatingBrush?.getCount?.() || 0;
-    hudStatus.textContent = `${MODES.find((m) => m.id === S.mode)?.name} · ${activeColor().name} · GLBs:${glbCnt} · ${S.status.slice(0, 32)}`;
+    hudStatus.textContent = `${MODES.find((m) => m.id === S.mode)?.name} · ${activeColor().name} · GLBs:${glbCnt} · ${S.sceneScale.toFixed(2)}x · ${S.status.slice(0, 30)}`;
   }
 
   // ------------------------------------------------------------------ Desktop Input & Frame Loop
   const typing = (e) => { const t = e.target && e.target.tagName; return t === 'INPUT' || t === 'TEXTAREA' || (e.target && e.target.isContentEditable); };
-  on(window, 'keydown', (e) => { if (typing(e)) return; if (e.key === 'g' || e.key === 'G') S.keyG = true; if (e.key === '[') setBrushRadius(S.brushRadius - 0.004); if (e.key === ']') setBrushRadius(S.brushRadius + 0.004); });
+  on(window, 'keydown', (e) => { if (typing(e)) return; if (e.key === 'g' || e.key === 'G') S.keyG = true; if (e.key === '[') setBrushRadius(S.brushRadius - 0.002); if (e.key === ']') setBrushRadius(S.brushRadius + 0.002); });
   on(window, 'keyup', (e) => { if (e.key === 'g' || e.key === 'G') S.keyG = false; });
   on(window, 'blur', () => { S.keyG = false; S.mouse.down = false; });
   const dom = APP.renderer.domElement;
@@ -1298,7 +1609,12 @@
   const unsub = APP.onUpdate((dt) => {
     if (S.disposed) return;
     const safeDt = Math.min(dt || 0.016, 0.05), tm = performance.now() / 1000;
-    S.undo.forEach((r) => { if (r.holoMat) r.holoMat.uniforms.uTime.value = tm; if (r.magicVFX) r.magicVFX.step(safeDt, tm); if (S.glbAnimOn && r.mixer) r.mixer.update(safeDt); });
+    S.undo.forEach((r) => {
+      if (r.holoMat) r.holoMat.uniforms.uTime.value = tm;
+      if (r.magicVFX) r.magicVFX.step(safeDt, tm);
+      if (r.warpBubble) r.warpBubble.update(tm, 0.95, 1.0);
+      if (S.riggingOn && S.glbAnimOn && r.mixer) r.mixer.update(safeDt);
+    });
     APP.sculptVFX?.stepBursts?.(safeDt, tm);
     try { tickPanel(); } catch (e) { console.warn('[inst4] panel tick', e); }
     try { tickSculpt(); } catch (e) { console.warn('[inst4] sculpt tick', e); }
@@ -1310,7 +1626,8 @@
   });
 
   APP._inst4 = {
-    toggle: toggleSculpt, toggleGravity, toggleMic: toggleSculptMic, toggleGlbAnim, toggleAwarenessFill, toggleAIErase,
+    toggle: toggleSculpt, toggleGravity, toggleMic: toggleSculptMic, toggleGlbAnim,
+    toggleAwarenessFill, toggleAIErase, toggleTextured, toggleRigging,
     undo: undoLast, clear: clearAll, setMode, cycleMode, setHint, setNameMode, setBrushRadius, setColorIndex,
     refreshPhysics: (ent, root, pinned) => initRigidBody(ent, root, pinned),
     getRawGroup: () => S.rawGroup, getUndoStack: () => S.undo, state: S
@@ -1318,7 +1635,7 @@
 
   APP._inst4Cleanup = () => {
     S.disposed = true; stopSculptMic();
-    try { unsub && unsub(); } catch (_) {} try { unsubMods && unsubMods(); } catch (_) {}
+    try { unsub && unsub(); } catch (_) {} try { unsubMods && unsubMods(); } catch (_) {} try { unsubTex && unsubTex(); } catch (_) {}
     if (origExecuteCommand) APP.executeCommand = origExecuteCommand;
     if (origClearAllEntities) APP.clearAllEntities = origClearAllEntities; if (origClearAllAlias) APP.clearAll = origClearAllAlias;
     if (APP.bot && origBotHandle) { APP.bot.handleCommand = origBotHandle; APP.bot._inst4WrappedHandle = false; }
@@ -1337,7 +1654,7 @@
     try { APP.renderer.localClippingEnabled = !!S.prevLocal; } catch (_) {}
     if (APP._inst4 && APP._inst4.state === S) APP._inst4 = null;
   };
-  toast('Sculpt v14.5 ready — 6 Brushes + AI Erase!', 3000);
+  toast('Sculpt v15 ready — Reality-Warp VFX, Two-Trigger Scale & Working Erase!', 3000);
 })();
 @end
 
@@ -1355,6 +1672,22 @@
 @match: sculpt gravity | gravity shelf | hand floor | جاذبية النحت
 @code:
 (async function () { if (APP._inst4) APP._inst4.toggleGravity(); else APP.ui?.toast?.('Sculpt module not loaded yet', 2500); })();
+@end
+
+@ability: sculpt_rig_toggle
+@pin: Sculpt Rigging
+@desc: Toggle GLB skeletal rigging ON or OFF (bones remain hidden)
+@match: sculpt rigging | toggle rigging | glb rig | rig on | rig off
+@code:
+(async function () { if (APP._inst4) APP._inst4.toggleRigging(); else APP.ui?.toast?.('Sculpt module not loaded yet', 2500); })();
+@end
+
+@ability: sculpt_textured_toggle
+@pin: Edit Textured
+@desc: Toggle Editing Brush Textured mode ON (match drawn colors) or OFF (exact GLB)
+@match: edit textured | toggle textured | textured mode
+@code:
+(async function () { if (APP._inst4) APP._inst4.toggleTextured(); else APP.ui?.toast?.('Sculpt module not loaded yet', 2500); })();
 @end
 
 @ability: sculpt_glb_anim_toggle
@@ -1465,4 +1798,3 @@
 @code:
 (async function () { if (APP._inst4) APP._inst4.setNameMode(APP._inst4.state.nameMode === 'said' ? 'auto' : 'said'); })();
 @end
-
