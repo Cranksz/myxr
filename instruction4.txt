@@ -1,13 +1,13 @@
 # ======================================================================
-# instruction4.txt — AI-First 3D Spatial Sculpt-to-Realistic-Mesh v15
-#   Core Hub: VR/Desktop UI, 6 Brushes, Fine-Line Brush, Working Erase,
-#             Reality-Warp + Morph VFX, Two-Trigger Scene Scaling,
-#             Textured & Rigging Switches (bones hidden)
+# instruction4.txt — AI-First 3D Spatial Sculpt-to-Realistic-Mesh v15.1
+#   - Zero object-to-object pushing (exact placement preserved)
+#   - True Invisible-Bone Rig Posing when Rig: ON (Desktop + VR)
+#   - Fine-Line Brush, Working Erase, Morph VFX, Two-Trigger Scene Scale
 # ======================================================================
 
 @ability: sculpt_manifest_core
 @autorun
-@desc: Core 3D spatial drawing & brush hub with fine-line brush, fixed Erase Brush, Reality-Warp VFX, Two-Trigger scene scaling, Rigging & Textured switches.
+@desc: Core 3D spatial drawing & brush hub with zero object-pushing, interactive invisible-bone rig posing, fine-line brush, Erase Brush, VFX, and Two-Trigger scaling.
 @match: sculpt manifest | spatial drawing | draw in the air | 3d drawing
 @code:
 (async function () {
@@ -49,7 +49,7 @@
   const S = {
     sculptOn: false, mode: 'A', brushRadius: 0.010, colorIdx: 0, customColorPicked: false,
     gravityOn: false, micOn: false, glbAnimOn: true, awarenessFillOn: true, aiEraseOn: true,
-    texturedOn: initTextured, riggingOn: true,
+    texturedOn: initTextured, riggingOn: false,
     sceneScale: 1.0, scalingActive: false, scalePrevDist: 0, scaleWaitRelease: false,
     state: 0, strokes: [], erasePts: [], cur: new Map(), rawGroup: null,
     undo: [], active: null, busy: false, jobId: 0,
@@ -419,7 +419,6 @@
     S.strokes = []; S.cur.clear(); S.dirty = true;
   }
 
-  // Direct Built-In Raw Stroke Eraser (runs live alongside erasing_brush.txt so stroke erasing ALWAYS works!)
   function eraseRawStrokesDirect(worldPt, radius) {
     if (!worldPt || !S.strokes.length) return false;
     let changed = false;
@@ -477,7 +476,6 @@
       r.updateMatrixWorld(true);
     }
 
-    // Scale active raw strokes cleanly too
     for (const s of S.strokes) {
       for (let i = 0; i < s.pts.length; i++) {
         s.pts[i].sub(pivot).multiplyScalar(actualDs).add(pivot);
@@ -503,30 +501,75 @@
     setStatus(`Scene Scale: ${S.sceneScale.toFixed(2)}x`, 'ok');
   }
 
-  // ------------------------------------------------------------------ Rigging Helper (Bones NEVER Visible)
+  // ------------------------------------------------------------------ Interactive Invisible-Bone Rig Posing (Bones NEVER Visible)
+  function getEntityBones(root) {
+    const bones = [], seen = new Set();
+    root?.traverse?.((n) => {
+      if (n.isBone && !seen.has(n)) {
+        seen.add(n);
+        bones.push(n);
+      }
+      if (n.isSkinnedMesh) { n.frustumCulled = false; }
+    });
+    return bones;
+  }
+
+  function entityHasRig(ent) {
+    if (!ent?.group?.parent) return false;
+    let found = false;
+    ent.group.traverse((n) => { if (n.isSkinnedMesh && n.skeleton?.bones?.length) found = true; });
+    return found;
+  }
+
   function applyRiggingToRecord(rec, rigEnabled) {
     if (!rec?.root) return;
     let hasSkinned = false;
     rec.root.traverse((n) => {
       if (n.isSkinnedMesh) {
         hasSkinned = true;
-        n.frustumCulled = !rigEnabled;
-        if (!rigEnabled && n.skeleton) { try { n.skeleton.pose(); } catch (_) {} }
+        n.frustumCulled = false;
       }
-      // Explicitly ensure bones never get helper meshes or visibility flags
       if (n.isBone && n.children) {
         n.children.forEach((c) => { if (c.name && /skeletonhelper|bone_vis/i.test(c.name)) c.visible = false; });
       }
     });
     if (hasSkinned) rec.hasRig = true;
-    if (rec.actions) rec.actions.forEach((a) => { a.paused = !(rigEnabled && S.glbAnimOn); });
+    if (rec.actions) {
+      rec.actions.forEach((a) => { a.paused = rigEnabled || rec.userPosed || !S.glbAnimOn; });
+    }
+    if (rec.entity && hasSkinned) {
+      if (rigEnabled) {
+        if (rec.entity._origGrabbable === undefined) rec.entity._origGrabbable = rec.entity.grabbable !== false;
+        rec.entity.grabbable = false; // Allow bone posing instead of dragging whole body
+      } else if (rec.entity._origGrabbable !== undefined) {
+        rec.entity.grabbable = rec.entity._origGrabbable;
+      }
+    }
+  }
+
+  function syncRiggingStateAcrossEntities() {
+    for (const r of S.undo) applyRiggingToRecord(r, S.riggingOn);
+    for (const ent of APP.entities || []) {
+      if (!ent?.group?.parent || !entityHasRig(ent)) continue;
+      if (S.riggingOn) {
+        if (ent._origGrabbable === undefined) ent._origGrabbable = ent.grabbable !== false;
+        ent.grabbable = false;
+      } else if (ent._origGrabbable !== undefined) {
+        ent.grabbable = ent._origGrabbable;
+      }
+    }
   }
 
   function toggleRigging(force) {
     S.riggingOn = typeof force === 'boolean' ? force : !S.riggingOn;
-    for (const r of S.undo) applyRiggingToRecord(r, S.riggingOn);
+    if (!S.riggingOn) {
+      releaseRigPose('L'); releaseRigPose('R'); releaseRigPose('M');
+    }
+    syncRiggingStateAcrossEntities();
     S.dirty = true;
-    toast('🦴 Rigging: ' + (S.riggingOn ? 'ON (GLB rigs active, bones hidden)' : 'OFF (Static pose)'), 2000);
+    toast(S.riggingOn
+      ? '🦴 Rig Pose ON: Drag any limb/head to pose bones (bones hidden)'
+      : '🦴 Rig Pose OFF: Normal object grab/move', 2200);
   }
 
   function toggleTextured(force) {
@@ -538,7 +581,221 @@
     S.dirty = true;
   }
 
-  // ------------------------------------------------------------------ Workbench Floor & Physics
+  const rigPoses = { L: null, R: null, M: null };
+  const rigRC = new THREE.Raycaster();
+
+  function pickBoneFromHitOrPoint(root, hit, worldPt) {
+    root.updateMatrixWorld(true);
+    const bones = getEntityBones(root);
+    if (!bones.length) return null;
+
+    // 1. If we have an exact SkinnedMesh face hit, inspect skinIndex/skinWeight first!
+    if (hit?.object?.isSkinnedMesh && hit.face && hit.object.skeleton?.bones) {
+      const g = hit.object.geometry, si = g?.attributes?.skinIndex, sw = g?.attributes?.skinWeight;
+      const skBones = hit.object.skeleton.bones;
+      if (si && sw) {
+        const vi = hit.face.a;
+        let bestB = null, bestW = -1;
+        for (let k = 0; k < 4; k++) {
+          const w = sw.getComponent(vi, k), b = skBones[si.getComponent(vi, k)];
+          if (b && w > bestW && !/root|armature|scene/i.test(b.name)) { bestW = w; bestB = b; }
+        }
+        if (bestB) return bestB;
+      }
+    }
+
+    // 2. Fallback: closest deforming bone in world space (prefer non-root bones)
+    const bp = new V3();
+    let best = null, bestD = Infinity;
+    for (const b of bones) {
+      if (!b.parent?.isBone && bones.length > 2) continue;
+      if (/root|armature|scene/i.test(b.name) && bones.length > 2) continue;
+      b.getWorldPosition(bp);
+      const d = bp.distanceTo(worldPt);
+      if (d < bestD) { bestD = d; best = b; }
+    }
+    return best || bones[0];
+  }
+
+  function startRigPose(slotId, ent, hit, worldPt, initialQuat = null) {
+    if (!ent?.group || !entityHasRig(ent)) return false;
+    const bone = pickBoneFromHitOrPoint(ent.group, hit, worldPt);
+    if (!bone) return false;
+
+    const pBone = bone.parent?.isBone ? bone.parent : null;
+    const gpBone = (pBone?.parent?.isBone && !/root|armature|scene|hips|pelvis/i.test(pBone.parent.name)) ? pBone.parent : null;
+
+    const saved = [];
+    const saveBone = (b) => { if (b && !saved.some((s) => s.b === b)) saved.push({ b, q: b.quaternion.clone() }); };
+    saveBone(bone); saveBone(pBone); saveBone(gpBone);
+
+    const boneWorldPos = new V3();
+    bone.getWorldPosition(boneWorldPos);
+
+    // Pause animation on this record so custom pose persists
+    const rec = S.undo.find((r) => r.entity === ent || r.root === ent.group);
+    if (rec) { rec.userPosed = true; if (rec.actions) rec.actions.forEach((a) => { a.paused = true; }); }
+
+    rigPoses[slotId] = {
+      ent, bone, pBone, gpBone, saved,
+      anchorOff: worldPt.clone().sub(boneWorldPos),
+      lastTarget: boneWorldPos.clone(),
+      prevQuat: initialQuat ? initialQuat.clone() : null,
+      dist: hit?.distance || 1.0,
+      moved: false
+    };
+    setStatus(`Posing: ${bone.name}`, 'busy');
+    return true;
+  }
+
+  function aimBoneWorldToward(parentBone, childBone, targetWorldPos, blend = 1.0) {
+    if (!parentBone || !childBone) return;
+    parentBone.updateMatrixWorld(true);
+    const pPos = new V3(), cPos = new V3();
+    parentBone.getWorldPosition(pPos);
+    childBone.getWorldPosition(cPos);
+
+    const vOld = cPos.clone().sub(pPos);
+    const vNew = targetWorldPos.clone().sub(pPos);
+    if (vOld.lengthSq() < 1e-6 || vNew.lengthSq() < 1e-6) return;
+    vOld.normalize(); vNew.normalize();
+
+    const dot = clamp(vOld.dot(vNew), -1, 1);
+    if (dot < -0.98) return;
+
+    const qDeltaWorld = new THREE.Quaternion().setFromUnitVectors(vOld, vNew);
+    if (blend < 0.99) qDeltaWorld.slerp(new THREE.Quaternion(), 1 - blend);
+
+    const parentWorldQ = new THREE.Quaternion();
+    parentBone.getWorldQuaternion(parentWorldQ);
+    const desiredWorldQ = qDeltaWorld.multiply(parentWorldQ);
+
+    const gpWorldQ = new THREE.Quaternion();
+    if (parentBone.parent) parentBone.parent.getWorldQuaternion(gpWorldQ);
+    parentBone.quaternion.copy(gpWorldQ.invert().multiply(desiredWorldQ)).normalize();
+    parentBone.updateMatrixWorld(true);
+  }
+
+  function applyWorldDeltaQuatToBone(bone, qDeltaWorld) {
+    if (!bone || !qDeltaWorld) return;
+    bone.updateMatrixWorld(true);
+    const curW = new THREE.Quaternion(), parW = new THREE.Quaternion();
+    bone.getWorldQuaternion(curW);
+    if (bone.parent) bone.parent.getWorldQuaternion(parW);
+    const nextW = qDeltaWorld.clone().multiply(curW);
+    bone.quaternion.copy(parW.invert().multiply(nextW)).normalize();
+    bone.updateMatrixWorld(true);
+  }
+
+  function stepRigPose(slotId, worldPt, curQuat = null, mouseDeltaX = 0, mouseDeltaY = 0) {
+    const rp = rigPoses[slotId];
+    if (!rp || !rp.ent?.group?.parent) { rigPoses[slotId] = null; return; }
+
+    const desiredBonePos = worldPt.clone().sub(rp.anchorOff);
+    const { bone, pBone, gpBone } = rp;
+    bone.updateMatrixWorld(true);
+
+    if (pBone) {
+      const pPos = new V3(), bPos = new V3();
+      pBone.getWorldPosition(pPos); bone.getWorldPosition(bPos);
+      const segLen = bPos.distanceTo(pPos);
+
+      if (gpBone && segLen > 0.025) {
+        // 2-bone limb reach: aim grandparent (shoulder/hip) 45%, then parent (elbow/knee) 90%!
+        aimBoneWorldToward(gpBone, bone, desiredBonePos, 0.45);
+      }
+      if (segLen > 0.020) {
+        aimBoneWorldToward(pBone, bone, desiredBonePos, 0.88);
+      }
+    }
+
+    // Rotate the grabbed bone itself (VR wrist twist or Desktop direct bone turn/tilt)
+    if (curQuat && rp.prevQuat) {
+      const dq = curQuat.clone().multiply(rp.prevQuat.clone().invert());
+      applyWorldDeltaQuatToBone(bone, dq);
+      rp.prevQuat.copy(curQuat);
+    } else if (Math.abs(mouseDeltaX) + Math.abs(mouseDeltaY) > 0.1) {
+      const camRight = new V3(1, 0, 0).applyQuaternion(APP.camera.quaternion).normalize();
+      const camUp = new V3(0, 1, 0).applyQuaternion(APP.camera.quaternion).normalize();
+      const qYaw = new THREE.Quaternion().setFromAxisAngle(camUp, mouseDeltaX * 0.010);
+      const qPitch = new THREE.Quaternion().setFromAxisAngle(camRight, mouseDeltaY * 0.010);
+      const isShortHeadOrTip = !pBone || bone.getWorldPosition(new V3()).distanceTo(pBone.getWorldPosition(new V3())) < 0.05 || /head|hand|foot|neck/i.test(bone.name);
+      if (isShortHeadOrTip) applyWorldDeltaQuatToBone(bone, qYaw.multiply(qPitch));
+    }
+
+    rp.ent.group.traverse((m) => { if (m.isSkinnedMesh) { try { m.skeleton?.update?.(); } catch (_) {} } });
+    rp.moved = true;
+  }
+
+  function releaseRigPose(slotId) {
+    const rp = rigPoses[slotId];
+    if (!rp) return;
+    rigPoses[slotId] = null;
+    if (rp.moved) {
+      const snapshots = rp.saved.map((s) => ({ b: s.b, q: s.q.clone() }));
+      S.undo.push({
+        type: 'rig_pose',
+        label: `Pose ${rp.bone.name}`,
+        revertFn: () => {
+          snapshots.forEach((s) => { s.b.quaternion.copy(s.q); s.b.updateMatrixWorld(true); });
+          rp.ent.group?.traverse?.((m) => { if (m.isSkinnedMesh) { try { m.skeleton?.update?.(); } catch (_) {} } });
+        }
+      });
+      if (S.undo.length > 16) S.undo.shift();
+      setStatus(`Posed: ${rp.bone.name}`, 'ok');
+    } else {
+      setStatus('Ready', 'ok');
+    }
+  }
+
+  function tickVRRigPosing() {
+    if (!S.riggingOn || APP.xrMode === 'none' || S.scalingActive || S.state === 1) return;
+    const hands = [['L', APP.hands?.left], ['R', APP.hands?.right]];
+    const riggedRoots = [];
+    for (const ent of APP.entities || []) {
+      if (entityHasRig(ent)) riggedRoots.push(ent);
+    }
+    if (!riggedRoots.length) return;
+
+    for (const [side, slot] of hands) {
+      const h = readHand(slot, side);
+      if (!h) { if (rigPoses[side]) releaseRigPose(side); continue; }
+      const wantPose = (h.grip || h.rawTrig) && !uiHoveredSides.has(side);
+
+      if (rigPoses[side]) {
+        if (!wantPose) { releaseRigPose(side); continue; }
+        const targetPt = h.tip || slot.pos;
+        if (targetPt) stepRigPose(side, targetPt, slot.quat);
+        continue;
+      }
+
+      if (!wantPose) continue;
+      // Find closest rigged model hit via ray or hand proximity
+      let hitEnt = null, bestHit = null, hitPt = h.tip ? h.tip.clone() : slot.pos.clone();
+      if (slot.rayOrigin && slot.rayDir) {
+        rigRC.set(slot.rayOrigin, slot.rayDir);
+        const hits = rigRC.intersectObjects(riggedRoots.map((e) => e.group), true);
+        if (hits.length && hits[0].distance < 2.2) {
+          bestHit = hits[0];
+          hitPt = hits[0].point.clone();
+          let cur = hits[0].object;
+          while (cur && !cur.userData?.entity) cur = cur.parent;
+          hitEnt = cur?.userData?.entity || null;
+        }
+      }
+      if (!hitEnt && h.tip) {
+        let bestD = 0.28;
+        for (const ent of riggedRoots) {
+          const b = new THREE.Box3().setFromObject(ent.group);
+          const d = b.distanceToPoint(h.tip);
+          if (d < bestD) { bestD = d; hitEnt = ent; hitPt = h.tip.clone(); }
+        }
+      }
+      if (hitEnt) startRigPose(side, hitEnt, bestHit, hitPt, slot.quat);
+    }
+  }
+
+  // ------------------------------------------------------------------ Workbench Floor & Floor-Only Physics (NO Object Pushing!)
   let workFloor = null;
   function ensureWorkFloor() {
     if (workFloor) return workFloor;
@@ -559,7 +816,7 @@
   function toggleGravity(force) {
     S.gravityOn = typeof force === 'boolean' ? force : !S.gravityOn;
     if (S.gravityOn) { placeWorkFloorAtHandHeight(); for (const ent of rigidBodies) { if (ent.rb) ent.rb.sleeping = false; if (ent.physics) ent.physics.gravity = true; } toast('Rigid-Body Gravity ON + Workbench Shelf', 2200); }
-    else { if (workFloor) workFloor.visible = false; for (const ent of rigidBodies) { if (ent.physics) ent.physics.gravity = false; } toast('Zero-G Inertia Physics ON', 1600); }
+    else { if (workFloor) workFloor.visible = false; for (const ent of rigidBodies) { if (ent.physics) ent.physics.gravity = false; } toast('Zero-G Placement Mode ON', 1600); }
     S.dirty = true;
   }
 
@@ -589,11 +846,14 @@
     for (const e of APP.entities || []) { if (!e || !e.group?.parent || e.category !== 'world_fx') continue; if (/water|ocean|sea|pool|river|lake|fluid/i.test(e.name || '')) { tmpOtherBox.setFromObject(e.group); if (!tmpOtherBox.isEmpty() && px >= tmpOtherBox.min.x && px <= tmpOtherBox.max.x && pz >= tmpOtherBox.min.z && pz <= tmpOtherBox.max.z) waterY = Math.max(waterY ?? -99, tmpOtherBox.max.y); } }
     return waterY;
   }
+  // Floor / Shelf / Water physics ONLY — all object-to-object pushing logic removed so models stay in exact positions!
   function stepRigidBodies(dt) {
-    if (APP.chronos?.frozen || S.scalingActive) return; const safeDt = Math.min(0.025, Math.max(0.004, dt || 0.016));
+    if (APP.chronos?.frozen || S.scalingActive) return;
+    const safeDt = Math.min(0.025, Math.max(0.004, dt || 0.016));
     for (let i = rigidBodies.length - 1; i >= 0; i--) {
       const ent = rigidBodies[i]; if (!ent || !ent.group?.parent) { rigidBodies.splice(i, 1); continue; }
-      ent.grabbable = true; const rb = ent.rb; if (!rb) continue;
+      if (!S.riggingOn || !entityHasRig(ent)) ent.grabbable = true;
+      const rb = ent.rb; if (!rb) continue;
       if (ent.isHeld || rb.handGrabbed) {
         rb.sleeping = false; rb.sleepTimer = 0; rb.pinnedToParent = false;
         const instVel = tmpVpt.subVectors(ent.group.position, rb.lastPos).divideScalar(safeDt); if (instVel.lengthSq() < 256) rb.vel.lerp(instVel, 0.5); rb.lastPos.copy(ent.group.position);
@@ -625,28 +885,7 @@
         if (hitCount === 1 && applyGravity) rb.angVel.addScaledVector(new V3().crossVectors(tmpR, new V3(0, 9.81 * rb.mass * safeDt * 0.35, 0)), rb.invInertia); else { rb.vel.x *= 0.82; rb.vel.z *= 0.82; rb.angVel.multiplyScalar(0.76); }
         if (applyGravity && rb.vel.lengthSq() < 0.015 && rb.angVel.lengthSq() < 0.08 && waterY === null) { rb.sleepTimer += safeDt; if (rb.sleepTimer > 0.22) { rb.vel.set(0, 0, 0); rb.angVel.set(0, 0, 0); rb.sleeping = true; } } else rb.sleepTimer = 0;
       } else rb.sleepTimer = 0;
-      ent.group.updateMatrixWorld(true);
-      for (const other of APP.entities || []) {
-        if (!other || other === ent || other.rb || !other.group?.parent || other.isPen || other.category === 'world_fx' || other.category === 'portal' || other.category === 'board' || other.group === S.rawGroup || other.group.name === 'sculpt_raw_strokes') continue;
-        tmpOtherBox.setFromObject(other.group); if (tmpOtherBox.isEmpty()) continue; let bestPen = 0; const bestN = new V3();
-        for (let k = 0; k < rb.supportPts.length; k++) { tmpSupportPt.copy(rb.supportPts[k]).applyMatrix4(ent.group.matrixWorld); if (tmpOtherBox.containsPoint(tmpSupportPt)) { const dx0 = tmpSupportPt.x - tmpOtherBox.min.x, dx1 = tmpOtherBox.max.x - tmpSupportPt.x, dy0 = tmpSupportPt.y - tmpOtherBox.min.y, dy1 = tmpOtherBox.max.y - tmpSupportPt.y, dz0 = tmpSupportPt.z - tmpOtherBox.min.z, dz1 = tmpOtherBox.max.z - tmpSupportPt.z, m = Math.min(dx0, dx1, dy0, dy1, dz0, dz1); if (m > bestPen) { bestPen = m + 0.001; if (m === dy1) bestN.set(0, 1, 0); else if (m === dy0) bestN.set(0, -1, 0); else if (m === dx0) bestN.set(-1, 0, 0); else if (m === dx1) bestN.set(1, 0, 0); else if (m === dz0) bestN.set(0, 0, -1); else bestN.set(0, 0, 1); } } }
-        if (bestPen > 0) { ent.group.position.addScaledVector(bestN, bestPen); const vn = rb.vel.dot(bestN); if (vn < 0) { rb.vel.addScaledVector(bestN, -(1 + (vn < -0.45 ? rb.bounce : 0.0)) * vn); if (bestN.y > 0.65) { rb.vel.x *= 0.82; rb.vel.z *= 0.82; rb.angVel.multiplyScalar(0.8); } } }
-      }
       rb.prevMinY = minWorldY; rb.lastPos.copy(ent.group.position); if (ent.physics?.vel) { ent.physics.vel.copy(rb.vel); rb.lastSyncedVel.copy(rb.vel); }
-    }
-    for (let i = 0; i < rigidBodies.length; i++) {
-      const a = rigidBodies[i]; if (!a.rb || a.rb.pinnedToParent) continue;
-      for (let j = i + 1; j < rigidBodies.length; j++) {
-        const b = rigidBodies[j]; if (!b.rb || b.rb.pinnedToParent || (a.rb.sleeping && b.rb.sleeping) || ((a.isHeld || a.rb.handGrabbed) && (b.isHeld || b.rb.handGrabbed))) continue;
-        const delta = tmpR.subVectors(b.group.position, a.group.position), minDist = (a.rb.radius + b.rb.radius) * 0.68, dSq = delta.lengthSq();
-        if (dSq > 1e-6 && dSq < minDist * minDist) {
-          const d = Math.sqrt(dSq), n = delta.divideScalar(d), pen = minDist - d; a.rb.sleeping = false; b.rb.sleeping = false;
-          const aStatic = a.isHeld || a.rb.handGrabbed, bStatic = b.isHeld || b.rb.handGrabbed;
-          if (!aStatic && !bStatic) { a.group.position.addScaledVector(n, -pen * 0.5); b.group.position.addScaledVector(n, pen * 0.5); } else if (!aStatic) a.group.position.addScaledVector(n, -pen); else if (!bStatic) b.group.position.addScaledVector(n, pen);
-          const relV = tmpVpt.subVectors(b.rb.vel, a.rb.vel), vn = relV.dot(n);
-          if (vn < 0) { const jImp = -(1 + 0.30) * vn / ((aStatic ? 0 : a.rb.invMass) + (bStatic ? 0 : b.rb.invMass) || 1); if (!aStatic) { a.rb.vel.addScaledVector(n, -jImp * a.rb.invMass); a.rb.angVel.add(new V3(n.z, 0, -n.x).multiplyScalar(jImp * 0.25)); } if (!bStatic) { b.rb.vel.addScaledVector(n, jImp * b.rb.invMass); b.rb.angVel.add(new V3(-n.z, 0, n.x).multiplyScalar(jImp * 0.25)); } }
-        }
-      }
     }
   }
 
@@ -670,7 +909,7 @@
       const pinchDist = thumbTip.distanceTo(idxTip); hg.pinching = hg.pinching ? (pinchDist < 0.044) : (pinchDist < 0.024);
       const pinchMid = new V3().lerpVectors(thumbTip, idxTip, 0.5), handQuat = slot.quat ? slot.quat.clone() : new THREE.Quaternion();
       if (hg.ent) {
-        if (!hg.ent.group?.parent || isDrawingNow || !hg.pinching) { releaseProceduralHandGrab(side); continue; }
+        if (!hg.ent.group?.parent || isDrawingNow || !hg.pinching || (S.riggingOn && entityHasRig(hg.ent))) { releaseProceduralHandGrab(side); continue; }
         hg.ent.group.position.lerp(hg.offPos.clone().applyQuaternion(handQuat).add(pinchMid), 0.88); hg.ent.group.quaternion.slerp(handQuat.clone().multiply(hg.offQuat), 0.88);
         hg.vel.lerp(hg.ent.group.position.clone().sub(hg.prevPos).divideScalar(safeDt), 0.45); hg.prevPos.copy(hg.ent.group.position);
         const qDelta = hg.ent.group.quaternion.clone().multiply(hg.prevQuat.clone().invert()), angAxis = new V3(qDelta.x, qDelta.y, qDelta.z), angLen = angAxis.length();
@@ -678,7 +917,10 @@
       }
       if (isDrawingNow || !hg.pinching || nowMs < hg.cooldownUntil) continue;
       let bestEnt = null, bestDist = Infinity;
-      for (const ent of rigidBodies) { if (!ent.group?.parent || !ent.rb || ent.rb.handGrabbed || ent.isHeld) continue; const q = queryEntitySurface(ent, pinchMid, 0.06); if (q && q.near && q.dist < bestDist) { bestDist = q.dist; bestEnt = ent; } }
+      for (const ent of rigidBodies) {
+        if (!ent.group?.parent || !ent.rb || ent.rb.handGrabbed || ent.isHeld || (S.riggingOn && entityHasRig(ent))) continue;
+        const q = queryEntitySurface(ent, pinchMid, 0.06); if (q && q.near && q.dist < bestDist) { bestDist = q.dist; bestEnt = ent; }
+      }
       if (bestEnt) { hg.ent = bestEnt; bestEnt.rb.handGrabbed = true; bestEnt.rb.sleeping = false; bestEnt.rb.pinnedToParent = false; const invQ = handQuat.clone().invert(); hg.offPos.copy(bestEnt.group.position).sub(pinchMid).applyQuaternion(invQ); hg.offQuat.copy(invQ).multiply(bestEnt.group.quaternion); hg.prevPos.copy(bestEnt.group.position); hg.prevQuat.copy(bestEnt.group.quaternion); hg.vel.set(0, 0, 0); hg.angVel.set(0, 0, 0); }
     }
   }
@@ -693,6 +935,7 @@
         onUpdate(dt) { if (ent.isHeld && ent._prevGrabPos) { const safeDt = Math.max(0.004, Math.min(0.05, dt || 0.016)); ent._throwVel.lerp(ent.group.position.clone().sub(ent._prevGrabPos).divideScalar(safeDt), 0.45); ent._prevGrabPos.copy(ent.group.position); const qd = ent.group.quaternion.clone().multiply(ent._prevGrabQuat.clone().invert()), ax = new V3(qd.x, qd.y, qd.z), al = ax.length(); if (al > 1e-5) ent._throwAngVel.lerp(ax.divideScalar(al).multiplyScalar((2 * Math.atan2(al, qd.w)) / safeDt), 0.35); ent._prevGrabQuat.copy(ent.group.quaternion); } }
       });
       initRigidBody(ent, root, !!snapMeta?.wearable); APP.emit?.('entity:created', ent);
+      if (S.riggingOn && entityHasRig(ent)) { ent._origGrabbable = true; ent.grabbable = false; }
     } catch (_) {}
     if (rec) { rec.root = root; rec.entity = ent; rec.label = label; }
     return ent;
@@ -701,7 +944,7 @@
   function setupRecordAnimations(rec, root) {
     if (!rec.animations || !rec.animations.length) return;
     const mixer = new THREE.AnimationMixer(root);
-    const actions = rec.animations.map((clip) => { const act = mixer.clipAction(clip); act.play(); act.paused = !(S.glbAnimOn && S.riggingOn); return act; });
+    const actions = rec.animations.map((clip) => { const act = mixer.clipAction(clip); act.play(); act.paused = S.riggingOn || !S.glbAnimOn; return act; });
     rec.mixer = mixer; rec.actions = actions;
   }
 
@@ -757,7 +1000,6 @@
             refreshPhysics: (ent, root) => initRigidBody(ent, root, false)
           });
         }
-        // Fallback: if erasing_brush missed or wasn't loaded, handle touched models or raw strokes cleanly!
         if ((!res || !res.ok) && erasePts.length) {
           const eraseR = Math.max(0.035, S.brushRadius * 2.4);
           let hitRec = null;
@@ -842,8 +1084,8 @@
         const editRes = await APP.editingBrush.editClosestFromStrokes({
           strokes, group, rec, yawQ, hint, activeColor: activeColor(), customColorPicked: S.customColorPicked,
           alive, onStatus: setStatus,
-          refreshPhysics: (ent, root) => initRigidBody(ent, root, false),
-          registerPartEntity: (partHolder, partLabel) => registerSculptedEntity(null, partHolder, partLabel, { wearable: false })
+          refreshPhysics: (ent, root) => initRigidBody(ent, root, true),
+          registerPartEntity: (partHolder, partLabel) => registerSculptedEntity(null, partHolder, partLabel, { wearable: true })
         });
         if (!alive()) return;
         group.visible = false; APP.sculptVFX?.cleanHolo?.(rec);
@@ -960,7 +1202,7 @@
   function undoLast() {
     endAllStrokes();
     const rec = S.undo.pop(); if (!rec) { toast('Nothing to undo'); return; }
-    if (rec.type === 'paint' || rec.type === 'erase_raw' || rec.type === 'erase_model') {
+    if (rec.type === 'paint' || rec.type === 'erase_raw' || rec.type === 'erase_model' || rec.type === 'rig_pose') {
       removeManifestedRecord(rec); S.busy = false; S.active = null; S.state = 0; S.dirty = true;
       setStatus('Undid: ' + (rec.label || rec.type), 'ok'); toast('Undid: ' + (rec.label || rec.type), 1600); return;
     }
@@ -998,10 +1240,11 @@
       S.jobId++; pend.forEach((p) => { try { p.rej(new Error('cleared')); } catch (_) {} }); pend.clear();
       try { endAllStrokes(); } catch (_) {} S.cur.clear(); if (S.active) { S.active.cancelled = true; S.active = null; }
       S.busy = false; S.state = 0; S.keyG = false; S.mouse.down = false; S.paintSessionActive = false; S.erasePts = [];
+      releaseRigPose('L'); releaseRigPose('R'); releaseRigPose('M');
       releaseProceduralHandGrab('L'); releaseProceduralHandGrab('R');
       while (S.undo.length) {
         const rec = S.undo.pop();
-        if (['paint', 'edit', 'erase_raw', 'erase_model'].includes(rec.type)) { try { rec.revertFn?.(); } catch (_) {} }
+        if (['paint', 'edit', 'erase_raw', 'erase_model', 'rig_pose'].includes(rec.type)) { try { rec.revertFn?.(); } catch (_) {} }
         else removeManifestedRecord(rec);
         try { if (rec.group) { if (rec.group.parent) rec.group.parent.remove(rec.group); disposeDeep(rec.group); } } catch (_) {}
       }
@@ -1142,7 +1385,7 @@
         async (args) => { if (!S.sculptOn) return { ok: false, error: 'Sculpt Mode is OFF.' }; const lbl = String(args?.label || '').trim(); if (!lbl) return { ok: false }; if (args?.mode && MODES.some((m) => m.id === String(args.mode).toUpperCase())) setMode(String(args.mode).toUpperCase()); const h = setHint(lbl, true); return { ok: true, label: h?.label || lbl, mode: S.mode }; }
       );
       APP.bot.registerTool(
-        { name: 'sculpt_control', description: 'Control 3D Sculpt ON/OFF, brushes (A, GEN, EDIT, COLOR, ERASE, C), Gravity, Textured, Rigging, Awareness Fill, AI Erase, GLB Anim, undo, clear.', parameters: { type: 'object', properties: { action: { type: 'string' }, mode: { type: 'string' } }, required: ['action'] } },
+        { name: 'sculpt_control', description: 'Control 3D Sculpt ON/OFF, brushes (A, GEN, EDIT, COLOR, ERASE, C), Gravity, Textured, Rigging pose mode, Awareness Fill, AI Erase, GLB Anim, undo, clear.', parameters: { type: 'object', properties: { action: { type: 'string' }, mode: { type: 'string' } }, required: ['action'] } },
         async (args) => {
           const act = String(args?.action || '').toLowerCase();
           if (act === 'on') toggleSculpt(true); else if (act === 'off') toggleSculpt(false); else if (act === 'toggle') toggleSculpt();
@@ -1217,10 +1460,8 @@
       endAllStrokes(); S.cursors.forEach((c) => (c.visible = false)); if (!S.busy) S.state = 0; return;
     }
 
-    // Check Two-Trigger Scene Scale Gesture (Both triggers / pinches ON simultaneously -> disable drawing & scale sculpt scene!)
     const bothTriggersOn = !!(lh && rh && lh.rawTrig && rh.rawTrig && lh.tip && rh.tip && !uiHoveredSides.has('L') && !uiHoveredSides.has('R'));
     if (bothTriggersOn) {
-      // Cancel/drop any accidental short stroke started in the last few frames
       for (const [id, st] of Array.from(S.cur.entries())) {
         if (st.pts.length <= 4) {
           S.cur.delete(id);
@@ -1249,15 +1490,9 @@
       return;
     }
 
-    if (S.scalingActive) {
-      S.scalingActive = false;
-      finishSceneScale();
-    }
+    if (S.scalingActive) { S.scalingActive = false; finishSceneScale(); }
     if (S.scaleWaitRelease) {
-      if ((lh && lh.rawTrig) || (rh && rh.rawTrig)) {
-        S.cursors.forEach((c) => (c.visible = false));
-        return;
-      }
+      if ((lh && lh.rawTrig) || (rh && rh.rawTrig)) { S.cursors.forEach((c) => (c.visible = false)); return; }
       S.scaleWaitRelease = false;
     }
 
@@ -1352,7 +1587,10 @@
   }
   function toggleGlbAnim(force) {
     S.glbAnimOn = typeof force === 'boolean' ? force : !S.glbAnimOn;
-    for (const r of S.undo) if (r.actions) r.actions.forEach((a) => { a.paused = !(S.glbAnimOn && S.riggingOn); });
+    for (const r of S.undo) {
+      if (S.glbAnimOn) r.userPosed = false;
+      if (r.actions) r.actions.forEach((a) => { a.paused = S.riggingOn || !S.glbAnimOn; });
+    }
     S.dirty = true; toast('🎬 GLB Animations: ' + (S.glbAnimOn ? 'ON' : 'OFF'), 1800);
   }
   function toggleAwarenessFill(force) { S.awarenessFillOn = typeof force === 'boolean' ? force : !S.awarenessFillOn; S.dirty = true; toast('🎨 AI Awareness Fill: ' + (S.awarenessFillOn ? 'ON' : 'OFF (Manual)'), 1800); }
@@ -1453,16 +1691,18 @@
     c.fillText(`State: ${S.scalingActive ? 'Scaling' : ['Idle', 'Brushing', 'Processing…'][S.state]}  ·  GLBs: ${glbCnt}  ·  Scale: ${S.sceneScale.toFixed(2)}x  ·  Mem: ${memCnt}`, 46, 548);
     c.fillStyle = S.busy ? '#fde047' : '#4ade80'; c.fillText(S.status.slice(0, 62), 46, 600);
     c.fillStyle = '#94a3b8'; c.font = '20px sans-serif';
-    c.fillText({
-      A: 'AI Mode: Improvises 3D geometry using sculpt_training + AI intelligence',
-      GEN: 'Gen Brush: Spawns upright rational GLB aligned to your drawing',
-      EDIT: 'Edit Brush: Spawns closest GLB/part onto model (Textured ON matches drawn colors)',
-      COLOR: 'Color Brush: Paints 3D surface + AI Awareness Fill',
-      ERASE: 'Erase Brush: Erases 3D strokes & models (Trigger or Grip+Trigger)',
-      C: 'Dynamic Mode: Physics-reactive animated creations'
-    }[S.mode] || '', 46, 654);
+    c.fillText(S.riggingOn
+      ? 'Rig Pose ON: Grab/drag any limb or head on a rigged GLB to adjust bones (bones hidden)'
+      : ({
+          A: 'AI Mode: Improvises 3D geometry using sculpt_training + AI intelligence',
+          GEN: 'Gen Brush: Spawns upright rational GLB aligned to your drawing',
+          EDIT: 'Edit Brush: Spawns closest GLB/part onto model (Textured ON matches drawn colors)',
+          COLOR: 'Color Brush: Paints 3D surface + AI Awareness Fill',
+          ERASE: 'Erase Brush: Erases 3D strokes & models (Trigger or Grip+Trigger)',
+          C: 'Dynamic Mode: Physics-reactive animated creations'
+        }[S.mode] || ''), 46, 654);
     c.fillStyle = '#64748b';
-    c.fillText('Both Triggers/Pinches: Move apart/together to Scale Scene · Rigging hides bones', 46, 700);
+    c.fillText('Both Triggers/Pinches: Move apart/together to Scale Scene · Rig ON: Pose Bones', 46, 700);
     P.tex.needsUpdate = true;
   }
 
@@ -1517,7 +1757,7 @@
   const hudHdr = document.createElement('div');
   hudHdr.style.cssText = 'display:flex;align-items:center;justify-content:space-between;margin-bottom:6px;padding-bottom:6px;border-bottom:1px solid rgba(56,189,248,0.18);';
   const hudTitle = document.createElement('span');
-  hudTitle.innerHTML = '<b style="color:#67e8f9;letter-spacing:0.6px;">✦ SCULPT STUDIO</b> <span style="opacity:.65;font-size:10.5px;">v15</span>';
+  hudTitle.innerHTML = '<b style="color:#67e8f9;letter-spacing:0.6px;">✦ SCULPT STUDIO</b> <span style="opacity:.65;font-size:10.5px;">v15.1</span>';
   const hudColBtn = document.createElement('button');
   hudColBtn.textContent = '—';
   hudColBtn.style.cssText = 'padding:2px 9px;border-radius:8px;border:1px solid #2b4c63;background:#102232;color:#93c5fd;cursor:pointer;font-weight:700;';
@@ -1553,7 +1793,7 @@
   const togRow = document.createElement('div'); togRow.style.cssText = 'display:flex;gap:4px;margin-top:6px;flex-wrap:wrap;';
   const mkTog = (txt, fn) => { const b = document.createElement('button'); b.textContent = txt; b.style.cssText = 'flex:1;min-width:64px;padding:5px 6px;border-radius:9px;border:1px solid #2b4c63;background:#122434;color:#e0f2fe;cursor:pointer;font-weight:600;white-space:nowrap;font-size:10.5px;'; b.addEventListener('click', fn); return b; };
   const texBtn = mkTog('🖼 Tex: OFF', () => toggleTextured());
-  const rigBtn = mkTog('🦴 Rig: ON', () => toggleRigging());
+  const rigBtn = mkTog('🦴 Rig: OFF', () => toggleRigging());
   const fillBtn = mkTog('🎨 Fill: ON', () => toggleAwarenessFill());
   const aiEraseBtn = mkTog('🧹 AI Erase', () => toggleAIErase());
   const animBtn = mkTog('🎬 Anim: ON', () => toggleGlbAnim());
@@ -1567,7 +1807,7 @@
   voiceRow.appendChild(hudIn); hudBody.appendChild(voiceRow);
 
   const hudStatus = document.createElement('div'); hudStatus.style.cssText = 'margin-top:6px;color:#7dd3fc;font-size:11px;font-weight:600;'; hudBody.appendChild(hudStatus);
-  const hudHint = document.createElement('div'); hudHint.style.cssText = 'color:#64748b;font-size:10.5px;margin-top:2px;'; hudHint.textContent = 'Hold G + drag to draw/edit/erase · VR: Both Triggers scale scene'; hudBody.appendChild(hudHint);
+  const hudHint = document.createElement('div'); hudHint.style.cssText = 'color:#64748b;font-size:10.5px;margin-top:2px;'; hudHint.textContent = 'Hold G+drag: Draw/Edit · Rig ON: drag limbs to pose · VR: 2 triggers scale'; hudBody.appendChild(hudHint);
   document.body.appendChild(hud);
 
   function refreshHud() {
@@ -1594,15 +1834,53 @@
     hudStatus.textContent = `${MODES.find((m) => m.id === S.mode)?.name} · ${activeColor().name} · GLBs:${glbCnt} · ${S.sceneScale.toFixed(2)}x · ${S.status.slice(0, 30)}`;
   }
 
-  // ------------------------------------------------------------------ Desktop Input & Frame Loop
+  // ------------------------------------------------------------------ Desktop Input (Draw + Rig Pose Drag) & Frame Loop
   const typing = (e) => { const t = e.target && e.target.tagName; return t === 'INPUT' || t === 'TEXTAREA' || (e.target && e.target.isContentEditable); };
   on(window, 'keydown', (e) => { if (typing(e)) return; if (e.key === 'g' || e.key === 'G') S.keyG = true; if (e.key === '[') setBrushRadius(S.brushRadius - 0.002); if (e.key === ']') setBrushRadius(S.brushRadius + 0.002); });
   on(window, 'keyup', (e) => { if (e.key === 'g' || e.key === 'G') S.keyG = false; });
-  on(window, 'blur', () => { S.keyG = false; S.mouse.down = false; });
+  on(window, 'blur', () => { S.keyG = false; S.mouse.down = false; releaseRigPose('M'); });
+
   const dom = APP.renderer.domElement;
-  on(dom, 'pointerdown', (e) => { S.mouse.x = e.clientX; S.mouse.y = e.clientY; if (S.keyG && S.sculptOn) { S.mouse.down = true; e.stopImmediatePropagation(); e.preventDefault(); } }, { capture: true });
-  on(window, 'pointermove', (e) => { S.mouse.x = e.clientX; S.mouse.y = e.clientY; });
-  on(window, 'pointerup', () => { S.mouse.down = false; });
+  let lastRigMX = 0, lastRigMY = 0;
+
+  on(dom, 'pointerdown', (e) => {
+    S.mouse.x = e.clientX; S.mouse.y = e.clientY;
+    if (S.keyG && S.sculptOn) { S.mouse.down = true; e.stopImmediatePropagation(); e.preventDefault(); return; }
+    if (S.riggingOn && APP.xrMode === 'none' && e.button === 0) {
+      const mr = mouseRay();
+      const riggedEnts = (APP.entities || []).filter((ent) => entityHasRig(ent));
+      if (riggedEnts.length) {
+        rigRC.set(mr.origin, mr.dir);
+        const hits = rigRC.intersectObjects(riggedEnts.map((ent) => ent.group), true);
+        if (hits.length && hits[0].distance < 8.0) {
+          let cur = hits[0].object;
+          while (cur && !cur.userData?.entity) cur = cur.parent;
+          const hitEnt = cur?.userData?.entity;
+          if (hitEnt && startRigPose('M', hitEnt, hits[0], hits[0].point, null)) {
+            lastRigMX = e.clientX; lastRigMY = e.clientY;
+            e.stopImmediatePropagation(); e.preventDefault();
+          }
+        }
+      }
+    }
+  }, { capture: true });
+
+  on(window, 'pointermove', (e) => {
+    const dx = e.clientX - lastRigMX, dy = e.clientY - lastRigMY;
+    lastRigMX = e.clientX; lastRigMY = e.clientY;
+    S.mouse.x = e.clientX; S.mouse.y = e.clientY;
+    if (rigPoses.M && APP.xrMode === 'none') {
+      const mr = mouseRay();
+      const pt = mr.origin.clone().addScaledVector(mr.dir, rigPoses.M.dist);
+      stepRigPose('M', pt, null, dx, dy);
+    }
+  });
+
+  on(window, 'pointerup', () => {
+    S.mouse.down = false;
+    if (rigPoses.M) releaseRigPose('M');
+  });
+
   on(dom, 'wheel', (e) => { if (S.keyG && S.sculptOn) { S.mouse.depth = clamp(S.mouse.depth * (e.deltaY > 0 ? 1.06 : 0.94), 0.25, 3); e.preventDefault(); e.stopImmediatePropagation(); } }, { capture: true, passive: false });
 
   buildPanel(); newRawGroup(); S.prevLocal = APP.renderer.localClippingEnabled; APP.renderer.localClippingEnabled = true; drawPanel(); refreshHud();
@@ -1612,12 +1890,12 @@
     S.undo.forEach((r) => {
       if (r.holoMat) r.holoMat.uniforms.uTime.value = tm;
       if (r.magicVFX) r.magicVFX.step(safeDt, tm);
-      if (r.warpBubble) r.warpBubble.update(tm, 0.95, 1.0);
-      if (S.riggingOn && S.glbAnimOn && r.mixer) r.mixer.update(safeDt);
+      if (!S.riggingOn && !r.userPosed && S.glbAnimOn && r.mixer) r.mixer.update(safeDt);
     });
     APP.sculptVFX?.stepBursts?.(safeDt, tm);
     try { tickPanel(); } catch (e) { console.warn('[inst4] panel tick', e); }
     try { tickSculpt(); } catch (e) { console.warn('[inst4] sculpt tick', e); }
+    try { tickVRRigPosing(); } catch (e) { console.warn('[inst4] rig pose', e); }
     try { stepRigidBodies(safeDt); } catch (e) { console.warn('[inst4] physics', e); }
     try { tickProceduralHandGrab(safeDt); } catch (e) { console.warn('[inst4] hand grab', e); }
     const now = performance.now();
@@ -1640,6 +1918,7 @@
     if (origClearAllEntities) APP.clearAllEntities = origClearAllEntities; if (origClearAllAlias) APP.clearAll = origClearAllAlias;
     if (APP.bot && origBotHandle) { APP.bot.handleCommand = origBotHandle; APP.bot._inst4WrappedHandle = false; }
     if (APP.bot && origSendLiveText) { APP.bot.sendLiveText = origSendLiveText; APP.bot._inst4WrappedLive = false; }
+    releaseRigPose('L'); releaseRigPose('R'); releaseRigPose('M');
     releaseProceduralHandGrab('L'); releaseProceduralHandGrab('R');
     listeners.forEach((fn) => { try { fn(); } catch (_) {} });
     try { if (worker) worker.terminate(); } catch (_) {} pend.forEach((p) => p.rej(new Error('disposed'))); pend.clear(); worker = null;
@@ -1654,7 +1933,7 @@
     try { APP.renderer.localClippingEnabled = !!S.prevLocal; } catch (_) {}
     if (APP._inst4 && APP._inst4.state === S) APP._inst4 = null;
   };
-  toast('Sculpt v15 ready — Reality-Warp VFX, Two-Trigger Scale & Working Erase!', 3000);
+  toast('Sculpt v15.1 ready — Zero-Push Placement & Rig Posing!', 3000);
 })();
 @end
 
@@ -1676,8 +1955,8 @@
 
 @ability: sculpt_rig_toggle
 @pin: Sculpt Rigging
-@desc: Toggle GLB skeletal rigging ON or OFF (bones remain hidden)
-@match: sculpt rigging | toggle rigging | glb rig | rig on | rig off
+@desc: Toggle invisible-bone Rig Pose Mode ON or OFF for posing rigged GLBs
+@match: sculpt rigging | toggle rigging | glb rig | rig on | rig off | pose mode
 @code:
 (async function () { if (APP._inst4) APP._inst4.toggleRigging(); else APP.ui?.toast?.('Sculpt module not loaded yet', 2500); })();
 @end
@@ -1716,7 +1995,7 @@
 
 @ability: sculpt_undo
 @pin: Sculpt Undo
-@desc: Undo last sculpt, edit, color paint, or erase
+@desc: Undo last sculpt, edit, rig pose, color paint, or erase
 @match: undo sculpt | undo drawing | restore strokes
 @code:
 (async function () { if (APP._inst4) APP._inst4.undo(); else APP.ui?.toast?.('Sculpt module not loaded yet', 2500); })();
