@@ -1,15 +1,15 @@
 # ======================================================================
-# generating_brush.txt — GLB Matching & Aligned Spawning Brush (v2)
-#   - Scans ALL folders inside assets/glb/ (objects, characters,
-#     animals, scenes, food, etc.) + assets/ + APP.importedGLBs
-#   - Handles public & private GitHub repos + any default branch
-#   - Never locks into an empty boot cache (auto-retries until indexed)
-#   - Catalog-aware AI + CamelCase/synonym matching + PCA alignment
+# generating_brush.txt — Intelligent GLB Catalog & Aligned Spawn Brush
+#   - Scans ALL folders in assets/glb/ (animals, art, characters,
+#     food, objects, scenes, etc.) + localStorage rate-limit backup
+#   - Uses sclupt_training.txt + 10-slice silhouette + color zones
+#     + AI semantic catalog reranker to pick the CLOSEST real GLB
+#   - SkinnedMesh-safe cloning + PCA/bend tight-bounds alignment
 # ======================================================================
 
 @ability: sculpt_generating_brush_core
 @autorun
-@desc: Generating Brush: analyzes 3D drawing, matches GLBs in assets/glb/<any-folder>/, aligns via PCA + bend, and morphs into scene.
+@desc: Generating Brush: analyzes drawing details & colors using sclupt_training.txt, picks the closest GLB from assets/glb/*, aligns & morphs it.
 @match: generating brush core | glb generating brush
 @code:
 (function () {
@@ -26,35 +26,12 @@
     .replace(/[^a-z0-9]+/g, ' ')
     .trim();
 
+  const GLB_INDEX_CACHE_KEY = 'APP_CACHE_GLB_INDEX_V2';
   const COMMON_SUBFOLDERS = [
-    'objects', 'characters', 'animals', 'scenes', 'food', 'fruits',
+    'animals', 'art', 'characters', 'food', 'objects', 'scenes',
     'vehicles', 'weapons', 'furniture', 'nature', 'plants', 'tools',
-    'clothes', 'accessories', 'props', 'buildings', 'electronics', 'other'
+    'clothes', 'accessories', 'props', 'buildings', 'other'
   ];
-
-  const SYNONYMS = {
-    guy: ['guy', 'man', 'male', 'boy', 'dude', 'human', 'person', 'character'],
-    man: ['man', 'guy', 'male', 'boy', 'human', 'person'],
-    girl: ['girl', 'woman', 'female', 'lady', 'character', 'person'],
-    woman: ['woman', 'girl', 'female', 'lady', 'person'],
-    person: ['person', 'human', 'character', 'man', 'woman', 'guy', 'girl'],
-    car: ['car', 'sedan', 'sports car', 'coupe', 'vehicle', 'auto', 'suv'],
-    dog: ['dog', 'puppy', 'hound', 'canine', 'pet'],
-    cat: ['cat', 'kitten', 'feline', 'kitty'],
-    cup: ['cup', 'mug', 'coffee mug', 'teacup', 'glass'],
-    mug: ['mug', 'cup', 'coffee mug'],
-    hat: ['hat', 'cap', 'fedora', 'beanie', 'cowboy hat', 'helmet'],
-    glasses: ['glasses', 'sunglasses', 'eyewear', 'goggles', 'spectacles'],
-    sword: ['sword', 'blade', 'katana', 'dagger'],
-    knife: ['knife', 'dagger', 'blade', 'cleaver', 'kitchen knife'],
-    banana: ['banana', 'plantain', 'fruit'],
-    apple: ['apple', 'fruit'],
-    chair: ['chair', 'armchair', 'seat', 'stool'],
-    table: ['table', 'desk', 'coffee table'],
-    house: ['house', 'cabin', 'cottage', 'home', 'building'],
-    tree: ['tree', 'oak', 'pine', 'palm'],
-    airplane: ['airplane', 'plane', 'jet', 'aircraft']
-  };
 
   let glbEntries = [];
   let glbIndexPromise = null;
@@ -73,7 +50,6 @@
         pat: String(raw.pat || raw.token || raw.auth || '').trim()
       };
     }
-    // Check common localStorage repo keys if APP.repo isn't populated yet
     try {
       for (const k of ['APP_REPO', 'nxr_repo', 'github_repo', 'repo']) {
         const s = localStorage.getItem(k);
@@ -101,6 +77,10 @@
     return 'other';
   }
 
+  function encodePath(p) {
+    return String(p || '').split('/').map((seg) => encodeURIComponent(seg)).join('/');
+  }
+
   function addEntry(map, name, pathStr, url, repoMeta) {
     const clean = normName(name);
     if (!clean) return;
@@ -117,10 +97,6 @@
         repoMeta: repoMeta || null
       });
     }
-  }
-
-  function encodePath(p) {
-    return String(p || '').split('/').map((seg) => encodeURIComponent(seg)).join('/');
   }
 
   async function resolveDefaultBranch(r, headers) {
@@ -153,9 +129,7 @@
           subDirs.push(it.path);
         }
       }
-      if (subDirs.length) {
-        await Promise.all(subDirs.map((sd) => scanContentsDir(r, branch, sd, headers, map, depth + 1)));
-      }
+      if (subDirs.length) await Promise.all(subDirs.map((sd) => scanContentsDir(r, branch, sd, headers, map, depth + 1)));
       return true;
     } catch (_) {
       return false;
@@ -167,7 +141,6 @@
     const repoSig = r ? `${r.owner}/${r.name}:${r.branch}:${!!r.pat}` : 'norepo';
     const now = Date.now();
 
-    // Never keep a stale empty cache! Re-scan automatically if 0 GLBs were found or repo changed.
     if (!force && glbIndexPromise && glbEntries.length > 0 && repoSig === lastRepoSig && (now - lastScanAt) < 120000) {
       return glbIndexPromise;
     }
@@ -178,21 +151,17 @@
     glbIndexPromise = (async () => {
       const map = new Map();
 
-      // 1. Collect from core app's importedGLBs
       try { if (APP.importedGLBs && APP.importedGLBs.size === 0) await APP.scanRepoAssets?.(); } catch (_) {}
       APP.importedGLBs && APP.importedGLBs.forEach((v, k) => {
         const fname = v.name || k;
         if (/\.(glb|gltf)$/i.test(fname) || v.url) addEntry(map, fname, v.path || v.url, v.url, r);
       });
 
-      // 2. Scan GitHub Repository (Recursive Git Tree + Contents API across ALL assets/glb/* subfolders!)
       if (r && r.owner && r.name) {
         const headers = r.pat ? { Authorization: 'Bearer ' + r.pat } : {};
         let branch = await resolveDefaultBranch(r, headers);
-
-        // Try recursive Contents scan starting at assets/glb first for private repos (gives signed download_url!)
-        // OR use Git Trees API for 1-shot discovery of ALL nested subfolders!
         let treeOk = false;
+
         for (const brTry of [...new Set([branch, 'main', 'master'])]) {
           try {
             const tr = await fetch(`https://api.github.com/repos/${r.owner}/${r.name}/git/trees/${encodeURIComponent(brTry)}?recursive=1`, { headers });
@@ -201,12 +170,12 @@
               if (Array.isArray(j.tree)) {
                 treeOk = true;
                 branch = brTry;
-                const glbItems = j.tree.filter((it) => it.type === 'blob' && /\.(glb|gltf)$/i.test(it.path));
-                for (const it of glbItems) {
-                  const fname = it.path.split('/').pop();
-                  // Note: For private repos, loadGLB will fetch via API with PAT; for public repos raw URL works everywhere.
-                  const rawUrl = `https://raw.githubusercontent.com/${r.owner}/${r.name}/${encodeURIComponent(branch)}/${encodePath(it.path)}`;
-                  addEntry(map, fname, it.path, rawUrl, { ...r, branch });
+                for (const it of j.tree) {
+                  if (it.type === 'blob' && /\.(glb|gltf)$/i.test(it.path)) {
+                    const fname = it.path.split('/').pop();
+                    const rawUrl = `https://raw.githubusercontent.com/${r.owner}/${r.name}/${encodeURIComponent(branch)}/${encodePath(it.path)}`;
+                    addEntry(map, fname, it.path, rawUrl, { ...r, branch });
+                  }
                 }
                 break;
               }
@@ -214,14 +183,28 @@
           } catch (_) {}
         }
 
-        // Also run recursive Contents API if tree failed, was truncated, or repo is private (so download_url tokens are fresh)
         if (!treeOk || map.size === 0 || r.pat) {
           const okGlb = await scanContentsDir(r, branch, 'assets/glb', headers, map, 0);
           if (!okGlb) await scanContentsDir(r, branch, 'assets', headers, map, 0);
         }
       }
 
-      glbEntries = Array.from(map.values());
+      if (map.size > 0) {
+        glbEntries = Array.from(map.values());
+        try {
+          localStorage.setItem(GLB_INDEX_CACHE_KEY, JSON.stringify({ repoSig, ts: now, entries: glbEntries.map((e) => ({ name: e.name, path: e.path, url: e.url, category: e.category })) }));
+        } catch (_) {}
+      } else {
+        // Fallback to cached catalog if GitHub API was temporarily rate-limited
+        try {
+          const cached = JSON.parse(localStorage.getItem(GLB_INDEX_CACHE_KEY) || 'null');
+          if (cached && Array.isArray(cached.entries) && cached.entries.length) {
+            for (const c of cached.entries) addEntry(map, c.name, c.path, c.url, r);
+          }
+        } catch (_) {}
+        glbEntries = Array.from(map.values());
+      }
+
       console.log(`[generating_brush] Indexed ${glbEntries.length} GLBs`, glbEntries.map((e) => e.path));
       if (APP._inst4?.state) APP._inst4.state.dirty = true;
       return glbEntries;
@@ -230,7 +213,6 @@
     return glbIndexPromise;
   }
 
-  // Trigger initial scan + re-scan when repo/modules load
   collectGLBs();
   const unsubRepo = APP.on?.('modules:loaded', () => { if (glbEntries.length === 0) collectGLBs(true); });
   const unsubAssets = APP.on?.('assets:loaded', () => collectGLBs(true));
@@ -243,8 +225,21 @@
       byCat[e.category].push(e.name.replace(/\.(glb|gltf)$/i, ''));
     }
     return Object.entries(byCat)
-      .map(([cat, arr]) => `${cat}: [${arr.slice(0, 32).join(', ')}]`)
+      .map(([cat, arr]) => `${cat}: [${arr.join(', ')}]`)
       .join(' | ');
+  }
+
+  function editDistance(a, b) {
+    const m = a.length, n = b.length;
+    if (!m) return n; if (!n) return m;
+    const dp = Array.from({ length: m + 1 }, (_, i) => [i]);
+    for (let j = 1; j <= n; j++) dp[0][j] = j;
+    for (let i = 1; i <= m; i++) {
+      for (let j = 1; j <= n; j++) {
+        dp[i][j] = Math.min(dp[i - 1][j] + 1, dp[i][j - 1] + 1, dp[i - 1][j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+      }
+    }
+    return dp[m][n];
   }
 
   function expandKeywords(keywords) {
@@ -256,55 +251,88 @@
       k.split(' ').forEach((w) => {
         if (!w) return;
         out.add(w);
-        if (SYNONYMS[w]) SYNONYMS[w].forEach((s) => out.add(s));
+        if (w.length > 3 && w.endsWith('s') && !w.endsWith('ss')) out.add(w.slice(0, -1));
       });
-      if (SYNONYMS[k]) SYNONYMS[k].forEach((s) => out.add(s));
     }
     return Array.from(out);
   }
 
-  async function findGLB(keywords, preferredMatch = '', categoryHint = '') {
-    let list = await collectGLBs();
-    if (!list.length) list = await collectGLBs(true);
-
-    const expanded = expandKeywords(keywords);
+  function matchLocalCatalog(list, keywords, preferredMatch = '', categoryHint = '') {
     const prefNorm = normName(preferredMatch);
-
     if (prefNorm) {
       const exactPref = list.find((e) => e.cleanName === prefNorm || normName(e.name) === prefNorm);
       if (exactPref) return exactPref;
+      // Fuzzy match if AI returned slight variation of catalog filename
+      let bestFuzzy = null, bestRatio = 0;
+      for (const e of list) {
+        if (e.cleanName.includes(prefNorm) || prefNorm.includes(e.cleanName)) return e;
+        const d = editDistance(e.cleanName, prefNorm);
+        const sim = 1 - d / Math.max(e.cleanName.length, prefNorm.length, 1);
+        if (sim > 0.72 && sim > bestRatio) { bestRatio = sim; bestFuzzy = e; }
+      }
+      if (bestFuzzy) return bestFuzzy;
     }
 
+    const expanded = expandKeywords(keywords);
     let best = null, bestScore = 0;
     for (const entry of list) {
       let score = 0;
       if (categoryHint && entry.category === categoryHint) score += 2.0;
       for (let idx = 0; idx < expanded.length; idx++) {
         const kw = expanded[idx];
-        const primaryBoost = idx < (keywords?.length || 1) ? 2.0 : 1.0;
-        if (entry.cleanName === kw) score += 14 * primaryBoost;
-        else if (entry.tokens.includes(kw)) score += 8 * primaryBoost;
-        else if (kw.length > 2 && (entry.cleanName.includes(kw) || kw.includes(entry.cleanName))) score += 4 * primaryBoost;
+        const boost = idx < (keywords?.length || 1) ? 2.0 : 1.0;
+        if (entry.cleanName === kw) score += 14 * boost;
+        else if (entry.tokens.includes(kw)) score += 8 * boost;
+        else if (kw.length > 2 && (entry.cleanName.includes(kw) || kw.includes(entry.cleanName))) score += 4.5 * boost;
       }
       if (score > bestScore) { bestScore = score; best = entry; }
     }
-    if (best && bestScore >= 4) return best;
+    return (best && bestScore >= 4.5) ? best : null;
+  }
 
-    // Static relative file probe fallback across ALL common folders + assets/glb/ root
-    for (const kw of expanded.slice(0, 5)) {
-      const slug = kw.replace(/\s+/g, '');
-      const slugDash = kw.replace(/\s+/g, '_');
-      const names = [...new Set([slug, slugDash])];
-      for (const nameTry of names) {
+  async function pickClosestCatalogWithAI(list, spec, colorProf, snap) {
+    const aiMod = APP.sculptAIMode;
+    if (!aiMod || !list.length) return null;
+    const catalog = getCatalogSummary();
+    const training = aiMod.getTrainingContext ? aiMod.getTrainingContext() : '';
+    const sys = [
+      'You match a 3D drawing to the SINGLE CLOSEST existing GLB file in the repository.',
+      'Do NOT invent missing filenames (like person_in_jeans.glb); pick the closest actual file from the catalog.',
+      training ? `Training Rules & Memory (from sclupt_training.txt):\n${training}` : '',
+      'Reply ONLY with 1 compact JSON object: {"match":"exact_glb_name_without_ext_or_none","reason":"short reason"}'
+    ].filter(Boolean).join('\n');
+    const usr = [
+      `Drawing analysis: label="${spec.label}", details="${spec.details || ''}", colors="${colorProf?.summary || ''}"`,
+      `Available GLB Catalog: ${catalog}`
+    ].join('\n');
+
+    try {
+      const raw = await aiMod.callAI(sys, usr, snap);
+      const parsed = aiMod.extractJSON(raw);
+      const m = String(parsed?.match || '').trim();
+      if (!m || m.toLowerCase() === 'none') return null;
+      return matchLocalCatalog(list, [m], m, '');
+    } catch (_) {
+      return null;
+    }
+  }
+
+  async function findGLB(keywords, preferredMatch = '', categoryHint = '') {
+    let list = await collectGLBs();
+    if (!list.length) list = await collectGLBs(true);
+
+    const hit = matchLocalCatalog(list, keywords, preferredMatch, categoryHint);
+    if (hit) return hit;
+
+    // Relative static file probe fallback
+    const expanded = expandKeywords(keywords);
+    for (const kw of expanded.slice(0, 4)) {
+      const slug = kw.replace(/\s+/g, ''), slugDash = kw.replace(/\s+/g, '_');
+      for (const nameTry of [...new Set([slug, slugDash])]) {
         const probeUrls = [`./assets/glb/${nameTry}.glb`, `./assets/${nameTry}.glb`];
-        for (const cat of COMMON_SUBFOLDERS) {
-          probeUrls.push(`./assets/glb/${cat}/${nameTry}.glb`, `./assets/glb/${cat}/${nameTry}.gltf`);
-        }
+        for (const cat of COMMON_SUBFOLDERS) probeUrls.push(`./assets/glb/${cat}/${nameTry}.glb`, `./assets/glb/${cat}/${nameTry}.gltf`);
         for (const url of probeUrls) {
-          try {
-            const res = await fetch(url, { method: 'HEAD' });
-            if (res.ok) return { name: nameTry + '.glb', cleanName: kw, category: detectCategory(url), path: url, url };
-          } catch (_) {}
+          try { const res = await fetch(url, { method: 'HEAD' }); if (res.ok) return { name: nameTry + '.glb', cleanName: kw, category: detectCategory(url), path: url, url }; } catch (_) {}
         }
       }
     }
@@ -331,26 +359,20 @@
 
   async function fetchGLBAsBlobIfNeeded(entryOrUrl) {
     const entry = typeof entryOrUrl === 'string' ? { url: entryOrUrl } : entryOrUrl;
-    const url = entry.url;
-    // Try direct loader first unless private repo PAT requires authenticated GitHub API fetch
-    if (!entry.repoMeta?.pat) return url;
-
+    if (!entry.repoMeta?.pat) return entry.url;
     const r = entry.repoMeta;
     if (entry.path && !entry.path.startsWith('http')) {
       try {
         const apiUrl = `https://api.github.com/repos/${r.owner}/${r.name}/contents/${encodePath(entry.path)}?ref=${encodeURIComponent(r.branch || 'main')}`;
-        const res = await fetch(apiUrl, {
-          headers: { Authorization: 'Bearer ' + r.pat, Accept: 'application/vnd.github.raw' }
-        });
+        const res = await fetch(apiUrl, { headers: { Authorization: 'Bearer ' + r.pat, Accept: 'application/vnd.github.raw' } });
         if (res.ok) {
-          const blob = await res.blob();
-          const bUrl = URL.createObjectURL(blob);
+          const bUrl = URL.createObjectURL(await res.blob());
           createdBlobUrls.push(bUrl);
           return bUrl;
         }
       } catch (_) {}
     }
-    return url;
+    return entry.url;
   }
 
   function loadGLB(entryOrUrl) {
@@ -363,8 +385,7 @@
             resolvedUrl,
             (g) => res({ scene: g.scene || g.scenes[0], animations: g.animations || [] }),
             undefined,
-            async (err) => {
-              // Secondary fallback: try relative path ./<path> if remote raw URL failed
+            (err) => {
               const entry = typeof entryOrUrl === 'object' ? entryOrUrl : null;
               if (entry?.path && !entry.path.startsWith('./') && !entry.path.startsWith('http')) {
                 APP.gltfLoader.load('./' + entry.path, (g2) => res({ scene: g2.scene || g2.scenes[0], animations: g2.animations || [] }), undefined, () => rej(err));
@@ -380,6 +401,7 @@
   // ------------------------------------------------------------------ Tight Bounds + PCA + Bend Alignment
   function computeTightMeshBounds(rootObj) {
     rootObj.updateMatrixWorld(true);
+    rootObj.traverse((m) => { if (m.isSkinnedMesh) m.skeleton?.update?.(); });
     const box = new THREE.Box3(), vTmp = new V3();
     rootObj.traverse((m) => {
       if (!m.isMesh || !m.geometry?.attributes?.position) return;
@@ -388,7 +410,7 @@
         if (m.isSkinnedMesh && typeof m.getVertexPosition === 'function') m.getVertexPosition(i, vTmp);
         else vTmp.fromBufferAttribute(pos, i);
         vTmp.applyMatrix4(m.matrixWorld);
-        box.expandByPoint(vTmp);
+        if (Number.isFinite(vTmp.x) && Number.isFinite(vTmp.y) && Number.isFinite(vTmp.z)) box.expandByPoint(vTmp);
       }
     });
     if (box.isEmpty()) box.setFromObject(rootObj);
@@ -414,6 +436,7 @@
 
   function computeMeshPCA(rootObj) {
     rootObj.updateMatrixWorld(true);
+    rootObj.traverse((m) => { if (m.isSkinnedMesh) m.skeleton?.update?.(); });
     const pts = [], vTmp = new V3();
     rootObj.traverse((m) => {
       if (!m.isMesh || !m.geometry?.attributes?.position) return;
@@ -422,7 +445,7 @@
         if (m.isSkinnedMesh && typeof m.getVertexPosition === 'function') m.getVertexPosition(i, vTmp);
         else vTmp.fromBufferAttribute(pos, i);
         vTmp.applyMatrix4(m.matrixWorld);
-        pts.push(vTmp.x, vTmp.y, vTmp.z);
+        if (Number.isFinite(vTmp.x) && Number.isFinite(vTmp.y) && Number.isFinite(vTmp.z)) pts.push(vTmp.x, vTmp.y, vTmp.z);
       }
     });
     const n = pts.length / 3;
@@ -533,31 +556,34 @@
   async function manifestFromDrawing({ strokes, base, hint, snap, nearby, colorProf, customColorPicked, activeColor, alive, onStatus }) {
     const aiMod = APP.sculptAIMode;
     if (!aiMod) throw new Error('ai_mode.txt not loaded');
-    await collectGLBs(glbEntries.length === 0);
+    const list = await collectGLBs(glbEntries.length === 0);
 
     const fallbackHex = activeColor?.hex || '#b89c72';
     let spec = hint ? aiMod.specFromHint(hint, colorProf, customColorPicked, fallbackHex) : null;
 
     if (!spec) {
-      onStatus && onStatus('Matching drawing to GLB catalog…', 'busy');
+      onStatus && onStatus('Analyzing details + colors + GLB catalog…', 'busy');
       spec = await aiMod.recognizeFast(snap, base, strokes, nearby, colorProf, {
         catalogHint: getCatalogSummary(),
+        forceCatalogPick: list.length > 0,
         customColorPicked, fallbackHex
       });
       if (!alive()) return null;
       aiMod.trainShapeSignature(spec, base, strokes, colorProf, nearby?.[0]);
     }
 
-    toast(`Matched: "${spec.label}"`, 1600);
-    onStatus && onStatus(`Finding GLB for "${spec.label}"…`, 'busy');
+    toast(`Recognized: "${spec.label}"`, 1600);
+    onStatus && onStatus(`Matching GLB for "${spec.label}"…`, 'busy');
 
-    const catHint = /\b(guy|man|girl|woman|boy|person|human|robot|character)\b/i.test(spec.label) ? 'characters'
-      : /\b(dog|cat|horse|bird|fish|dragon|lion|bear)\b/i.test(spec.label) ? 'animals'
-      : /\b(banana|apple|orange|pizza|burger|cake|bread|food|fruit)\b/i.test(spec.label) ? 'food'
-      : /\b(house|room|forest|city|scene|park)\b/i.test(spec.label) ? 'scenes' : 'objects';
-
-    const hit = await findGLB(spec.keywords.concat([spec.label]), spec.catalogMatch, catHint);
+    let hit = await findGLB(spec.keywords.concat([spec.label]), spec.catalogMatch, spec.category || '');
     if (!alive()) return null;
+
+    // Semantic catalog reranker fallback: if local token scoring missed, ask AI to pick the closest actual file!
+    if (!hit && list.length > 0) {
+      onStatus && onStatus('Finding closest GLB match…', 'busy');
+      hit = await pickClosestCatalogWithAI(list, spec, colorProf, snap);
+      if (!alive()) return null;
+    }
 
     if (hit) {
       try {
@@ -569,12 +595,13 @@
         spec.label = spec.label || normName(hit.name);
         return { holder, spec, animations: loaded.animations || [], glbHit: hit };
       } catch (e) {
-        console.warn('[generating_brush] GLB load failed:', e);
+        console.warn('[generating_brush] GLB load failed:', hit.path, e);
+        toast(`GLB load error (${hit.name}): ${e?.message || e}`, 3000);
       }
     }
 
     const r = inferRepoInfo();
-    const diag = !r ? 'No GitHub repo info found' : `${glbEntries.length} GLBs indexed`;
+    const diag = !r ? 'No GitHub repo info' : `${glbEntries.length} GLBs indexed`;
     toast(`No GLB match for "${spec.label}" (${diag}) — AI fallback`, 2800);
     return null;
   }

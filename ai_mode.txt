@@ -1,13 +1,16 @@
 # ======================================================================
-# ai_mode.txt — Pure AI 4-View + Color + Relation Sculpting Engine
+# ai_mode.txt — Pure AI 4-View + Color + Relation Sculpting Engine (v2)
 #   - NO GLB spawning! 100% AI analysis, PBR shaders & procedural 3D
-#   - Shared 4-view renderers (for drawings, edit context & color fill)
-#   - Shared callAI, learning.txt memory, PBR textures & scene relations
+#   - Reads & writes ALL training rules & memory to sculpt_training.txt
+#     (also supports sclupt_training.txt filename automatically)
+#   - Extracts 10-slice silhouette profile + head/torso/limb ratios +
+#     spatial color zones for accurate character/animal/object detection
+#   - Shared 4-view renderers, callAI, PBR textures & scene relations
 # ======================================================================
 
 @ability: sculpt_ai_mode_core
 @autorun
-@desc: Pure AI 3D recognition & photorealistic multi-part sculpting (no GLB), 4-view renderers, PBR textures, learning cache, and scene relation snapping.
+@desc: Pure AI 3D recognition & photorealistic sculpting (no GLB), 10-slice/color-zone geometry analysis, 4-view renderers, and sculpt_training.txt memory.
 @match: sculpt ai mode | ai mode core
 @code:
 (function () {
@@ -23,22 +26,51 @@
   const toast = (m, ms = 2400) => { try { APP.ui?.toast?.(m, ms); } catch (_) {} };
   const withTimeout = (p, ms, msg) => new Promise((res, rej) => { const t = setTimeout(() => rej(new Error(msg)), ms); p.then((v) => { clearTimeout(t); res(v); }, (e) => { clearTimeout(t); rej(e); }); });
 
-  // ------------------------------------------------------------------ Learning Memory & Training Cache
-  const LEARN_CACHE_KEY = 'APP_CACHE_learning.txt';
+  // ------------------------------------------------------------------ Training Memory (sculpt_training.txt / sclupt_training.txt)
+  const TRAIN_FILES = ['sculpt_training.txt', 'sclupt_training.txt'];
   const BLUEPRINT_KEY = 'APP_CACHE_SCULPT_BLUEPRINTS_V14';
   const learnedSigs = [];
   const blueprintCache = new Map();
 
-  function getRawLearningText() {
-    try { return (APP.modules && APP.modules['learning.txt']) || localStorage.getItem(LEARN_CACHE_KEY) || '# NexusXR AI Memory\n'; }
-    catch (_) { return ''; }
+  function activeTrainFilename() {
+    for (const fn of TRAIN_FILES) if (APP.modules?.[fn]) return fn;
+    return 'sculpt_training.txt';
   }
-  function saveRawLearningText(txt) {
+
+  function getRawTrainingText() {
     try {
-      const clipped = String(txt || '').slice(-28000);
-      if (APP.modules) APP.modules['learning.txt'] = clipped;
-      localStorage.setItem(LEARN_CACHE_KEY, clipped);
+      for (const fn of TRAIN_FILES) {
+        if (APP.modules?.[fn]) return APP.modules[fn];
+      }
+      for (const fn of TRAIN_FILES) {
+        const ls = localStorage.getItem('APP_CACHE_' + fn);
+        if (ls) return ls;
+      }
+      if (APP.modules?.['learning.txt']) return APP.modules['learning.txt'];
+      return localStorage.getItem('APP_CACHE_learning.txt') || '';
+    } catch (_) { return ''; }
+  }
+
+  function saveRawTrainingText(txt) {
+    try {
+      const clipped = String(txt || '').slice(-32000);
+      const fn = activeTrainFilename();
+      if (APP.modules) APP.modules[fn] = clipped;
+      localStorage.setItem('APP_CACHE_' + fn, clipped);
     } catch (_) {}
+  }
+
+  function getTrainingContext() {
+    try {
+      const raw = getRawTrainingText();
+      if (!raw) return '';
+      const nonSigLines = raw.split(/\r?\n/).filter((l) => l && !l.startsWith('[SHAPE_SIG]'));
+      // Keep static training rules at top + recent learned entries at bottom
+      if (nonSigLines.length <= 60) return nonSigLines.join('\n').slice(0, 3200);
+      const head = nonSigLines.slice(0, 34).join('\n');
+      const tail = nonSigLines.slice(-24).join('\n');
+      return (head + '\n...\n' + tail).slice(0, 3200);
+    } catch (_) { return ''; }
   }
 
   function extractColorProfile(strokes, base, yawQ, fallbackColor) {
@@ -122,9 +154,9 @@
     ];
   }
 
-  function hydrateLearningIndex() {
+  function hydrateTraining() {
     learnedSigs.length = 0;
-    const raw = getRawLearningText();
+    const raw = getRawTrainingText();
     for (const ln of raw.split(/\r?\n/)) {
       if (!ln.startsWith('[SHAPE_SIG]')) continue;
       try { const j = JSON.parse(ln.slice(11).trim()); if (j && j.label && Array.isArray(j.vec)) learnedSigs.push(j); } catch (_) {}
@@ -137,29 +169,21 @@
       }
     } catch (_) {}
   }
-  hydrateLearningIndex();
-
-  function getLearningNotes(aspect, sym, colorSummary, relationKey) {
-    try {
-      if (APP.learning?.getRelevantContext) return APP.learning.getRelevantContext({ aspect, sym, colorSummary, relationKey });
-      const lines = getRawLearningText().split(/\r?\n/).filter((l) => l && !l.startsWith('[SHAPE_SIG]'));
-      return lines.slice(-22).join('\n').slice(-1400);
-    } catch (_) { return ''; }
-  }
+  hydrateTraining();
 
   function recordLesson(type, text) {
     try {
-      if (APP.learning?.record) { APP.learning.record(type, text); return; }
-      let cur = getRawLearningText();
+      if (APP.learning?.record) APP.learning.record(type, text);
+      let cur = getRawTrainingText();
       const entry = `[${type}] ${text}`;
-      if (!cur.includes(text)) saveRawLearningText(cur.trim() + '\n' + entry + '\n');
+      if (!cur.includes(text)) saveRawTrainingText(cur.trim() + '\n' + entry + '\n');
     } catch (_) {}
   }
 
   function persistLearnedSigs() {
-    const nonSig = getRawLearningText().split(/\r?\n/).filter((l) => l && !l.startsWith('[SHAPE_SIG]'));
+    const nonSig = getRawTrainingText().split(/\r?\n/).filter((l) => l && !l.startsWith('[SHAPE_SIG]'));
     const sigLines = learnedSigs.map((s) => '[SHAPE_SIG] ' + JSON.stringify(s));
-    saveRawLearningText(nonSig.concat(sigLines).join('\n') + '\n');
+    saveRawTrainingText(nonSig.concat(sigLines).join('\n') + '\n');
   }
 
   function trainShapeSignature(spec, base, strokes, colorProf, relationInfo) {
@@ -172,6 +196,7 @@
       material: spec.material || 'organic',
       c1: '#' + spec.c1.getHexString(), c2: '#' + spec.c2.getHexString(),
       keywords: spec.keywords || [spec.label.toLowerCase()],
+      catalogMatch: spec.catalogMatch || '',
       vec, cVec, colName: colorProf?.dominant?.name || '', relKey, hits: 1, verified: !!spec.verified
     };
     const existing = learnedSigs.find((s) =>
@@ -183,13 +208,14 @@
       if (Array.isArray(existing.cVec)) { for (let i = 0; i < 3; i++) existing.cVec[i] = +(existing.cVec[i] * 0.65 + cVec[i] * 0.35).toFixed(3); }
       else existing.cVec = cVec;
       existing.hits = (existing.hits || 1) + 1;
+      if (spec.catalogMatch) existing.catalogMatch = spec.catalogMatch;
       if (spec.verified) existing.verified = true;
       persistLearnedSigs();
     } else {
       learnedSigs.push(entry);
       if (learnedSigs.length > 96) learnedSigs.shift();
-      let cur = getRawLearningText();
-      saveRawLearningText(cur.trim() + '\n[SHAPE_SIG] ' + JSON.stringify(entry) + '\n');
+      let cur = getRawTrainingText();
+      saveRawTrainingText(cur.trim() + '\n[SHAPE_SIG] ' + JSON.stringify(entry) + '\n');
     }
   }
 
@@ -219,7 +245,9 @@
         label: best.label, rawVoice: '', material: best.material || 'organic',
         c1: new THREE.Color(customColorPicked ? (fallbackHex || '#b89c72') : (best.c1 || '#b89c72')),
         c2: new THREE.Color(best.c2 || '#4d3d2b'),
-        keywords: best.keywords || [best.label], fromMemory: true
+        keywords: best.keywords || [best.label],
+        catalogMatch: best.catalogMatch || '',
+        fromMemory: true
       };
     }
     return null;
@@ -250,7 +278,7 @@
     }
     const sig = learnedSigs.find((s) => s.label === key);
     if (sig) { sig.verified = true; sig.hits = (sig.hits || 1) + 1; persistLearnedSigs(); }
-    recordLesson('TRAIN_VERIFIED', `Confirmed realistic "${rec.label}" (${rec.material || 'pbr'})`);
+    recordLesson('TRAIN_VERIFIED', `Confirmed "${rec.label}" (${rec.material || 'pbr'})`);
   }
 
   function penalizeLearnedLabel(label) {
@@ -262,7 +290,7 @@
     persistLearnedSigs();
   }
 
-  // ------------------------------------------------------------------ 4-View Colored Renderers (Drawing + Existing Object Context)
+  // ------------------------------------------------------------------ 4-View Colored Renderers
   function render3Views(out, strokes, yawQ, fallbackColor) {
     const PW = 128, cv = document.createElement('canvas'); cv.width = PW * 4; cv.height = PW;
     const c = cv.getContext('2d'), Pp = out.positions, I = out.indices, nT = I.length / 3, nV = Pp.length / 3;
@@ -356,16 +384,14 @@
     return cv.toDataURL('image/jpeg', 0.85).split(',')[1];
   }
 
-  // Software 4-View Snapshot of any live 3D Object / GLB (100% XR-safe!) + optional stroke overlay or vertex-color fn
   function renderObjectViews(rootObj, opts = {}) {
     if (!rootObj) return null;
     rootObj.updateMatrixWorld(true);
+    rootObj.traverse((m) => { if (m.isSkinnedMesh) m.skeleton?.update?.(); });
     const PW = 128, cv = document.createElement('canvas'); cv.width = PW * 4; cv.height = PW;
     const c = cv.getContext('2d');
-    const tris = [];
-    const bounds = new THREE.Box3();
+    const tris = [], bounds = new THREE.Box3();
     const va = new V3(), vb = new V3(), vc = new V3(), e1 = new V3(), e2 = new V3(), nrm = new V3();
-    const tmpCol = new THREE.Color();
 
     rootObj.traverse((m) => {
       if (!m.isMesh || !m.geometry?.attributes?.position) return;
@@ -383,10 +409,9 @@
       };
 
       for (let t = 0; t < triCount; t += stride) {
-        const ia = idx ? idx.getX(t * 3) : t * 3;
-        const ib = idx ? idx.getX(t * 3 + 1) : t * 3 + 1;
-        const ic = idx ? idx.getX(t * 3 + 2) : t * 3 + 2;
+        const ia = idx ? idx.getX(t * 3) : t * 3, ib = idx ? idx.getX(t * 3 + 1) : t * 3 + 1, ic = idx ? idx.getX(t * 3 + 2) : t * 3 + 2;
         readV(ia, va); readV(ib, vb); readV(ic, vc);
+        if (!Number.isFinite(va.x) || !Number.isFinite(vb.x) || !Number.isFinite(vc.x)) continue;
         bounds.expandByPoint(va); bounds.expandByPoint(vb); bounds.expandByPoint(vc);
 
         e1.subVectors(vb, va); e2.subVectors(vc, va);
@@ -402,17 +427,10 @@
           gg = gg * (1 - a) + paintAttr.getY(ia) * 255 * a;
           b = b * (1 - a) + paintAttr.getZ(ia) * 255 * a;
         }
-        tris.push({
-          ax: va.x, ay: va.y, az: va.z,
-          bx: vb.x, by: vb.y, bz: vb.z,
-          cx: vc.x, cy: vc.y, cz: vc.z,
-          nx: nrm.x, ny: nrm.y, nz: nrm.z,
-          r: clamp(r, 20, 255), g: clamp(gg, 20, 255), b: clamp(b, 20, 255)
-        });
+        tris.push({ ax: va.x, ay: va.y, az: va.z, bx: vb.x, by: vb.y, bz: vb.z, cx: vc.x, cy: vc.y, cz: vc.z, nx: nrm.x, ny: nrm.y, nz: nrm.z, r: clamp(r, 20, 255), g: clamp(gg, 20, 255), b: clamp(b, 20, 255) });
       }
     });
 
-    // Include overlaid user strokes into bounding box
     const strokes = opts.strokes || [];
     for (const s of strokes) for (const p of s.pts) bounds.expandByPoint(p);
     if (bounds.isEmpty()) return null;
@@ -451,11 +469,7 @@
     c.fillStyle = '#1e293b'; c.fillRect(0, 0, PW * 4, PW);
     const proj = (px, py, pz, v) => {
       const dx = px - ctr.x, dy = py - ctr.y, dz = pz - ctr.z;
-      return [
-        v.ox + PW / 2 + (dx * v.r.x + dy * v.r.y + dz * v.r.z) * scale,
-        PW / 2 - (dx * v.u.x + dy * v.u.y + dz * v.u.z) * scale,
-        dx * v.f.x + dy * v.f.y + dz * v.f.z
-      ];
+      return [v.ox + PW / 2 + (dx * v.r.x + dy * v.r.y + dz * v.r.z) * scale, PW / 2 - (dx * v.u.x + dy * v.u.y + dz * v.u.z) * scale, dx * v.f.x + dy * v.f.y + dz * v.f.z];
     };
 
     views.forEach((v) => {
@@ -475,16 +489,11 @@
         c.beginPath(); c.moveTo(t[1][0], t[1][1]); c.lineTo(t[2][0], t[2][1]); c.lineTo(t[3][0], t[3][1]); c.closePath();
         c.fill(); c.stroke();
       }
-      // Draw bright overlaid strokes for Edit Brush AI context
       for (const s of strokes) {
         if (s.pts.length < 2) continue;
-        tmpCol.set(s.color || '#00f5ff');
         c.strokeStyle = '#00f5ff'; c.lineWidth = 3.2; c.lineCap = 'round'; c.lineJoin = 'round';
         c.beginPath();
-        s.pts.forEach((pt, idx) => {
-          const pp = proj(pt.x, pt.y, pt.z, v);
-          if (idx === 0) c.moveTo(pp[0], pp[1]); else c.lineTo(pp[0], pp[1]);
-        });
+        s.pts.forEach((pt, idx) => { const pp = proj(pt.x, pt.y, pt.z, v); if (idx === 0) c.moveTo(pp[0], pp[1]); else c.lineTo(pp[0], pp[1]); });
         c.stroke();
       }
       c.fillStyle = '#7dd3fc'; c.font = 'bold 11px sans-serif'; c.fillText(v.n, v.ox + 6, 14);
@@ -493,7 +502,7 @@
     return cv.toDataURL('image/jpeg', 0.85).split(',')[1];
   }
 
-  // ------------------------------------------------------------------ Photorealistic Multi-Layer PBR Textures & Sculpt Helpers
+  // ------------------------------------------------------------------ Photorealistic PBR Textures & Helpers
   const hash2 = (x, y) => { const h = Math.sin(x * 127.1 + y * 311.7) * 43758.5453; return h - Math.floor(h); };
   function vnoise(x, y) { const xi = Math.floor(x), yi = Math.floor(y), xf = x - xi, yf = y - yi, u = xf * xf * (3 - 2 * xf), v = yf * yf * (3 - 2 * yf); const a = hash2(xi, yi), b = hash2(xi + 1, yi), c = hash2(xi, yi + 1), d = hash2(xi + 1, yi + 1); return a + (b - a) * u + (c - a) * v + (a - b - c + d) * u * v; }
   function fbm(x, y, o) { let s = 0, a = 0.5; for (let i = 0; i < (o || 5); i++) { s += a * vnoise(x, y); x *= 2.04; y *= 2.04; a *= 0.5; } return s; }
@@ -671,10 +680,7 @@
         const o2 = (outerPts || []).map((p) => (p.isVector2 ? p : new THREE.Vector2(Math.max(0.0001, p[0]), p[1])));
         if (o2.length < 2) return new THREE.LatheGeometry(o2, segs);
         const inner = [];
-        for (let i = o2.length - 1; i >= 0; i--) {
-          const p = o2[i];
-          inner.push(new THREE.Vector2(Math.max(0.0005, p.x - thickness), i === 0 ? p.y + thickness : p.y));
-        }
+        for (let i = o2.length - 1; i >= 0; i--) { const p = o2[i]; inner.push(new THREE.Vector2(Math.max(0.0005, p.x - thickness), i === 0 ? p.y + thickness : p.y)); }
         return new THREE.LatheGeometry(o2.concat(inner), segs);
       },
       revolve: (pts, segs = 36, noiseAmp = 0.022) => {
@@ -684,10 +690,8 @@
           const pos = g.attributes.position, v = new V3();
           for (let i = 0; i < pos.count; i++) {
             v.fromBufferAttribute(pos, i);
-            const ang = Math.atan2(v.z, v.x);
-            const n = Math.sin(ang * 5 + v.y * 18) * 0.5 + Math.cos(ang * 9 - v.y * 12) * 0.5;
-            v.x *= 1 + n * noiseAmp; v.z *= 1 + n * noiseAmp;
-            pos.setXYZ(i, v.x, v.y, v.z);
+            const ang = Math.atan2(v.z, v.x), n = Math.sin(ang * 5 + v.y * 18) * 0.5 + Math.cos(ang * 9 - v.y * 12) * 0.5;
+            v.x *= 1 + n * noiseAmp; v.z *= 1 + n * noiseAmp; pos.setXYZ(i, v.x, v.y, v.z);
           }
           g.computeVertexNormals();
         }
@@ -706,8 +710,7 @@
         }
         const stride = R + 1;
         for (let i = 0; i < sts.length - 1; i++) for (let k = 0; k < R; k++) {
-          const a = i * stride + k, b = a + 1, c = (i + 1) * stride + k, d = c + 1;
-          idx.push(a, c, b, b, c, d);
+          const a = i * stride + k, b = a + 1, c = (i + 1) * stride + k, d = c + 1; idx.push(a, c, b, b, c, d);
         }
         if (closedEnds && sts.length >= 2) {
           const c0 = pos.length / 3; pos.push(sts[0].cx || 0, sts[0].y, sts[0].cz || 0); uvs.push(0.5, 0);
@@ -725,12 +728,10 @@
         const curve = new THREE.CatmullRomCurve3(v3s, !!closed);
         const geo = new THREE.TubeGeometry(curve, ts || 32, r || 0.02, rs || 12, !!closed);
         if (typeof taperFn === 'function') {
-          const pos = geo.attributes.position, rSegs = rs || 12, tSegs = ts || 32;
-          const cp = new V3(), rad = new V3();
+          const pos = geo.attributes.position, rSegs = rs || 12, tSegs = ts || 32, cp = new V3(), rad = new V3();
           for (let i = 0; i < pos.count; i++) {
             const ring = Math.floor(i / (rSegs + 1)), t = clamp(ring / tSegs, 0, 1);
-            curve.getPoint(t, cp);
-            rad.fromBufferAttribute(pos, i).sub(cp).multiplyScalar(Math.max(0.04, taperFn(t))).add(cp);
+            curve.getPoint(t, cp); rad.fromBufferAttribute(pos, i).sub(cp).multiplyScalar(Math.max(0.04, taperFn(t))).add(cp);
             pos.setXYZ(i, rad.x, rad.y, rad.z);
           }
           geo.computeVertexNormals();
@@ -739,11 +740,7 @@
       },
       sweep: (pts, rOrFn, ts = 32, rs = 14, closed = false) => hObj.tube(pts, typeof rOrFn === 'number' ? rOrFn : 0.02, ts, rs, closed, typeof rOrFn === 'function' ? rOrFn : null),
       hairLock: (pts, rBase = 0.015, curlAmp = 0.0) => {
-        const v3s = (pts || []).map((p, idx) => {
-          const v = p.isVector3 ? p.clone() : new THREE.Vector3(p[0], p[1], p[2]);
-          if (curlAmp > 0) v.x += Math.sin(idx * 1.4) * curlAmp;
-          return v;
-        });
+        const v3s = (pts || []).map((p, idx) => { const v = p.isVector3 ? p.clone() : new THREE.Vector3(p[0], p[1], p[2]); if (curlAmp > 0) v.x += Math.sin(idx * 1.4) * curlAmp; return v; });
         return hObj.tube(v3s, rBase, 24, 10, false, (t) => Math.max(0.05, Math.sin((1 - t * 0.85) * Math.PI * 0.5) * (1 - t * 0.72)));
       },
       arch: (w = 0.14, h = 0.06, thick = 0.01, segs = 24) => {
@@ -771,8 +768,8 @@
     return hObj;
   }
 
-  // ------------------------------------------------------------------ Scene Spatial Relation & Auto-Snap Engine
-  const FACE_PARENT_RE = /\b(face|head|human|person|man|guy|woman|girl|boy|skull|robot|cat|dog|snowman|mask|figure|character|avatar|bust)\b/i;
+  // ------------------------------------------------------------------ Scene Spatial Relation & Auto-Snap
+  const FACE_PARENT_RE = /\b(face|head|human|person|man|guy|woman|girl|boy|skull|robot|cat|dog|snowman|mask|figure|character|avatar|bust|alien|gorilla)\b/i;
   const SURFACE_PARENT_RE = /\b(table|desk|shelf|bench|counter|chair|pedestal|stand)\b/i;
 
   function computeLocalMeshBox(rootObj) {
@@ -799,15 +796,11 @@
 
       const box = new THREE.Box3().setFromObject(root);
       if (box.isEmpty()) return;
-      const center = box.getCenter(new V3());
-      const size = box.getSize(new V3());
-      const dist = center.distanceTo(refWorldCenter);
+      const center = box.getCenter(new V3()), size = box.getSize(new V3()), dist = center.distanceTo(refWorldCenter);
       if (dist > Math.max(size.length() * 2.2, 1.15)) return;
 
-      const localBox = computeLocalMeshBox(root);
-      const pSz = localBox.getSize(new V3()), pCtr = localBox.getCenter(new V3());
-      const invP = root.matrixWorld.clone().invert();
-      const localPt = refWorldCenter.clone().applyMatrix4(invP);
+      const localBox = computeLocalMeshBox(root), pSz = localBox.getSize(new V3()), pCtr = localBox.getCenter(new V3());
+      const localPt = refWorldCenter.clone().applyMatrix4(root.matrixWorld.clone().invert());
       const rx = (localPt.x - pCtr.x) / Math.max(pSz.x * 0.5, 1e-4);
       const ry = (localPt.y - localBox.min.y) / Math.max(pSz.y, 1e-4);
       const rz = (localPt.z - pCtr.z) / Math.max(pSz.z * 0.5, 1e-4);
@@ -908,7 +901,7 @@
       const isHairOrHelmet = /\b(hair|wig|hairstyle|helmet|afro|mohawk)\b/i.test(childLabel || '');
       const idealW = pSz.x * (isHairOrHelmet ? 1.08 : 1.04);
       if (cSz.x > 1e-4 && (cSz.x < idealW * 0.55 || cSz.x > idealW * 1.65)) desiredScale = clamp(idealW / cSz.x, 0.35, 2.5);
-      localTarget.set(pCtr.x, pLocalBox.max.y + (cSz.y * desiredScale) * (isHairOrHelmet ? -0.10 : 0.26), pCtr.z);
+      localTarget.set(pCtr.x, pLocalBox.max.y + (cSz.y * desiredScale) * (isHairOrHelmet ? -0.10 : 0.24), pCtr.z);
     } else if (anchor === 'ears') {
       const idealW = pSz.x * 1.08;
       if (cSz.x > 1e-4 && (cSz.x < idealW * 0.55 || cSz.x > idealW * 1.65)) desiredScale = clamp(idealW / cSz.x, 0.35, 2.5);
@@ -929,7 +922,7 @@
     return { centerWorld: worldPos, yawQ: target.quat.clone(), snappedTo: target.label, anchor, wearable };
   }
 
-  // ------------------------------------------------------------------ AI Core Call & Code/JSON Parsers
+  // ------------------------------------------------------------------ AI Core Call & Rich 10-Slice Geometry Descriptor
   function stripThinking(t) { return String(t || '').replace(/<think>[\s\S]*?<\/think>/gi, '').trim(); }
   function extractJSON(t) {
     const raw = stripThinking(t).replace(/```(?:json)?/gi, '').replace(/```/g, '').trim();
@@ -989,16 +982,21 @@
       : '';
 
     const sy = base.sliceY || [];
-    const botW = sy.length >= 4 ? sy[1].w.toFixed(2) : '0.5';
-    const midW = sy.length >= 6 ? sy[5].w.toFixed(2) : '0.5';
-    const topW = sy.length >= 9 ? sy[8].w.toFixed(2) : '0.5';
+    const sliceWidths = sy.map((s) => +s.w.toFixed(2));
+    const sliceDepths = sy.map((s) => +s.d.toFixed(2));
+    const topAvg = sy.length >= 10 ? ((sy[8].w + sy[9].w) * 0.5) : 0.5;
+    const midAvg = sy.length >= 10 ? ((sy[4].w + sy[5].w + sy[6].w + sy[7].w) * 0.25) : 0.5;
+    const botAvg = sy.length >= 10 ? ((sy[0].w + sy[1].w + sy[2].w) / 3) : 0.5;
+    const headVsMid = +(topAvg / Math.max(midAvg, 0.05)).toFixed(2);
+    const upperVsLower = +(((topAvg + midAvg) * 0.5) / Math.max(botAvg, 0.05)).toFixed(2);
 
     return {
       size_m: r3(base.bbox.size),
       aspect: { w_h: +(base.bbox.size[0] / Math.max(base.bbox.size[1], 1e-4)).toFixed(2), d_h: +(base.bbox.size[2] / Math.max(base.bbox.size[1], 1e-4)).toFixed(2) },
       sym: { mirrorX: +base.symmetry.mirrorX.toFixed(2), radialY: +base.symmetry.radialY.toFixed(2) },
       bend: +(base.pca?.bend?.mag || 0).toFixed(2),
-      profile: `botW=${botW}->midW=${midW}->topW=${topW}`,
+      sliceWidths, sliceDepths,
+      proportions: `headVsMid=${headVsMid}, upperVsLower=${upperVsLower}`,
       colorSummary: colorProf?.summary || '',
       nearText, strokeInfo,
       asciiFront: base.ascii?.front || '', asciiSide: base.ascii?.side || '', asciiTop: base.ascii?.top || ''
@@ -1049,53 +1047,54 @@
 
   async function recognizeFast(snap, base, strokes, nearby, colorProf, opts = {}) {
     const d = describeGeometry(base, strokes, colorProf, nearby);
-    const learnedNotes = getLearningNotes(d.aspect, d.sym, d.colorSummary, nearby?.[0]?.zoneKey);
+    const training = getTrainingContext();
     const sys = [
-      'You are an ultra-fast 3D sketch classifier combining 4 cues: (1) 4-view colored silhouette (FRONT, SIDE, TOP, 3/4) + ASCII, (2) drawn stroke colors, (3) geometric taper/bend/symmetry/stroke count, and (4) spatial relation to nearby scene models.',
-      opts.catalogHint ? `Available GLB Catalog in Repo: ${opts.catalogHint}` : '',
-      opts.catalogHint ? 'Also include "catalogMatch":"exact_filename_or_empty" if one GLB clearly fits.' : '',
-      learnedNotes ? `Memory:\n${learnedNotes}` : '',
-      'Reply ONLY with 1 compact JSON line: {"label":"exact noun","material":"hair|wood|metal|brushed_metal|chrome|gold|stone|ceramic|organic|skin|foliage|fabric|leather|glass|rubber","color":"#rrggbb","color2":"#rrggbb","keywords":["k1","k2"],"catalogMatch":"","relation":{"targetIdx":0,"anchor":"chin|mustache|eyes|top_head|front_face|ears|surface_top|none"}}'
+      'You are an intelligent 3D sketch analyzer combining ALL 4 cues: (1) 4-view colored silhouette (FRONT, SIDE, TOP, 3/4) + ASCII, (2) 10-slice vertical proportions & limb ratios, (3) drawn colors by spatial zone (top/middle/bottom), and (4) relation to nearby models.',
+      training ? `Training Rules & Memory (from sculpt_training.txt):\n${training}` : '',
+      opts.catalogHint ? `Available Repository GLB Catalog:\n${opts.catalogHint}` : '',
+      opts.forceCatalogPick
+        ? 'IMPORTANT: Pick the single CLOSEST real GLB filename from the catalog in "catalogMatch" (do not invent non-existent filenames). Set "category" to its folder.'
+        : '',
+      'Reply ONLY with 1 compact JSON line: {"label":"exact noun","details":"observed anatomical/color details","category":"characters|animals|objects|food|art|scenes|other","material":"hair|wood|metal|brushed_metal|chrome|gold|stone|ceramic|organic|skin|foliage|fabric|leather|glass|rubber","color":"#rrggbb","color2":"#rrggbb","keywords":["k1","k2"],"catalogMatch":"","relation":{"targetIdx":0,"anchor":"chin|mustache|eyes|top_head|front_face|ears|surface_top|none"}}'
     ].filter(Boolean).join('\n');
 
     const usr = [
       d.nearText ? `Nearby Models & Zones: ${d.nearText}` : '',
-      d.colorSummary ? `Drawn Colors: ${d.colorSummary}` : '',
-      `Size=${JSON.stringify(d.size_m)}, wh=${d.aspect.w_h}, dh=${d.aspect.d_h}, symX=${d.sym.mirrorX}, radY=${d.sym.radialY}, bend=${d.bend}, profile=${d.profile}`,
+      d.colorSummary ? `Drawn Colors by Zone: ${d.colorSummary}` : '',
+      `Size=${JSON.stringify(d.size_m)}, wh=${d.aspect.w_h}, dh=${d.aspect.d_h}, symX=${d.sym.mirrorX}, radY=${d.sym.radialY}, bend=${d.bend}`,
+      `Proportions(${d.proportions}) · 10-Slice Widths(bot->top)=${JSON.stringify(d.sliceWidths)} · Depths=${JSON.stringify(d.sliceDepths)}`,
       `Strokes(${strokes.length}): ${d.strokeInfo}`,
       `FRONT:\n${d.asciiFront}\nSIDE:\n${d.asciiSide}\nTOP:\n${d.asciiTop}`
     ].filter(Boolean).join('\n');
 
     const raw = await callAI(sys, usr, snap);
-    let parsed = extractJSON(raw);
-    if (!parsed || !parsed.label) {
-      const m = stripThinking(raw).match(/\b(beard|mustache|glasses|sunglasses|hair|hat|cap|banana|apple|orange|mug|cup|bottle|vase|sword|dagger|axe|hammer|car|truck|plane|airplane|rocket|chair|table|lamp|person|human|guy|girl|man|woman|face|head|cat|dog|horse|fish|bird|tree|flower|mushroom|house|guitar|crown|shield|skull|heart|star|shoe|robot|dragon)\b/i);
-      if (m) parsed = { label: m[1].toLowerCase() };
-    }
-    const r = parsed || {};
-    const lbl = String(r.label || 'sculpted object').replace(/artifact|sculpture|unknown/gi, '').trim() || 'sculpted object';
-    const col1 = opts.customColorPicked ? (colorProf?.dominant?.hex || opts.fallbackHex || '#b89c72') : ('#' + safeColor(r.color || r.primaryColor, 'b89c72'));
-    const col2 = '#' + safeColor(r.color2 || r.secondaryColor, shade(col1, 0.56));
-    const kws = Array.isArray(r.keywords) ? r.keywords : [lbl];
+    const parsed = extractJSON(raw) || {};
+    const lbl = String(parsed.label || 'sculpted object').replace(/artifact|sculpture|unknown/gi, '').trim() || 'sculpted object';
+    const col1 = opts.customColorPicked ? (colorProf?.dominant?.hex || opts.fallbackHex || '#b89c72') : ('#' + safeColor(parsed.color || parsed.primaryColor, 'b89c72'));
+    const col2 = '#' + safeColor(parsed.color2 || parsed.secondaryColor, shade(col1, 0.56));
+    const kws = Array.isArray(parsed.keywords) ? parsed.keywords : [lbl];
     return {
-      label: lbl.slice(0, 40), rawVoice: '',
-      material: String(r.material || 'organic').toLowerCase(),
+      label: lbl.slice(0, 40),
+      details: String(parsed.details || '').slice(0, 140),
+      category: String(parsed.category || '').toLowerCase(),
+      rawVoice: '',
+      material: String(parsed.material || 'organic').toLowerCase(),
       c1: new THREE.Color(col1), c2: new THREE.Color(col2),
       keywords: [...new Set([lbl.toLowerCase(), ...kws.map((k) => String(k).toLowerCase().trim()).filter(Boolean)])].slice(0, 8),
-      catalogMatch: String(r.catalogMatch || '').trim(),
-      relation: r.relation || null
+      catalogMatch: String(parsed.catalogMatch || '').trim(),
+      relation: parsed.relation || null
     };
   }
 
   async function recognizeAndBuildOneShot(snap, base, strokes, alive, nearby, colorProf, customColorPicked, fallbackHex) {
     const d = describeGeometry(base, strokes, colorProf, nearby);
-    const learnedNotes = getLearningNotes(d.aspect, d.sym, d.colorSummary, nearby?.[0]?.zoneKey);
+    const training = getTrainingContext();
     const userCol = customColorPicked ? (colorProf?.dominant?.hex || fallbackHex) : null;
 
     const sys = [
       'You are an ultra-fast 3D visual recognizer AND photorealistic Three.js sculptor (PURE AI MODE — build procedural geometry directly, never spawn external models).',
-      'Combine ALL 4 cues: (1) 4-view colored sketch (FRONT, SIDE, TOP, 3/4) + ASCII, (2) drawn stroke colors, (3) geometric taper/bend/symmetry, and (4) spatial relation to nearby scene models.',
-      learnedNotes ? `Memory:\n${learnedNotes}` : '',
+      'Combine ALL 4 cues: (1) 4-view colored sketch + ASCII, (2) 10-slice silhouette proportions, (3) drawn colors by zone, and (4) spatial relation to nearby scene models.',
+      training ? `Training Rules & Memory (from sculpt_training.txt):\n${training}` : '',
       'Output format MUST be EXACTLY:',
       '1) Line 1: //SPEC:{"label":"exact noun","material":"...","color":"#rrggbb","color2":"#rrggbb","relation":{"targetIdx":0,"anchor":"chin|mustache|eyes|top_head|front_face|ears|surface_top|none"}}',
       '2) Immediately followed by ```js ... ``` synchronous function body receiving (THREE, ctx, helpers) that builds a CLEAN, ORGANIZED, PHOTOREALISTIC multi-part mesh matching `ctx.size` and ends with `return group;`.',
@@ -1106,8 +1105,9 @@
     const usr = [
       'Recognize & build clean realistic 3D mesh.',
       d.nearText ? `Nearby Models & Zones: ${d.nearText}` : '',
-      d.colorSummary ? `Drawn Colors: ${d.colorSummary}` : '',
-      `Size=${JSON.stringify(d.size_m)}, wh=${d.aspect.w_h}, dh=${d.aspect.d_h}, symX=${d.sym.mirrorX}, radY=${d.sym.radialY}, bend=${d.bend}, profile=${d.profile}`,
+      d.colorSummary ? `Drawn Colors by Zone: ${d.colorSummary}` : '',
+      `Size=${JSON.stringify(d.size_m)}, wh=${d.aspect.w_h}, dh=${d.aspect.d_h}, symX=${d.sym.mirrorX}, radY=${d.sym.radialY}, bend=${d.bend}`,
+      `Proportions(${d.proportions}) · 10-Slice Widths(bot->top)=${JSON.stringify(d.sliceWidths)}`,
       `Strokes(${strokes.length}): ${d.strokeInfo}`,
       `FRONT:\n${d.asciiFront}\nSIDE:\n${d.asciiSide}\nTOP:\n${d.asciiTop}`
     ].filter(Boolean).join('\n');
@@ -1188,13 +1188,13 @@
     }
 
     const userCol = opts.customColorPicked ? (colorProf?.dominant?.hex || opts.fallbackHex) : null;
-    const learnedNotes = getLearningNotes({}, {}, colorProf?.summary, nearby?.[0]?.zoneKey);
+    const training = getTrainingContext();
     const relHint = opts.extraContext || (nearby?.[0] ? `Context: Placed at "${nearby[0].zone}" of "${nearby[0].label}". Ensure clean fit & front facing +Z.` : '');
     const sys = [
       'You are an expert photorealistic Three.js 3D artist.',
       `Write ONLY a synchronous JS function body inside \`\`\`js ... \`\`\` receiving (THREE, ctx, helpers) that builds a CLEAN, ORGANIZED, PHOTOREALISTIC multi-part "${spec.label}"${spec.rawVoice ? ` ("${spec.rawVoice}")` : ''} and MUST \`return group;\`.`,
       relHint,
-      learnedNotes ? `Rules:\n${learnedNotes}` : '',
+      training ? `Training Rules & Memory:\n${training}` : '',
       REALISM_RULES,
       userCol ? `- Honor user drawn colors (${colorProf?.summary || userCol}) for realistic finishes.` : '',
       '- Match local dimensions `ctx.size` = ' + JSON.stringify(targetSize) + '. End with `return group;`.'
@@ -1271,7 +1271,8 @@
     'قيتار': 'acoustic guitar', 'جيتار': 'acoustic guitar', 'جمجمة': 'skull', 'قلب': 'heart', 'نجمة': 'star',
     'حذاء': 'sneaker shoe', 'صباط': 'shoe', 'سبادري': 'sneaker shoe',
     'دراجة': 'bicycle', 'بسكليت': 'bicycle', 'فيلو': 'bicycle', 'تنين': 'dragon',
-    'سروال': 'pants', 'بنطلون': 'pants', 'قميص': 'shirt', 'تريكو': 'shirt', 'جاكيت': 'jacket', 'فيستة': 'jacket'
+    'سروال': 'pants', 'بنطلون': 'pants', 'قميص': 'shirt', 'تريكو': 'shirt', 'جاكيت': 'jacket', 'فيستة': 'jacket',
+    'فضائي': 'alien', 'غوريلا': 'gorilla'
   };
   const MAT_GUESS = {
     hair: ['beard', 'mustache', 'moustache', 'hair', 'wig', 'fur'],
@@ -1281,13 +1282,14 @@
     ceramic: ['cup', 'mug', 'vase', 'bowl', 'pot', 'lamp'],
     glass: ['glass', 'bottle', 'window', 'sunglasses'],
     fabric: ['shirt', 'pants', 'jacket', 'hat', 'bag', 'pillow', 'shoe', 'cap', 'scarf', 'clothes'],
-    organic: ['person', 'face', 'head', 'man', 'guy', 'woman', 'girl', 'human', 'banana', 'apple', 'orange', 'tree', 'plant', 'fish', 'dog', 'cat', 'horse', 'flower', 'mushroom', 'dragon']
+    organic: ['person', 'face', 'head', 'man', 'guy', 'woman', 'girl', 'human', 'alien', 'gorilla', 'banana', 'apple', 'orange', 'tree', 'plant', 'fish', 'dog', 'cat', 'horse', 'flower', 'mushroom', 'dragon']
   };
   const COL_GUESS = {
     beard: '#1c1917', mustache: '#1c1917', hair: '#292524',
     banana: '#dfc148', apple: '#9e2a2b', orange: '#d96b27', person: '#cfa182', face: '#cfa182', head: '#cfa182',
     glasses: '#1e293b', tree: '#3b6e35', car: '#9b2226', fish: '#4b8fb3', cup: '#d8dde2', mug: '#d8dde2',
-    sword: '#aeb8c4', cat: '#b8834a', dog: '#8c6239', crown: '#cfa844', heart: '#9e2a2b', flower: '#c45c85', robot: '#7f8c9a'
+    sword: '#aeb8c4', knife: '#cbd5e1', cat: '#b8834a', dog: '#8c6239', gorilla: '#292524', alien: '#4ade80',
+    crown: '#cfa844', heart: '#9e2a2b', flower: '#c45c85', robot: '#7f8c9a'
   };
   const normalizeAr = (s) => String(s || '').toLowerCase().replace(/[\u064B-\u065F\u0670]/g, '').replace(/[أإآ]/g, 'ا').replace(/ة/g, 'ه').replace(/ى/g, 'ي');
 
@@ -1371,7 +1373,8 @@
   }
 
   APP.sculptAIMode = {
-    extractColorProfile, extractShapeFeatures, getLearningNotes, recordLesson,
+    extractColorProfile, extractShapeFeatures,
+    getTrainingContext, hydrateTraining, recordLesson,
     trainShapeSignature, matchLearnedShape, saveLearnedBlueprint, getLearnedBlueprint,
     verifyLearnedRecord, penalizeLearnedLabel,
     render3Views, renderObjectViews,
