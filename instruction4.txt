@@ -1,0 +1,2273 @@
+
+
+# ======================================================================
+# instruction4.txt — AI-First 3D Spatial Sculpt-to-Realistic-Mesh v14
+#   Core Hub: VR/Desktop UI, Drawing, SDF Worker, Physics & Module Router
+#   Loads: vfx.txt, ai_mode.txt, generating_brush.txt,
+#          editing_brush.txt, coloring_brush.txt, dynamic_sculpt.txt
+# ======================================================================
+
+@ability: sculpt_manifest_core
+@autorun
+@desc: Core 3D spatial drawing & brush hub with AI Mode, Generating Brush (GLB), Editing Brush, Coloring Brush (AI Awareness Fill), VFX, and VR hand physics.
+@match: sculpt manifest | spatial drawing | draw in the air | 3d drawing
+@code:
+(async function () {
+  if (typeof APP._inst4Cleanup === 'function') { try { APP._inst4Cleanup(); } catch (_) {} }
+
+  const V3 = THREE.Vector3;
+  const UP = new V3(0, 1, 0);
+  const MIN_R = 0.004, MAX_R = 0.065;
+  const MIN_LENGTH = 0.075;
+
+  const COLORS = [
+    { name: 'Black',   hex: '#111827' },
+    { name: 'Brown',   hex: '#7c4a2d' },
+    { name: 'Gold',    hex: '#facc15' },
+    { name: 'Ruby',    hex: '#ef4444' },
+    { name: 'Emerald', hex: '#22c55e' },
+    { name: 'Cyan',    hex: '#38bdf8' },
+    { name: 'Royal',   hex: '#3b82f6' },
+    { name: 'Amber',   hex: '#f97316' },
+    { name: 'Coral',   hex: '#fb7185' },
+    { name: 'Tan',     hex: '#d4a373' },
+    { name: 'Silver',  hex: '#cbd5e1' },
+    { name: 'Pearl',   hex: '#f8fafc' }
+  ];
+
+  const MODES = [
+    { id: 'A',     name: 'AI Mode',     sub: 'Pure AI 3D' },
+    { id: 'GEN',   name: 'Gen Brush',   sub: 'GLB Match'  },
+    { id: 'EDIT',  name: 'Edit Brush',  sub: 'Edit GLB'   },
+    { id: 'COLOR', name: 'Color Brush', sub: 'AI Fill'    },
+    { id: 'C',     name: 'Dynamic',     sub: 'Physics FX' }
+  ];
+
+  const S = {
+    sculptOn: false, mode: 'A', brushRadius: 0.014, colorIdx: 0, customColorPicked: false,
+    gravityOn: false, micOn: false, glbAnimOn: true, awarenessFillOn: true,
+    state: 0, strokes: [], cur: new Map(), rawGroup: null,
+    undo: [], active: null, busy: false, jobId: 0,
+    keyG: false, mouse: { down: false, x: 0, y: 0, depth: 0.7 },
+    minimized: false, hover: null, dirty: true, status: 'Ready', lastPressT: 0, drag: null,
+    sliderDragSide: null, prevTrig: { L: false, R: false }, prevNear: { L: false, R: false },
+    uiPressGrip: { L: false, R: false },
+    handFilter: {
+      L: { grip: false, trig: false, gripSince: 0, relSince: 0, trigSince: 0, trigRelSince: 0, smoothTip: null },
+      R: { grip: false, trig: false, gripSince: 0, relSince: 0, trigSince: 0, trigRelSince: 0, smoothTip: null }
+    },
+    cursors: new Map(), viewFwd: null, lastXr: 'none', pokeKey: '',
+    lastDraw: 0, disposed: false, nameMode: 'auto', hint: null,
+    paintSessionActive: false
+  };
+
+  const disposers = [], listeners = [];
+  const on = (t, ev, fn, o) => { t.addEventListener(ev, fn, o); listeners.push(() => t.removeEventListener(ev, fn, o)); };
+  const toast = (m, ms = 2400) => { try { APP.ui?.toast?.(m, ms); } catch (_) {} };
+  const setStatus = (t, k) => { S.status = t; S.dirty = true; try { APP.ui?.setStatus?.(t, k || 'ok'); } catch (_) {} };
+  const activeColor = () => COLORS[S.colorIdx] || COLORS[0];
+  const clamp = (x, a, b) => Math.max(a, Math.min(b, x));
+  const headPos = () => (APP.headPos && APP.headPos.isVector3) ? APP.headPos : APP.camera.position;
+
+  function flatFwd() {
+    const f = (APP.headFwd && APP.headFwd.isVector3) ? APP.headFwd.clone() : APP.camera.getWorldDirection(new V3());
+    f.y = 0; if (f.lengthSq() < 1e-6) f.set(0, 0, -1); return f.normalize();
+  }
+  const yawQuatFor = (f) => new THREE.Quaternion().setFromAxisAngle(UP, Math.atan2(-f.x, -f.z));
+
+  function disposeDeep(o) {
+    if (!o) return;
+    o.traverse && o.traverse((n) => {
+      if (n.geometry && !(n.geometry.userData && n.geometry.userData.keep)) n.geometry.dispose();
+      if (n.material) {
+        (Array.isArray(n.material) ? n.material : [n.material]).forEach((m) => {
+          if (!m || (m.userData && m.userData.shared)) return;
+          for (const k in m) {
+            const v = m[k];
+            if (v && v.isTexture && !(v.userData && v.userData.shared)) v.dispose();
+          }
+          m.dispose && m.dispose();
+        });
+      }
+    });
+  }
+
+  // ------------------------------------------------------------------ Auto-Loader for the 5 Split Modules + Dynamic
+  const SUB_MODULES = [
+    ['vfx.txt', () => !!APP.sculptVFX],
+    ['ai_mode.txt', () => !!APP.sculptAIMode],
+    ['generating_brush.txt', () => !!APP.generatingBrush],
+    ['editing_brush.txt', () => !!APP.editingBrush],
+    ['coloring_brush.txt', () => !!APP.coloringBrush],
+    ['dynamic_sculpt.txt', () => !!APP.dynamicSculpt?.manifest]
+  ];
+
+  async function ensureModuleLoaded(filename, checkFn) {
+    if (checkFn && checkFn()) return true;
+    try {
+      let raw = APP.modules?.[filename] || null;
+      if (!raw && typeof APP.fetchModuleText === 'function') raw = await APP.fetchModuleText(filename);
+      if (!raw) {
+        const res = await fetch(`./${filename}?t=${Date.now()}`, { cache: 'no-store' });
+        if (res.ok) raw = await res.text();
+      }
+      if (raw && typeof APP.reloadModuleText === 'function') {
+        await APP.reloadModuleText(filename, raw);
+      }
+    } catch (_) {}
+    return checkFn ? !!checkFn() : true;
+  }
+
+  async function ensureAllModulesLoaded() {
+    for (const [fn, chk] of SUB_MODULES) {
+      await ensureModuleLoaded(fn, chk);
+    }
+    S.dirty = true;
+  }
+  ensureAllModulesLoaded();
+
+  // ------------------------------------------------------------------ Web Worker (Fast SDF res=28 + Surface Nets + PCA + Bend + 16x16 ASCII)
+  function workerMain() {
+    'use strict';
+    self.onmessage = function (e) {
+      var d = e.data;
+      try { var r = run(d); self.postMessage({ id: d.id, ok: true, out: r.out }, r.tr); }
+      catch (err) { self.postMessage({ id: d.id, ok: false, err: String((err && err.message) || err) }); }
+    };
+    function smin(a, b, k) { if (k <= 0) return Math.min(a, b); var h = Math.max(k - Math.abs(a - b), 0) / k; return Math.min(a, b) - h * h * k * 0.25; }
+    function capD(px, py, pz, s, o) {
+      var ax = s[o], ay = s[o + 1], az = s[o + 2], bx = s[o + 3], by = s[o + 4], bz = s[o + 5];
+      var abx = bx - ax, aby = by - ay, abz = bz - az, l2 = abx * abx + aby * aby + abz * abz;
+      var apx = px - ax, apy = py - ay, apz = pz - az;
+      var t = l2 > 1e-12 ? (apx * abx + apy * aby + apz * abz) / l2 : 0; t = t < 0 ? 0 : (t > 1 ? 1 : t);
+      var dx = apx - abx * t, dy = apy - aby * t, dz = apz - abz * t;
+      return Math.sqrt(dx * dx + dy * dy + dz * dz) - (s[o + 6] + (s[o + 7] - s[o + 6]) * t);
+    }
+    function jacobi(A) {
+      var V = [[1, 0, 0], [0, 1, 0], [0, 0, 1]], k;
+      for (var it = 0; it < 20; it++) {
+        var p = 0, q = 1, m = Math.abs(A[0][1]);
+        if (Math.abs(A[0][2]) > m) { p = 0; q = 2; m = Math.abs(A[0][2]); }
+        if (Math.abs(A[1][2]) > m) { p = 1; q = 2; m = Math.abs(A[1][2]); }
+        if (m < 1e-10) break;
+        var th = (A[q][q] - A[p][p]) / (2 * A[p][q]);
+        var t = (th >= 0 ? 1 : -1) / (Math.abs(th) + Math.sqrt(th * th + 1));
+        var c = 1 / Math.sqrt(t * t + 1), s = t * c;
+        for (k = 0; k < 3; k++) { var akp = A[k][p], akq = A[k][q]; A[k][p] = c * akp - s * akq; A[k][q] = s * akp + c * akq; }
+        for (k = 0; k < 3; k++) { var apk = A[p][k], aqk = A[q][k]; A[p][k] = c * apk - s * aqk; A[q][k] = s * apk + c * aqk; }
+        for (k = 0; k < 3; k++) { var vkp = V[k][p], vkq = V[k][q]; V[k][p] = c * vkp - s * vkq; V[k][q] = s * vkp + c * vkq; }
+      }
+      return { vals: [A[0][0], A[1][1], A[2][2]], vecs: V };
+    }
+    function run(d) {
+      var i, j, k, segs = [], maxR = 0, mn = [1e9, 1e9, 1e9], mx = [-1e9, -1e9, -1e9];
+      function grow(p, r) { for (var q = 0; q < 3; q++) { if (p[q] - r < mn[q]) mn[q] = p[q] - r; if (p[q] + r > mx[q]) mx[q] = p[q] + r; } }
+      for (i = 0; i < d.strokes.length; i++) {
+        var st = d.strokes[i], n = st.r.length;
+        for (j = 0; j < n - 1; j++) {
+          var a = [st.p[j * 3], st.p[j * 3 + 1], st.p[j * 3 + 2]];
+          var b = [st.p[j * 3 + 3], st.p[j * 3 + 4], st.p[j * 3 + 5]];
+          segs.push(a[0], a[1], a[2], b[0], b[1], b[2], st.r[j], st.r[j + 1]);
+          if (st.r[j] > maxR) maxR = st.r[j];
+          grow(a, st.r[j]); grow(b, st.r[j + 1]);
+        }
+      }
+      if (!segs.length) throw new Error('no strokes');
+      var S = new Float32Array(segs), nS = S.length / 8;
+      var K = d.smoothK > 0 ? d.smoothK : maxR;
+      var pad0 = K * 0.65 + 0.004;
+      var ext = [mx[0] - mn[0] + 2 * pad0, mx[1] - mn[1] + 2 * pad0, mx[2] - mn[2] + 2 * pad0];
+      var cell = Math.max(ext[0], ext[1], ext[2]) / (d.res - 5);
+      var ox = mn[0] - pad0 - 2 * cell, oy = mn[1] - pad0 - 2 * cell, oz = mn[2] - pad0 - 2 * cell;
+      var nx = Math.ceil(ext[0] / cell) + 5, ny = Math.ceil(ext[1] / cell) + 5, nz = Math.ceil(ext[2] / cell) + 5;
+      var f = new Float32Array(nx * ny * nz).fill(1000);
+      function lim(v, n) { return v < 0 ? 0 : (v > n - 1 ? n - 1 : v); }
+      for (i = 0; i < nS; i++) {
+        var o = i * 8, rr = Math.max(S[o + 6], S[o + 7]) + K;
+        var x0 = lim(Math.floor((Math.min(S[o], S[o + 3]) - rr - ox) / cell), nx), x1 = lim(Math.ceil((Math.max(S[o], S[o + 3]) + rr - ox) / cell), nx);
+        var y0 = lim(Math.floor((Math.min(S[o + 1], S[o + 4]) - rr - oy) / cell), ny), y1 = lim(Math.ceil((Math.max(S[o + 1], S[o + 4]) + rr - oy) / cell), ny);
+        var z0 = lim(Math.floor((Math.min(S[o + 2], S[o + 5]) - rr - oz) / cell), nz), z1 = lim(Math.ceil((Math.max(S[o + 2], S[o + 5]) + rr - oz) / cell), nz);
+        for (var z = z0; z <= z1; z++) for (var y = y0; y <= y1; y++) {
+          var base = nx * (y + ny * z);
+          for (var x = x0; x <= x1; x++) {
+            var q = base + x;
+            f[q] = smin(f[q], capD(ox + x * cell, oy + y * cell, oz + z * cell, S, o), K);
+          }
+        }
+      }
+
+      var cnt = 0, i0 = [1e9, 1e9, 1e9], i1 = [-1, -1, -1];
+      for (k = 0; k < nz; k++) for (j = 0; j < ny; j++) for (i = 0; i < nx; i++) if (f[i + nx * (j + ny * k)] < 0) {
+        cnt++; if (i < i0[0]) i0[0] = i; if (j < i0[1]) i0[1] = j; if (k < i0[2]) i0[2] = k; if (i > i1[0]) i1[0] = i; if (j > i1[1]) i1[1] = j; if (k > i1[2]) i1[2] = k;
+      }
+      if (cnt < 8) throw new Error('empty volume');
+      function occ(x, y, z) { return x >= 0 && y >= 0 && z >= 0 && x < nx && y < ny && z < nz && f[x + nx * (y + ny * z)] < 0; }
+      function score(fn) { var inter = 0; for (var z = i0[2]; z <= i1[2]; z++) for (var y = i0[1]; y <= i1[1]; y++) for (var x = i0[0]; x <= i1[0]; x++) if (occ(x, y, z) && fn(x, y, z)) inter++; return inter / Math.max(1, 2 * cnt - inter); }
+      var cx = (i0[0] + i1[0]) / 2, cz = (i0[2] + i1[2]) / 2;
+      var symm = {
+        mirrorX: score(function (x, y, z) { return occ(i0[0] + i1[0] - x, y, z); }),
+        mirrorZ: score(function (x, y, z) { return occ(x, y, i0[2] + i1[2] - z); }),
+        radialY: score(function (x, y, z) { return occ(Math.round(cx - (z - cz)), y, Math.round(cz + (x - cx))); })
+      };
+
+      function buildAscii(plane) {
+        var R = 16, lines = [];
+        for (var r = 0; r < R; r++) {
+          var row = '';
+          for (var c = 0; c < R; c++) {
+            var hit = false;
+            if (plane === 'front') {
+              var gx = Math.round(i0[0] + (c / (R - 1)) * (i1[0] - i0[0]));
+              var gy = Math.round(i1[1] - (r / (R - 1)) * (i1[1] - i0[1]));
+              for (var gz = i0[2]; gz <= i1[2]; gz++) if (occ(gx, gy, gz)) { hit = true; break; }
+            } else if (plane === 'side') {
+              var gz = Math.round(i0[2] + (c / (R - 1)) * (i1[2] - i0[2]));
+              var gy = Math.round(i1[1] - (r / (R - 1)) * (i1[1] - i0[1]));
+              for (var gx = i0[0]; gx <= i1[0]; gx++) if (occ(gx, gy, gz)) { hit = true; break; }
+            } else {
+              var gx = Math.round(i0[0] + (c / (R - 1)) * (i1[0] - i0[0]));
+              var gz = Math.round(i0[2] + (r / (R - 1)) * (i1[2] - i0[2]));
+              for (var gy = i0[1]; gy <= i1[1]; gy++) if (occ(gx, gy, gz)) { hit = true; break; }
+            }
+            row += hit ? '#' : '.';
+          }
+          lines.push(row);
+        }
+        return lines.join('\n');
+      }
+
+      var cellV = new Int32Array(nx * ny * nz).fill(-1), pos = [], vc = 0, vals = new Float32Array(8);
+      for (k = 0; k < nz - 1; k++) for (j = 0; j < ny - 1; j++) for (i = 0; i < nx - 1; i++) {
+        var mask = 0, c8;
+        for (c8 = 0; c8 < 8; c8++) { var v = f[(i + (c8 & 1)) + nx * ((j + ((c8 >> 1) & 1)) + ny * (k + ((c8 >> 2) & 1)))]; vals[c8] = v; if (v < 0) mask |= (1 << c8); }
+        if (mask === 0 || mask === 255) continue;
+        var sx = 0, sy = 0, sz = 0, ne = 0;
+        for (c8 = 0; c8 < 8; c8++) for (var bit = 0; bit < 3; bit++) {
+          if (c8 & (1 << bit)) continue; var c9 = c8 | (1 << bit);
+          if (((mask >> c8) & 1) === ((mask >> c9) & 1)) continue;
+          var t = vals[c8] / (vals[c8] - vals[c9]);
+          sx += (c8 & 1) + ((c9 & 1) - (c8 & 1)) * t; sy += ((c8 >> 1) & 1) + (((c9 >> 1) & 1) - ((c8 >> 1) & 1)) * t; sz += ((c8 >> 2) & 1) + (((c9 >> 2) & 1) - ((c8 >> 2) & 1)) * t; ne++;
+        }
+        pos.push(ox + (i + sx / ne) * cell, oy + (j + sy / ne) * cell, oz + (k + sz / ne) * cell);
+        cellV[i + nx * (j + ny * k)] = vc++;
+      }
+      var tri = [];
+      function cid(p) { return (p[0] < 0 || p[1] < 0 || p[2] < 0 || p[0] > nx - 2 || p[1] > ny - 2 || p[2] > nz - 2) ? -1 : cellV[p[0] + nx * (p[1] + ny * p[2])]; }
+      for (k = 0; k < nz; k++) for (j = 0; j < ny; j++) for (i = 0; i < nx; i++) {
+        var inside = f[i + nx * (j + ny * k)] < 0;
+        for (var ax = 0; ax < 3; ax++) {
+          var x1 = i + (ax === 0 ? 1 : 0), y1 = j + (ax === 1 ? 1 : 0), z1 = k + (ax === 2 ? 1 : 0);
+          if (x1 >= nx || y1 >= ny || z1 >= nz) continue;
+          if (inside === (f[x1 + nx * (y1 + ny * z1)] < 0)) continue;
+          var bI = (ax + 1) % 3, cI = (ax + 2) % 3, p = [i, j, k];
+          var q = [[0, 0], [1, 0], [1, 1], [0, 1]].map(function (o2) { var pp = p.slice(); pp[bI] += o2[0] - 1; pp[cI] += o2[1] - 1; return cid(pp); });
+          if (q[0] < 0 || q[1] < 0 || q[2] < 0 || q[3] < 0) continue;
+          if (!inside) q.reverse();
+          tri.push(q[0], q[1], q[2], q[0], q[2], q[3]);
+        }
+      }
+      if (!tri.length) throw new Error('no surface');
+      var P = new Float32Array(pos), T = new Uint32Array(tri), nV = P.length / 3, nT = T.length / 3;
+      var vol = 0;
+      for (i = 0; i < nT; i++) {
+        var a0 = T[i * 3] * 3, b0 = T[i * 3 + 1] * 3, c0 = T[i * 3 + 2] * 3;
+        vol += P[a0] * (P[b0 + 1] * P[c0 + 2] - P[b0 + 2] * P[c0 + 1]) - P[a0 + 1] * (P[b0] * P[c0 + 2] - P[b0 + 2] * P[c0]) + P[a0 + 2] * (P[b0] * P[c0 + 1] - P[b0 + 1] * P[c0]);
+      }
+      if (vol < 0) for (i = 0; i < nT; i++) { var tmp = T[i * 3 + 1]; T[i * 3 + 1] = T[i * 3 + 2]; T[i * 3 + 2] = tmp; }
+
+      var iters = d.iter == null ? 2 : d.iter;
+      if (iters > 0) {
+        var deg = new Int32Array(nV + 1);
+        for (i = 0; i < nT * 3; i++) deg[T[i] + 1] += 2;
+        for (i = 0; i < nV; i++) deg[i + 1] += deg[i];
+        var fill = new Int32Array(nV), adj = new Int32Array(deg[nV]);
+        for (i = 0; i < nT; i++) for (var e = 0; e < 3; e++) {
+          var va = T[i * 3 + e], vb = T[i * 3 + (e + 1) % 3], vc2 = T[i * 3 + (e + 2) % 3];
+          adj[deg[va] + fill[va]++] = vb; adj[deg[va] + fill[va]++] = vc2;
+        }
+        var Q = new Float32Array(P.length);
+        for (var it = 0; it < iters * 2; it++) {
+          var lam = (it & 1) ? -0.53 : 0.5;
+          for (i = 0; i < nV; i++) {
+            var s0 = deg[i], s1 = deg[i + 1], ax2 = 0, ay2 = 0, az2 = 0, c = s1 - s0;
+            if (c === 0) { Q[i * 3] = P[i * 3]; Q[i * 3 + 1] = P[i * 3 + 1]; Q[i * 3 + 2] = P[i * 3 + 2]; continue; }
+            for (var m = s0; m < s1; m++) { ax2 += P[adj[m] * 3]; ay2 += P[adj[m] * 3 + 1]; az2 += P[adj[m] * 3 + 2]; }
+            Q[i * 3] = P[i * 3] + lam * (ax2 / c - P[i * 3]); Q[i * 3 + 1] = P[i * 3 + 1] + lam * (ay2 / c - P[i * 3 + 1]); Q[i * 3 + 2] = P[i * 3 + 2] + lam * (az2 / c - P[i * 3 + 2]);
+          }
+          P.set(Q);
+        }
+      }
+
+      var bmin = [1e9, 1e9, 1e9], bmax = [-1e9, -1e9, -1e9];
+      for (i = 0; i < nV; i++) for (k = 0; k < 3; k++) { var pv = P[i * 3 + k]; if (pv < bmin[k]) bmin[k] = pv; if (pv > bmax[k]) bmax[k] = pv; }
+      var bc = [(bmin[0] + bmax[0]) / 2, (bmin[1] + bmax[1]) / 2, (bmin[2] + bmax[2]) / 2], bs = [bmax[0] - bmin[0], bmax[1] - bmin[1], bmax[2] - bmin[2]];
+      for (i = 0; i < nV; i++) { P[i * 3] -= bc[0]; P[i * 3 + 1] -= bc[1]; P[i * 3 + 2] -= bc[2]; }
+
+      var mean = [0, 0, 0], C = [[0, 0, 0], [0, 0, 0], [0, 0, 0]];
+      for (i = 0; i < nV; i++) for (k = 0; k < 3; k++) mean[k] += P[i * 3 + k] / nV;
+      for (i = 0; i < nV; i++) { var dv = [P[i * 3] - mean[0], P[i * 3 + 1] - mean[1], P[i * 3 + 2] - mean[2]]; for (j = 0; j < 3; j++) for (k = 0; k < 3; k++) C[j][k] += dv[j] * dv[k] / nV; }
+      var eg = jacobi(C), ord = [0, 1, 2].sort(function (a, b) { return eg.vals[b] - eg.vals[a]; });
+      var axes = ord.map(function (c) { return [eg.vecs[0][c], eg.vecs[1][c], eg.vecs[2][c]]; });
+      var skew = [0, 0, 0];
+      for (i = 0; i < nV; i++) for (k = 0; k < 3; k++) {
+        var pr = (P[i * 3] - mean[0]) * axes[k][0] + (P[i * 3 + 1] - mean[1]) * axes[k][1] + (P[i * 3 + 2] - mean[2]) * axes[k][2];
+        skew[k] += pr * pr * pr;
+      }
+      for (k = 0; k < 2; k++) if (skew[k] < 0) axes[k] = [-axes[k][0], -axes[k][1], -axes[k][2]];
+      axes[2] = [axes[0][1] * axes[1][2] - axes[0][2] * axes[1][1], axes[0][2] * axes[1][0] - axes[0][0] * axes[1][2], axes[0][0] * axes[1][1] - axes[0][1] * axes[1][0]];
+
+      var pmin = [1e9, 1e9, 1e9], pmax = [-1e9, -1e9, -1e9];
+      for (i = 0; i < nV; i++) for (k = 0; k < 3; k++) { var pr2 = P[i * 3] * axes[k][0] + P[i * 3 + 1] * axes[k][1] + P[i * 3 + 2] * axes[k][2]; if (pr2 < pmin[k]) pmin[k] = pr2; if (pr2 > pmax[k]) pmax[k] = pr2; }
+      var pe = [pmax[0] - pmin[0], pmax[1] - pmin[1], pmax[2] - pmin[2]];
+
+      var midS = [0, 0, 0], midN = 0, endS = [0, 0, 0], endN = 0, span0 = Math.max(pe[0], 1e-6);
+      for (i = 0; i < nV; i++) {
+        var px_ = P[i * 3], py_ = P[i * 3 + 1], pz_ = P[i * 3 + 2];
+        var t0 = ((px_ * axes[0][0] + py_ * axes[0][1] + pz_ * axes[0][2]) - pmin[0]) / span0;
+        if (t0 >= 0.34 && t0 <= 0.66) { midS[0] += px_; midS[1] += py_; midS[2] += pz_; midN++; }
+        else if (t0 <= 0.16 || t0 >= 0.84) { endS[0] += px_; endS[1] += py_; endS[2] += pz_; endN++; }
+      }
+      var bendDir = [0, 0, 0], bendMag = 0;
+      if (midN > 0 && endN > 0) {
+        var bx = midS[0] / midN - endS[0] / endN;
+        var by = midS[1] / midN - endS[1] / endN;
+        var bz = midS[2] / midN - endS[2] / endN;
+        var dot0 = bx * axes[0][0] + by * axes[0][1] + bz * axes[0][2];
+        bx -= dot0 * axes[0][0]; by -= dot0 * axes[0][1]; bz -= dot0 * axes[0][2];
+        var bl = Math.sqrt(bx * bx + by * by + bz * bz);
+        bendMag = bl / span0;
+        if (bl > 1e-5) bendDir = [bx / bl, by / bl, bz / bl];
+      }
+
+      var NB = 10, sY = [];
+      for (var b = 0; b < NB; b++) sY.push([1e9, -1e9, 1e9, -1e9]);
+      for (i = 0; i < nV; i++) {
+        var px2 = P[i * 3], py2 = P[i * 3 + 1], pz2 = P[i * 3 + 2];
+        var by2 = Math.max(0, Math.min(NB - 1, Math.floor((py2 + bs[1] / 2) / Math.max(bs[1], 1e-6) * NB))), r1 = sY[by2];
+        if (px2 < r1[0]) r1[0] = px2; if (px2 > r1[1]) r1[1] = px2; if (pz2 < r1[2]) r1[2] = pz2; if (pz2 > r1[3]) r1[3] = pz2;
+      }
+      var sliceY = sY.map(function (r, bi) { return r[1] < r[0] ? { t: (bi + 0.5) / NB, w: 0, d: 0 } : { t: (bi + 0.5) / NB, w: (r[1] - r[0]) / Math.max(bs[0], 1e-6), d: (r[3] - r[2]) / Math.max(bs[2], 1e-6) }; });
+
+      var fn = new Float32Array(nT * 3), vn = new Float32Array(nV * 3);
+      for (i = 0; i < nT; i++) {
+        var A = T[i * 3] * 3, B = T[i * 3 + 1] * 3, Cc = T[i * 3 + 2] * 3;
+        var e1x = P[B] - P[A], e1y = P[B + 1] - P[A + 1], e1z = P[B + 2] - P[A + 2], e2x = P[Cc] - P[A], e2y = P[Cc + 1] - P[A + 1], e2z = P[Cc + 2] - P[A + 2];
+        var nxv = e1y * e2z - e1z * e2y, nyv = e1z * e2x - e1x * e2z, nzv = e1x * e2y - e1y * e2x;
+        fn[i * 3] = nxv; fn[i * 3 + 1] = nyv; fn[i * 3 + 2] = nzv;
+        for (var cc = 0; cc < 3; cc++) { var vi2 = T[i * 3 + cc] * 3; vn[vi2] += nxv; vn[vi2 + 1] += nyv; vn[vi2 + 2] += nzv; }
+      }
+      var uv = new Float32Array(nV * 2), md = Math.max(bs[0], bs[1], bs[2], 1e-6);
+      for (i = 0; i < nV; i++) {
+        var l3 = Math.sqrt(vn[i * 3] * vn[i * 3] + vn[i * 3 + 1] * vn[i * 3 + 1] + vn[i * 3 + 2] * vn[i * 3 + 2]) || 1;
+        vn[i * 3] /= l3; vn[i * 3 + 1] /= l3; vn[i * 3 + 2] /= l3;
+        var ax_ = Math.abs(vn[i * 3]), ay_ = Math.abs(vn[i * 3 + 1]), az_ = Math.abs(vn[i * 3 + 2]);
+        uv[i * 2] = (ay_ >= ax_ && ay_ >= az_ ? P[i * 3] : (ax_ >= az_ ? P[i * 3 + 2] : P[i * 3])) / md + 0.5;
+        uv[i * 2 + 1] = (ay_ >= ax_ && ay_ >= az_ ? P[i * 3 + 2] : P[i * 3 + 1]) / md + 0.5;
+      }
+      var out = {
+        positions: P, normals: vn, uvs: uv, indices: T,
+        bbox: { center: bc, size: bs }, pca: { axes: axes, extents: pe, pmin: pmin, pmax: pmax, bend: { dir: bendDir, mag: bendMag } },
+        symmetry: symm, sliceY: sliceY,
+        ascii: { front: buildAscii('front'), side: buildAscii('side'), top: buildAscii('top') },
+        tris: nT
+      };
+      return { out: out, tr: [P.buffer, vn.buffer, uv.buffer, T.buffer] };
+    }
+  }
+
+  let worker = null, wid = 0;
+  const pend = new Map();
+  function getWorker() {
+    if (worker) return worker;
+    const url = URL.createObjectURL(new Blob(['(' + workerMain.toString() + ')();'], { type: 'application/javascript' }));
+    worker = new Worker(url); setTimeout(() => URL.revokeObjectURL(url), 8000);
+    worker.onmessage = (e) => { const m = e.data, p = pend.get(m.id); if (!p) return; pend.delete(m.id); m.ok ? p.res(m.out) : p.rej(new Error(m.err)); };
+    worker.onerror = () => { pend.forEach((p) => p.rej(new Error('worker error'))); pend.clear(); };
+    return worker;
+  }
+  const runWorker = (payload) => new Promise((res, rej) => {
+    const id = ++wid;
+    const t = setTimeout(() => { pend.delete(id); try { worker && worker.terminate(); } catch (_) {} worker = null; rej(new Error('mesh worker timeout')); }, 15000);
+    pend.set(id, { res: (v) => { clearTimeout(t); res(v); }, rej: (e) => { clearTimeout(t); rej(e); } });
+    getWorker().postMessage(Object.assign({ id }, payload));
+  });
+
+  function geoFromOut(o) {
+    const g = new THREE.BufferGeometry();
+    g.setAttribute('position', new THREE.BufferAttribute(o.positions, 3));
+    g.setAttribute('normal', new THREE.BufferAttribute(o.normals, 3));
+    g.setAttribute('uv', new THREE.BufferAttribute(o.uvs, 2));
+    if (o.indices) g.setIndex(new THREE.BufferAttribute(o.indices, 1));
+    g.computeBoundingBox(); g.computeBoundingSphere(); return g;
+  }
+
+  // ------------------------------------------------------------------ Smoothed Live Stroke Tubes & Cursor
+  function makeStrokeMat(hex) {
+    const col = new THREE.Color(hex);
+    return new THREE.MeshStandardMaterial({
+      color: col, emissive: col.clone().multiplyScalar(0.24),
+      roughness: 0.34, metalness: 0.14, side: THREE.DoubleSide
+    });
+  }
+  const cursorMat = new THREE.MeshBasicMaterial({ color: activeColor().hex, transparent: true, opacity: 0.78, depthWrite: false });
+  cursorMat.userData.shared = true;
+  const cursorGeo = new THREE.SphereGeometry(1, 14, 10);
+  cursorGeo.userData.keep = true;
+  disposers.push(() => { cursorMat.dispose(); cursorGeo.dispose(); });
+
+  function buildTubeGeo(pts, radii, radial = 10) {
+    const curve = pts.length > 2 ? new THREE.CatmullRomCurve3(pts, false, 'centripetal') : new THREE.LineCurve3(pts[0], pts[pts.length - 1]);
+    const segs = Math.min(Math.max(pts.length * 2, 4), 480), fr = curve.computeFrenetFrames(segs, false);
+    const pos = [], idx = [], p = new V3();
+    const rAt = (t) => { const f = t * (radii.length - 1), i = Math.floor(f), j = Math.min(i + 1, radii.length - 1); return radii[i] + (radii[j] - radii[i]) * (f - i); };
+    for (let i = 0; i <= segs; i++) {
+      const t = i / segs; curve.getPointAt(t, p); const r = rAt(t), N = fr.normals[i], B = fr.binormals[i];
+      for (let k = 0; k < radial; k++) { const a = k / radial * Math.PI * 2, c = Math.cos(a), s = Math.sin(a); pos.push(p.x + (N.x * c + B.x * s) * r, p.y + (N.y * c + B.y * s) * r, p.z + (N.z * c + B.z * s) * r); }
+    }
+    for (let i = 0; i < segs; i++) for (let k = 0; k < radial; k++) {
+      const a = i * radial + k, b = i * radial + (k + 1) % radial, c = (i + 1) * radial + k, d = (i + 1) * radial + (k + 1) % radial; idx.push(a, b, c, b, d, c);
+    }
+    const c0 = pos.length / 3; pos.push(pts[0].x, pts[0].y, pts[0].z); const c1 = c0 + 1; pos.push(pts[pts.length - 1].x, pts[pts.length - 1].y, pts[pts.length - 1].z);
+    for (let k = 0; k < radial; k++) { idx.push(c0, (k + 1) % radial, k); idx.push(c1, segs * radial + k, segs * radial + (k + 1) % radial); }
+    const g = new THREE.BufferGeometry(); g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3)); g.setIndex(idx); g.computeVertexNormals(); return g;
+  }
+
+  function newRawGroup() {
+    const g = new THREE.Group(); g.name = 'sculpt_raw_strokes'; g.userData.grabbable = false; g.visible = true; APP.scene.add(g);
+    S.rawGroup = g; return g;
+  }
+  function strokeMesh(s) {
+    if (s.pts.length < 2) return;
+    if (!S.rawGroup || !S.rawGroup.parent) newRawGroup();
+    const g = buildTubeGeo(s.pts, s.radii);
+    if (!s.mesh) {
+      s.mat = makeStrokeMat(s.color);
+      s.mesh = new THREE.Mesh(g, s.mat);
+      s.mesh.frustumCulled = false; s.mesh.userData.grabbable = false;
+      S.rawGroup.add(s.mesh);
+    } else {
+      s.mesh.geometry.dispose(); s.mesh.geometry = g;
+    }
+  }
+  function startStroke(id, pos, pr) {
+    if (!S.strokes.length && S.cur.size === 0) S.viewFwd = flatFwd();
+    const ac = activeColor();
+    const s = { pts: [], radii: [], color: ac.hex, colorName: ac.name, mesh: null, mat: null, lastBuild: 0 };
+    S.cur.set(id, s); addPoint(s, pos, pr, true);
+  }
+  function addPoint(s, pos, pr, force) {
+    const baseR = S.mode === 'COLOR' ? Math.min(S.brushRadius * 0.45, 0.008) : S.brushRadius;
+    const r = baseR * (0.85 + 0.30 * clamp(pr, 0, 1)), last = s.pts[s.pts.length - 1];
+    const minStep = S.mode === 'EDIT' ? Math.max(0.009, r * 0.65) : Math.max(0.015, r * 0.90);
+    if (last && !force && last.distanceTo(pos) < minStep) return;
+    s.pts.push(last ? last.clone().lerp(pos, 0.45) : pos.clone()); s.radii.push(r);
+    const now = performance.now();
+    if (S.mode !== 'COLOR' && s.pts.length >= 2 && now - s.lastBuild > 55) { s.lastBuild = now; strokeMesh(s); }
+  }
+  function endStroke(id) {
+    const s = S.cur.get(id); if (!s) return; S.cur.delete(id);
+    if (s.pts.length < 2) { if (s.mesh) { S.rawGroup?.remove(s.mesh); s.mesh.geometry.dispose(); s.mat?.dispose(); } return; }
+    if (S.mode !== 'COLOR') strokeMesh(s);
+    S.strokes.push(s); S.dirty = true;
+  }
+  const endAllStrokes = () => { for (const id of Array.from(S.cur.keys())) endStroke(id); };
+  const strokeLen = (s) => { let l = 0; for (let i = 1; i < s.pts.length; i++) l += s.pts[i].distanceTo(s.pts[i - 1]); return l; };
+  function discardStrokes() {
+    for (const s of S.strokes) if (s.mesh) { S.rawGroup?.remove(s.mesh); s.mesh.geometry.dispose(); s.mat?.dispose(); }
+    S.strokes = []; S.cur.clear(); S.dirty = true;
+  }
+
+  // ------------------------------------------------------------------ Hand-Height Workbench Floor
+  let workFloor = null;
+  function ensureWorkFloor() {
+    if (workFloor) return workFloor;
+    const grp = new THREE.Group(); grp.name = 'NXR_Sculpt_WorkFloor';
+    const slab = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.92, 0.94, 0.024, 48),
+      new THREE.MeshPhysicalMaterial({ color: 0x0c1e30, roughness: 0.16, metalness: 0.25, transparent: true, opacity: 0.74, clearcoat: 1.0 })
+    );
+    slab.receiveShadow = true;
+    const rim = new THREE.Mesh(new THREE.TorusGeometry(0.93, 0.007, 10, 56), new THREE.MeshBasicMaterial({ color: 0x00f0b4, transparent: true, opacity: 0.85 }));
+    rim.rotation.x = Math.PI / 2; rim.position.y = 0.012;
+    grp.add(slab, rim); grp.visible = false; APP.scene.add(grp); workFloor = grp; return grp;
+  }
+  function placeWorkFloorAtHandHeight(refWorldPos) {
+    const wf = ensureWorkFloor(), hp = headPos(), f = flatFwd();
+    const rh = APP.hands?.right?.active ? APP.hands.right.pos : null;
+    const lh = APP.hands?.left?.active ? APP.hands.left.pos : null;
+    const handY = rh ? rh.y : (lh ? lh.y : (hp.y - 0.36));
+    const pos = refWorldPos ? refWorldPos.clone() : hp.clone().addScaledVector(f, 0.78);
+    pos.y = clamp(refWorldPos ? (refWorldPos.y - 0.24) : (handY - 0.16), 0.14, hp.y + 0.05);
+    wf.position.copy(pos); wf.visible = true;
+  }
+  function toggleGravity(force) {
+    S.gravityOn = typeof force === 'boolean' ? force : !S.gravityOn;
+    if (S.gravityOn) {
+      placeWorkFloorAtHandHeight();
+      for (const ent of rigidBodies) {
+        if (ent.rb) ent.rb.sleeping = false;
+        if (ent.physics) ent.physics.gravity = true;
+      }
+      toast('Rigid-Body Gravity ON + Workbench Shelf', 2200);
+    } else {
+      if (workFloor) workFloor.visible = false;
+      for (const ent of rigidBodies) {
+        if (ent.physics) ent.physics.gravity = false;
+      }
+      toast('Zero-G Inertia Physics ON', 1600);
+    }
+    S.dirty = true;
+  }
+
+  // ------------------------------------------------------------------ Full 3D Rigid-Body Physics (Synced with vr_rigged_arms!)
+  const rigidBodies = [];
+  const tmpSupportPt = new V3(), tmpVpt = new V3(), tmpR = new V3(), tmpTorque = new V3(), tmpAngQ = new THREE.Quaternion();
+  const tmpOtherBox = new THREE.Box3();
+
+  function initRigidBody(ent, root, pinnedToParent = false) {
+    if (!ent || !root) return;
+    root.updateMatrixWorld(true);
+    const invRoot = root.matrixWorld.clone().invert();
+    const localBox = new THREE.Box3();
+    const subBoxes = [];
+
+    root.traverse((m) => {
+      if (m.isMesh && m.geometry) {
+        m.geometry.computeBoundingBox();
+        if (m.geometry.boundingBox) {
+          const b = m.geometry.boundingBox.clone().applyMatrix4(invRoot.clone().multiply(m.matrixWorld));
+          localBox.union(b);
+          if (subBoxes.length < 22) subBoxes.push(b);
+        }
+      }
+    });
+    if (localBox.isEmpty()) localBox.set(new V3(-0.1, -0.1, -0.1), new V3(0.1, 0.1, 0.1));
+    if (!subBoxes.length) subBoxes.push(localBox.clone());
+
+    const sz = localBox.getSize(new V3());
+    const lx0 = localBox.min.x, lx1 = localBox.max.x, ly0 = localBox.min.y, ly1 = localBox.max.y, lz0 = localBox.min.z, lz1 = localBox.max.z;
+    const lcx = (lx0 + lx1) * 0.5, lcy = (ly0 + ly1) * 0.5, lcz = (lz0 + lz1) * 0.5;
+
+    const supportPts = [
+      new V3(lx0, ly0, lz0), new V3(lx1, ly0, lz0), new V3(lx0, ly1, lz0), new V3(lx1, ly1, lz0),
+      new V3(lx0, ly0, lz1), new V3(lx1, ly0, lz1), new V3(lx0, ly1, lz1), new V3(lx1, ly1, lz1),
+      new V3(lcx, ly0, lcz), new V3(lcx, ly1, lcz), new V3(lx0, lcy, lcz), new V3(lx1, lcy, lcz),
+      new V3(lcx, lcy, lz0), new V3(lcx, lcy, lz1)
+    ];
+
+    const vol = Math.max(0.001, sz.x * sz.y * sz.z);
+    const mass = clamp(vol * 38.0, 0.4, 10.0);
+    const radius = Math.max(0.05, sz.length() * 0.44);
+    const inertia = Math.max(0.020, mass * radius * radius * 0.55);
+
+    ent.rb = {
+      localBox, subBoxes, supportPts, radius, mass, invMass: 1 / mass, invInertia: 1 / inertia,
+      vel: new V3(), angVel: new V3(), bounce: 0.28, friction: 0.65,
+      handGrabbed: false, sleeping: false, sleepTimer: 0, pinnedToParent: !!pinnedToParent,
+      prevMinY: root.position.y + ly0,
+      lastPos: root.position.clone(),
+      lastSyncedVel: new V3(),
+      density: /stone|metal|iron|sword|hammer|axe|car|robot/i.test(ent.name || '') ? 1.45 : 0.55
+    };
+    if (!rigidBodies.includes(ent)) rigidBodies.push(ent);
+  }
+
+  const tmpInvM = new THREE.Matrix4(), tmpLocalPt = new V3(), tmpBoxClamped = new V3(), tmpWorldClamped = new V3();
+  function queryEntitySurface(ent, worldPt, padRadius = 0.04) {
+    const rb = ent.rb;
+    if (!rb) return null;
+    ent.group.updateMatrixWorld(true);
+    tmpInvM.copy(ent.group.matrixWorld).invert();
+    tmpLocalPt.copy(worldPt).applyMatrix4(tmpInvM);
+
+    let bestDistSq = Infinity, bestInside = false;
+    const bestLocalClosest = new V3();
+
+    for (let i = 0; i < rb.subBoxes.length; i++) {
+      const b = rb.subBoxes[i];
+      if (b.containsPoint(tmpLocalPt)) {
+        bestInside = true; bestDistSq = 0; bestLocalClosest.copy(tmpLocalPt); break;
+      }
+      b.clampPoint(tmpLocalPt, tmpBoxClamped);
+      const dSq = tmpLocalPt.distanceToSquared(tmpBoxClamped);
+      if (dSq < bestDistSq) { bestDistSq = dSq; bestLocalClosest.copy(tmpBoxClamped); }
+    }
+
+    tmpWorldClamped.copy(bestLocalClosest).applyMatrix4(ent.group.matrixWorld);
+    const dist = bestInside ? 0 : Math.sqrt(bestDistSq);
+    return { inside: bestInside, dist, near: bestInside || dist <= padRadius, closest: tmpWorldClamped.clone() };
+  }
+
+  function findWaterSurfaceAt(px, pz) {
+    let waterY = null;
+    for (const e of APP.entities || []) {
+      if (!e || !e.group?.parent || e.category !== 'world_fx') continue;
+      if (/water|ocean|sea|pool|river|lake|fluid/i.test(e.name || '')) {
+        tmpOtherBox.setFromObject(e.group);
+        if (!tmpOtherBox.isEmpty() && px >= tmpOtherBox.min.x && px <= tmpOtherBox.max.x && pz >= tmpOtherBox.min.z && pz <= tmpOtherBox.max.z) {
+          waterY = Math.max(waterY ?? -99, tmpOtherBox.max.y);
+        }
+      }
+    }
+    return waterY;
+  }
+
+  function stepRigidBodies(dt) {
+    if (APP.chronos?.frozen) return;
+    const safeDt = Math.min(0.025, Math.max(0.004, dt || 0.016));
+
+    for (let i = rigidBodies.length - 1; i >= 0; i--) {
+      const ent = rigidBodies[i];
+      if (!ent || !ent.group?.parent) { rigidBodies.splice(i, 1); continue; }
+
+      ent.grabbable = true;
+      const rb = ent.rb;
+      if (!rb) continue;
+
+      if (ent.isHeld || rb.handGrabbed) {
+        rb.sleeping = false; rb.sleepTimer = 0; rb.pinnedToParent = false;
+        const posDelta = tmpVpt.subVectors(ent.group.position, rb.lastPos);
+        const instVel = posDelta.divideScalar(safeDt);
+        if (instVel.lengthSq() < 256) rb.vel.lerp(instVel, 0.5);
+        rb.lastPos.copy(ent.group.position);
+
+        ent.group.updateMatrixWorld(true);
+        let mnY = Infinity;
+        for (let k = 0; k < rb.supportPts.length; k++) {
+          tmpSupportPt.copy(rb.supportPts[k]).applyMatrix4(ent.group.matrixWorld);
+          if (tmpSupportPt.y < mnY) mnY = tmpSupportPt.y;
+        }
+        rb.prevMinY = mnY;
+        if (ent.physics) rb.lastSyncedVel.copy(ent.physics.vel || rb.vel);
+        continue;
+      }
+
+      if (ent.physics) {
+        if (ent.physics.enabled) ent.physics.enabled = false;
+        if (ent.physics.vel && ent.physics.vel.distanceToSquared(rb.lastSyncedVel) > 1e-6) {
+          rb.vel.copy(ent.physics.vel); rb.sleeping = false; rb.pinnedToParent = false; rb.sleepTimer = 0;
+        }
+      }
+      if (ent.group.position.distanceToSquared(rb.lastPos) > 1e-7) {
+        rb.sleeping = false; rb.pinnedToParent = false; rb.sleepTimer = 0;
+      }
+
+      if (rb.pinnedToParent) {
+        rb.vel.set(0, 0, 0); rb.angVel.set(0, 0, 0); rb.lastPos.copy(ent.group.position);
+        if (ent.physics?.vel) { ent.physics.vel.set(0, 0, 0); rb.lastSyncedVel.set(0, 0, 0); }
+        continue;
+      }
+
+      const palmSupported = !!(ent.physics && S.gravityOn && ent.physics.gravity === false);
+      const applyGravity = S.gravityOn && !palmSupported;
+
+      if (!applyGravity && !palmSupported && rb.vel.lengthSq() < 1e-5 && rb.angVel.lengthSq() < 1e-5) {
+        rb.vel.set(0, 0, 0); rb.angVel.set(0, 0, 0); rb.lastPos.copy(ent.group.position);
+        if (ent.physics?.vel) { ent.physics.vel.set(0, 0, 0); rb.lastSyncedVel.set(0, 0, 0); }
+        continue;
+      }
+      if (rb.sleeping && !palmSupported) { rb.lastPos.copy(ent.group.position); continue; }
+
+      if (applyGravity) rb.vel.y -= 9.81 * safeDt;
+      const linDrag = applyGravity ? 0.975 : (palmSupported ? 0.96 : 0.945);
+      const angDrag = applyGravity ? 0.91 : 0.93;
+      rb.vel.multiplyScalar(Math.pow(linDrag, safeDt * 60));
+      rb.angVel.multiplyScalar(Math.pow(angDrag, safeDt * 60));
+      rb.vel.clampLength(0, 12.0);
+      rb.angVel.clampLength(0, 12.0);
+
+      ent.group.position.addScaledVector(rb.vel, safeDt);
+      const angSpd = rb.angVel.length();
+      if (angSpd > 1e-4) {
+        tmpAngQ.setFromAxisAngle(tmpVpt.copy(rb.angVel).divideScalar(angSpd), angSpd * safeDt);
+        ent.group.quaternion.premultiply(tmpAngQ).normalize();
+      }
+
+      const waterY = findWaterSurfaceAt(ent.group.position.x, ent.group.position.z);
+      let supportY = 0;
+      const px = ent.group.position.x, pz = ent.group.position.z;
+      if (workFloor && workFloor.visible) {
+        const wfTop = workFloor.position.y + 0.012;
+        if (Math.hypot(px - workFloor.position.x, pz - workFloor.position.z) <= 0.94 && rb.prevMinY >= wfTop - 0.12) {
+          supportY = Math.max(supportY, wfTop);
+        }
+      }
+      for (const pl of APP.planes || []) {
+        if (pl.orientation === 'horizontal' && px >= pl.box.min.x && px <= pl.box.max.x && pz >= pl.box.min.z && pz <= pl.box.max.z) {
+          if (rb.prevMinY >= pl.pos.y - 0.10) supportY = Math.max(supportY, pl.pos.y);
+        }
+      }
+
+      ent.group.updateMatrixWorld(true);
+      let deepestPen = 0, hitCount = 0, minWorldY = Infinity, maxWorldY = -Infinity;
+      const avgContact = new V3();
+      for (let k = 0; k < rb.supportPts.length; k++) {
+        tmpSupportPt.copy(rb.supportPts[k]).applyMatrix4(ent.group.matrixWorld);
+        if (tmpSupportPt.y < minWorldY) minWorldY = tmpSupportPt.y;
+        if (tmpSupportPt.y > maxWorldY) maxWorldY = tmpSupportPt.y;
+        const pen = supportY - tmpSupportPt.y;
+        if (pen > 0) { if (pen > deepestPen) deepestPen = pen; avgContact.add(tmpSupportPt); hitCount++; }
+      }
+
+      if (waterY !== null && minWorldY < waterY) {
+        const subFrac = clamp((waterY - minWorldY) / Math.max(0.05, maxWorldY - minWorldY), 0, 1);
+        rb.vel.y += (9.81 / rb.density) * subFrac * safeDt;
+        rb.vel.multiplyScalar(Math.pow(0.88, safeDt * 60));
+        rb.angVel.multiplyScalar(Math.pow(0.86, safeDt * 60));
+      }
+
+      if (hitCount > 0 && deepestPen > 0) {
+        ent.group.position.y += deepestPen;
+        minWorldY += deepestPen;
+        avgContact.divideScalar(hitCount); avgContact.y = supportY;
+        tmpR.subVectors(avgContact, ent.group.position);
+
+        tmpVpt.crossVectors(rb.angVel, tmpR).add(rb.vel);
+        if (tmpVpt.y < 0) {
+          const e = tmpVpt.y < -0.55 ? rb.bounce : 0.0;
+          const rCrossN = new V3().crossVectors(tmpR, UP);
+          const denom = rb.invMass + rCrossN.lengthSq() * rb.invInertia;
+          const jn = -(1 + e) * tmpVpt.y / Math.max(1e-4, denom);
+          rb.vel.y += jn * rb.invMass;
+          tmpTorque.crossVectors(tmpR, UP).multiplyScalar(jn * 0.42);
+          rb.angVel.addScaledVector(tmpTorque, rb.invInertia);
+        }
+
+        const vt = new V3(tmpVpt.x, 0, tmpVpt.z), vtLen = vt.length();
+        if (vtLen > 1e-4) {
+          const frictionImp = Math.min(vtLen * rb.mass * 0.45, 9.81 * rb.mass * safeDt * rb.friction);
+          vt.divideScalar(vtLen).multiplyScalar(-frictionImp);
+          rb.vel.addScaledVector(vt, rb.invMass);
+          tmpTorque.crossVectors(tmpR, vt).multiplyScalar(0.32);
+          rb.angVel.addScaledVector(tmpTorque, rb.invInertia);
+        }
+
+        if (hitCount === 1 && applyGravity) {
+          const tip = new V3().crossVectors(tmpR, new V3(0, 9.81 * rb.mass * safeDt * 0.35, 0));
+          rb.angVel.addScaledVector(tip, rb.invInertia);
+        } else {
+          rb.vel.x *= 0.82; rb.vel.z *= 0.82; rb.angVel.multiplyScalar(0.76);
+        }
+
+        if (applyGravity && rb.vel.lengthSq() < 0.015 && rb.angVel.lengthSq() < 0.08 && waterY === null) {
+          rb.sleepTimer += safeDt;
+          if (rb.sleepTimer > 0.22) { rb.vel.set(0, 0, 0); rb.angVel.set(0, 0, 0); rb.sleeping = true; }
+        } else rb.sleepTimer = 0;
+      } else rb.sleepTimer = 0;
+
+      ent.group.updateMatrixWorld(true);
+      for (const other of APP.entities || []) {
+        if (!other || other === ent || other.rb || !other.group?.parent) continue;
+        if (other.isPen || other.category === 'world_fx' || other.category === 'portal' || other.category === 'board') continue;
+        if (other.group === S.rawGroup || other.group.name === 'sculpt_raw_strokes') continue;
+        tmpOtherBox.setFromObject(other.group);
+        if (tmpOtherBox.isEmpty()) continue;
+
+        let bestPen = 0;
+        const bestN = new V3();
+        for (let k = 0; k < rb.supportPts.length; k++) {
+          tmpSupportPt.copy(rb.supportPts[k]).applyMatrix4(ent.group.matrixWorld);
+          if (tmpOtherBox.containsPoint(tmpSupportPt)) {
+            const dx0 = tmpSupportPt.x - tmpOtherBox.min.x, dx1 = tmpOtherBox.max.x - tmpSupportPt.x;
+            const dy0 = tmpSupportPt.y - tmpOtherBox.min.y, dy1 = tmpOtherBox.max.y - tmpSupportPt.y;
+            const dz0 = tmpSupportPt.z - tmpOtherBox.min.z, dz1 = tmpOtherBox.max.z - tmpSupportPt.z;
+            const m = Math.min(dx0, dx1, dy0, dy1, dz0, dz1);
+            if (m > bestPen) {
+              bestPen = m + 0.001;
+              if (m === dy1) bestN.set(0, 1, 0);
+              else if (m === dy0) bestN.set(0, -1, 0);
+              else if (m === dx0) bestN.set(-1, 0, 0);
+              else if (m === dx1) bestN.set(1, 0, 0);
+              else if (m === dz0) bestN.set(0, 0, -1);
+              else bestN.set(0, 0, 1);
+            }
+          }
+        }
+        if (bestPen > 0) {
+          ent.group.position.addScaledVector(bestN, bestPen);
+          const vn = rb.vel.dot(bestN);
+          if (vn < 0) {
+            rb.vel.addScaledVector(bestN, -(1 + (vn < -0.45 ? rb.bounce : 0.0)) * vn);
+            if (bestN.y > 0.65) { rb.vel.x *= 0.82; rb.vel.z *= 0.82; rb.angVel.multiplyScalar(0.8); }
+          }
+        }
+      }
+
+      rb.prevMinY = minWorldY;
+      rb.lastPos.copy(ent.group.position);
+      if (ent.physics?.vel) { ent.physics.vel.copy(rb.vel); rb.lastSyncedVel.copy(rb.vel); }
+    }
+
+    for (let i = 0; i < rigidBodies.length; i++) {
+      const a = rigidBodies[i]; if (!a.rb || a.rb.pinnedToParent) continue;
+      for (let j = i + 1; j < rigidBodies.length; j++) {
+        const b = rigidBodies[j]; if (!b.rb || b.rb.pinnedToParent) continue;
+        if (a.rb.sleeping && b.rb.sleeping) continue;
+        if ((a.isHeld || a.rb.handGrabbed) && (b.isHeld || b.rb.handGrabbed)) continue;
+        const delta = tmpR.subVectors(b.group.position, a.group.position);
+        const minDist = (a.rb.radius + b.rb.radius) * 0.68, dSq = delta.lengthSq();
+        if (dSq > 1e-6 && dSq < minDist * minDist) {
+          const d = Math.sqrt(dSq), n = delta.divideScalar(d), pen = minDist - d;
+          a.rb.sleeping = false; b.rb.sleeping = false;
+          const aStatic = a.isHeld || a.rb.handGrabbed, bStatic = b.isHeld || b.rb.handGrabbed;
+          if (!aStatic && !bStatic) { a.group.position.addScaledVector(n, -pen * 0.5); b.group.position.addScaledVector(n, pen * 0.5); }
+          else if (!aStatic) a.group.position.addScaledVector(n, -pen);
+          else if (!bStatic) b.group.position.addScaledVector(n, pen);
+          const relV = tmpVpt.subVectors(b.rb.vel, a.rb.vel), vn = relV.dot(n);
+          if (vn < 0) {
+            const jImp = -(1 + 0.30) * vn / ((aStatic ? 0 : a.rb.invMass) + (bStatic ? 0 : b.rb.invMass) || 1);
+            if (!aStatic) { a.rb.vel.addScaledVector(n, -jImp * a.rb.invMass); a.rb.angVel.add(new V3(n.z, 0, -n.x).multiplyScalar(jImp * 0.25)); }
+            if (!bStatic) { b.rb.vel.addScaledVector(n, jImp * b.rb.invMass); b.rb.angVel.add(new V3(-n.z, 0, n.x).multiplyScalar(jImp * 0.25)); }
+          }
+        }
+      }
+    }
+  }
+
+  // ------------------------------------------------------------------ Fallback Pinch Grab (Auto-Yields to vr_rigged_arms)
+  const handGrabs = {
+    L: { ent: null, pinching: false, cooldownUntil: 0, offPos: new V3(), offQuat: new THREE.Quaternion(), prevPos: new V3(), prevQuat: new THREE.Quaternion(), vel: new V3(), angVel: new V3() },
+    R: { ent: null, pinching: false, cooldownUntil: 0, offPos: new V3(), offQuat: new THREE.Quaternion(), prevPos: new V3(), prevQuat: new THREE.Quaternion(), vel: new V3(), angVel: new V3() }
+  };
+
+  function releaseProceduralHandGrab(side) {
+    const hg = handGrabs[side];
+    if (!hg || !hg.ent) return;
+    if (hg.ent.rb) {
+      hg.ent.rb.handGrabbed = false; hg.ent.rb.sleeping = false; hg.ent.rb.pinnedToParent = false;
+      hg.ent.rb.vel.copy(hg.vel).clampLength(0, 8.0);
+      hg.ent.rb.angVel.copy(hg.angVel).clampLength(0, 9.0);
+    }
+    hg.ent = null; hg.cooldownUntil = performance.now() + 260;
+  }
+
+  function getJointPos(xrHand, name, out) {
+    const j = xrHand?.joints?.[name];
+    if (!j || j.visible === false) return null;
+    return j.getWorldPosition(out || new V3());
+  }
+
+  function tickProceduralHandGrab(dt) {
+    if (APP.vrArms?.isEnabled?.() && APP.vrArms?.hasLoadedArms?.()) {
+      if (handGrabs.L.ent) releaseProceduralHandGrab('L');
+      if (handGrabs.R.ent) releaseProceduralHandGrab('R');
+      return;
+    }
+    const safeDt = Math.max(0.004, Math.min(0.05, dt || 0.016));
+    const nowMs = performance.now();
+    const hands = [['L', APP.hands?.left], ['R', APP.hands?.right]];
+    const isDrawingNow = S.sculptOn && S.state === 1;
+
+    for (const [side, slot] of hands) {
+      const hg = handGrabs[side];
+      if (!slot || !slot.active || !slot.isHand || !slot.xrHand) {
+        if (hg.ent) releaseProceduralHandGrab(side);
+        hg.pinching = false; continue;
+      }
+      const thumbTip = getJointPos(slot.xrHand, 'thumb-tip');
+      const idxTip = getJointPos(slot.xrHand, 'index-finger-tip');
+      if (!thumbTip || !idxTip) continue;
+
+      const pinchDist = thumbTip.distanceTo(idxTip);
+      hg.pinching = hg.pinching ? (pinchDist < 0.044) : (pinchDist < 0.024);
+      const pinchMid = new V3().lerpVectors(thumbTip, idxTip, 0.5);
+      const handQuat = slot.quat ? slot.quat.clone() : new THREE.Quaternion();
+
+      if (hg.ent) {
+        if (!hg.ent.group?.parent || isDrawingNow || !hg.pinching) { releaseProceduralHandGrab(side); continue; }
+        hg.ent.group.position.lerp(hg.offPos.clone().applyQuaternion(handQuat).add(pinchMid), 0.88);
+        hg.ent.group.quaternion.slerp(handQuat.clone().multiply(hg.offQuat), 0.88);
+        hg.vel.lerp(hg.ent.group.position.clone().sub(hg.prevPos).divideScalar(safeDt), 0.45);
+        hg.prevPos.copy(hg.ent.group.position);
+        const qDelta = hg.ent.group.quaternion.clone().multiply(hg.prevQuat.clone().invert());
+        const angAxis = new V3(qDelta.x, qDelta.y, qDelta.z), angLen = angAxis.length();
+        if (angLen > 1e-5) hg.angVel.lerp(angAxis.divideScalar(angLen).multiplyScalar((2 * Math.atan2(angLen, qDelta.w)) / safeDt), 0.35);
+        hg.prevQuat.copy(hg.ent.group.quaternion);
+        continue;
+      }
+
+      if (isDrawingNow || !hg.pinching || nowMs < hg.cooldownUntil) continue;
+      let bestEnt = null, bestDist = Infinity;
+      for (const ent of rigidBodies) {
+        if (!ent.group?.parent || !ent.rb || ent.rb.handGrabbed || ent.isHeld) continue;
+        const q = queryEntitySurface(ent, pinchMid, 0.06);
+        if (q && q.near && q.dist < bestDist) { bestDist = q.dist; bestEnt = ent; }
+      }
+      if (bestEnt) {
+        hg.ent = bestEnt; bestEnt.rb.handGrabbed = true; bestEnt.rb.sleeping = false; bestEnt.rb.pinnedToParent = false;
+        const invQ = handQuat.clone().invert();
+        hg.offPos.copy(bestEnt.group.position).sub(pinchMid).applyQuaternion(invQ);
+        hg.offQuat.copy(invQ).multiply(bestEnt.group.quaternion);
+        hg.prevPos.copy(bestEnt.group.position); hg.prevQuat.copy(bestEnt.group.quaternion);
+        hg.vel.set(0, 0, 0); hg.angVel.set(0, 0, 0);
+      }
+    }
+  }
+
+  function registerSculptedEntity(rec, root, label, snapMeta) {
+    root.updateMatrixWorld(true);
+    let ent = null;
+    try {
+      ent = APP.registerEntity(root, {
+        name: label, category: 'sculpted', grabbable: true, holdable: false,
+        physics: { enabled: false, gravity: S.gravityOn, vel: new V3() },
+        onGrab(slot) {
+          ent._prevGrabPos = ent.group.position.clone();
+          ent._prevGrabQuat = ent.group.quaternion.clone();
+          ent._throwVel = new V3(); ent._throwAngVel = new V3();
+          if (ent.rb) { ent.rb.sleeping = false; ent.rb.pinnedToParent = false; }
+          try { slot?.gamepad?.hapticActuators?.[0]?.pulse(0.35, 30); } catch (_) {}
+        },
+        onRelease(slot) {
+          if (ent.rb) {
+            ent.rb.sleeping = false; ent.rb.pinnedToParent = false;
+            if (ent._throwVel) ent.rb.vel.copy(ent._throwVel).clampLength(0, 10.0);
+            if (ent._throwAngVel) ent.rb.angVel.copy(ent._throwAngVel).clampLength(0, 10.0);
+          }
+          try { slot?.gamepad?.hapticActuators?.[0]?.pulse(0.2, 20); } catch (_) {}
+        },
+        onUpdate(dt) {
+          if (ent.isHeld && ent._prevGrabPos) {
+            const safeDt = Math.max(0.004, Math.min(0.05, dt || 0.016));
+            ent._throwVel.lerp(ent.group.position.clone().sub(ent._prevGrabPos).divideScalar(safeDt), 0.45);
+            ent._prevGrabPos.copy(ent.group.position);
+            const qd = ent.group.quaternion.clone().multiply(ent._prevGrabQuat.clone().invert());
+            const ax = new V3(qd.x, qd.y, qd.z); const al = ax.length();
+            if (al > 1e-5) ent._throwAngVel.lerp(ax.divideScalar(al).multiplyScalar((2 * Math.atan2(al, qd.w)) / safeDt), 0.35);
+            ent._prevGrabQuat.copy(ent.group.quaternion);
+          }
+        }
+      });
+      initRigidBody(ent, root, !!snapMeta?.wearable);
+      APP.emit?.('entity:created', ent);
+    } catch (_) {}
+    rec.root = root; rec.entity = ent; rec.label = label;
+    return ent;
+  }
+
+  function setupRecordAnimations(rec, root) {
+    if (!rec.animations || !rec.animations.length) return;
+    const mixer = new THREE.AnimationMixer(root);
+    const actions = rec.animations.map((clip) => {
+      const act = mixer.clipAction(clip);
+      act.play();
+      act.paused = !S.glbAnimOn;
+      return act;
+    });
+    rec.mixer = mixer; rec.actions = actions;
+  }
+
+  function finalize(rec, obj, label, targetWorldPos, snapMeta) {
+    if (rec.finalized || rec.cancelled) return;
+    rec.finalized = true;
+    const root = new THREE.Group(); root.name = 'sculpt_' + label; root.add(obj);
+    root.quaternion.copy(rec.yawQ);
+    root.position.copy(targetWorldPos);
+    if (root.userData) delete root.userData._handCol;
+    APP.scene.add(root);
+    root.updateMatrixWorld(true);
+    if (S.gravityOn && !snapMeta?.wearable) placeWorkFloorAtHandHeight(root.position);
+    registerSculptedEntity(rec, root, label, snapMeta);
+    setupRecordAnimations(rec, root);
+    if (rec.magicVFX) {
+      rec.magicVFX.emitBurst(root.position.x, root.position.y, root.position.z, 16, 32, 36);
+      APP.sculptVFX?.pushBurst?.(rec.magicVFX, 1.25);
+      rec.magicVFX = null;
+    }
+    APP.sculptVFX?.cleanHolo?.(rec);
+    toast('✓ ' + label + ' manifested', 2400);
+    setTimeout(() => {
+      if (!S.disposed && !rec.cancelled && rec.root?.parent) APP.sculptAIMode?.verifyLearnedRecord?.(rec);
+    }, 6500);
+  }
+
+  // ------------------------------------------------------------------ Core Manifest & Brush Router
+  async function manifest() {
+    if (S.busy) return;
+
+    // 1. Coloring Brush Mode: finalize stroke & run AI Awareness Fill
+    if (S.mode === 'COLOR') {
+      const strokes = S.strokes.slice();
+      discardStrokes();
+      S.state = 0;
+      S.paintSessionActive = false;
+      if (!APP.coloringBrush) await ensureModuleLoaded('coloring_brush.txt', () => !!APP.coloringBrush);
+      if (!APP.coloringBrush) { toast('coloring_brush.txt not loaded!', 2600); return; }
+
+      const hint = S.nameMode === 'said' ? S.hint : null;
+      S.hint = null; S.busy = true; S.dirty = true;
+      setStatus(S.awarenessFillOn ? 'AI Awareness Fill…' : 'Applying paint…', 'busy');
+      try {
+        const res = await APP.coloringBrush.finishPaintSession({
+          strokes,
+          colorHex: activeColor().hex,
+          colorName: activeColor().name,
+          awarenessFill: S.awarenessFillOn,
+          hint,
+          onStatus: setStatus
+        });
+        if (res?.undoRecord) {
+          S.undo.push(res.undoRecord);
+          if (S.undo.length > 14) S.undo.shift();
+        }
+        if (res?.ok) setStatus(res.statusText || 'Color applied!', 'ok');
+        else setStatus('Ready to paint', 'ok');
+      } catch (e) {
+        console.warn('[inst4] color error', e);
+        toast('Color Brush error: ' + (e?.message || e), 3000);
+        setStatus('Color error', 'warn');
+      } finally {
+        S.busy = false; S.state = 0; S.dirty = true;
+      }
+      return;
+    }
+
+    // 2. Drawing-Based Modes (AI Mode, Generating Brush, Editing Brush, Dynamic)
+    const strokes = S.strokes.slice(), group = S.rawGroup;
+    let total = 0; strokes.forEach((s) => { total += strokeLen(s); });
+    const minLen = S.mode === 'EDIT' ? 0.025 : MIN_LENGTH;
+    if (!strokes.length || total < minLen) { discardStrokes(); S.state = 0; if (strokes.length) toast('Drawing too small — cancelled'); return; }
+
+    S.state = 2;
+    const hint = S.nameMode === 'said' ? S.hint : null;
+    S.hint = null; S.dirty = true;
+    const fwd = S.viewFwd || flatFwd(), yawQ = yawQuatFor(fwd), inv = yawQ.clone().invert(), tmp = new V3();
+
+    // Editing Brush skips SDF/new-object spawn and edits the closest existing 3D model directly!
+    if (S.mode === 'EDIT') {
+      if (!APP.editingBrush) await ensureModuleLoaded('editing_brush.txt', () => !!APP.editingBrush);
+      if (!APP.sculptAIMode) await ensureModuleLoaded('ai_mode.txt', () => !!APP.sculptAIMode);
+      if (!APP.editingBrush) { discardStrokes(); S.state = 0; toast('editing_brush.txt not loaded!', 2800); return; }
+
+      const rec = { id: ++S.jobId, type: 'edit', strokes, group, yawQ, viewFwd: fwd, cancelled: false };
+      S.undo.push(rec); if (S.undo.length > 14) S.undo.shift();
+      S.active = rec; S.busy = true; S.strokes = []; S.viewFwd = null; newRawGroup(); group.userData.locked = true;
+      const alive = () => S.active === rec && !rec.cancelled;
+
+      try {
+        setStatus('Scanning closest 3D model…', 'busy');
+        const editRes = await APP.editingBrush.editClosestFromStrokes({
+          strokes, group, yawQ, hint,
+          activeColor: activeColor(),
+          customColorPicked: S.customColorPicked,
+          alive,
+          onStatus: setStatus,
+          refreshPhysics: (ent, root) => initRigidBody(ent, root, false)
+        });
+        if (!alive()) return;
+        group.visible = false;
+        if (editRes?.ok) {
+          rec.revertFn = editRes.revertFn;
+          rec.label = editRes.summary || 'Edit';
+          setStatus('Edited: ' + rec.label, 'ok');
+          toast('✓ ' + rec.label, 2600);
+        } else {
+          S.undo.pop();
+          group.visible = true;
+          setStatus(editRes?.reason || 'No editable model nearby', 'warn');
+          toast(editRes?.reason || 'Draw closer to a 3D model to edit it!', 2800);
+        }
+      } catch (e) {
+        console.error('[inst4] edit failed', e);
+        toast('Edit Brush Error: ' + (e?.message || e), 4500);
+        undoLast();
+      } finally {
+        if (S.active === rec) { S.busy = false; S.active = null; }
+        S.state = 0; S.dirty = true;
+      }
+      return;
+    }
+
+    // Standard SDF + Hologram + 4-View Pipeline (AI Mode / Generating Brush / Dynamic)
+    await ensureModuleLoaded('vfx.txt', () => !!APP.sculptVFX);
+    await ensureModuleLoaded('ai_mode.txt', () => !!APP.sculptAIMode);
+
+    const rec = { id: ++S.jobId, strokes, group, temps: [], wired: [], yawQ, rawYawQ: yawQ.clone(), viewFwd: fwd, cancelled: false, finalized: false, mode: S.mode, root: null, entity: null, hinted: !!hint, animations: null, mixer: null, actions: null, material: 'organic' };
+    rec.payload = strokes.map((s) => { const p = new Float32Array(s.pts.length * 3), r = new Float32Array(s.pts.length); s.pts.forEach((v, i) => { tmp.copy(v).applyQuaternion(inv); p[i * 3] = tmp.x; p[i * 3 + 1] = tmp.y; p[i * 3 + 2] = tmp.z; r[i] = s.radii[i]; }); return { p, r }; });
+    let rs = 0, rn = 0; strokes.forEach((s) => s.radii.forEach((r) => { rs += r; rn++; })); rec.avgR = rs / Math.max(rn, 1);
+    S.undo.push(rec); if (S.undo.length > 10) { const old = S.undo.shift(); if (old.group && old.group !== S.rawGroup) disposeDeep(old.group); }
+    S.active = rec; S.busy = true; S.strokes = []; S.viewFwd = null; newRawGroup(); group.userData.locked = true;
+    const alive = () => S.active === rec && !rec.cancelled;
+
+    try {
+      const wb = new THREE.Box3().setFromObject(group);
+      APP.sculptVFX?.makeHolo?.(rec, wb);
+      strokes.forEach((s) => s.mesh && APP.sculptVFX?.holoize?.(rec, s.mesh));
+      const ctrW = wb.getCenter(new V3());
+      if (rec.magicVFX) rec.magicVFX.emitBurst(ctrW.x, ctrW.y, ctrW.z, 22, 34, 40);
+
+      setStatus(hint ? `Preparing "${hint.label}"…` : 'Analyzing Shape, Color & Relations…', 'busy');
+      const base = await runWorker({ strokes: rec.payload, res: 28, smoothK: rec.avgR, iter: 2 });
+      if (!alive()) return;
+
+      const bGeo = geoFromOut(base);
+      const hm = new THREE.Mesh(bGeo, rec.holoMat || new THREE.MeshBasicMaterial({ wireframe: true, color: 0x00ffaa }));
+      hm.frustumCulled = false; hm.userData.own = true;
+      hm.quaternion.copy(yawQ); hm.position.set(base.bbox.center[0], base.bbox.center[1], base.bbox.center[2]).applyQuaternion(yawQ);
+      APP.scene.add(hm); rec.temps.push(hm);
+      if (rec.wireMat) {
+        const wm = new THREE.Mesh(bGeo, rec.wireMat); wm.frustumCulled = false; hm.add(wm); rec.temps.push(wm);
+      }
+      hm.updateMatrixWorld(true);
+      APP.sculptVFX?.holoBoundsUpdate?.(rec, hm);
+
+      const aiMod = APP.sculptAIMode;
+      if (!aiMod) throw new Error('ai_mode.txt not loaded');
+
+      const colorProf = aiMod.extractColorProfile(strokes, base, yawQ, activeColor());
+      const snap = aiMod.render3Views(base, strokes, yawQ, activeColor());
+      const drawCenterWorld = new V3(base.bbox.center[0], base.bbox.center[1], base.bbox.center[2]).applyQuaternion(yawQ);
+      const nearby = aiMod.getNearbySceneObjects(drawCenterWorld, S.undo, S.active, S.rawGroup);
+
+      const finishWithRelationAndMorph = async (holder, spec) => {
+        rec.material = spec.material || 'organic';
+        const snapRes = aiMod.applyRelationSnap(holder, spec.label, drawCenterWorld, yawQ, nearby, spec.relation);
+        rec.yawQ.copy(snapRes.yawQ);
+        if (snapRes.snappedTo) toast(`✨ Fitted "${spec.label}" onto "${snapRes.snappedTo}" (${snapRes.anchor})`, 2400);
+        group.visible = false;
+        if (APP.sculptVFX?.morphInto) {
+          await APP.sculptVFX.morphInto(rec, holder, base, spec.label, alive, snapRes.centerWorld, snapRes, finalize);
+        } else {
+          finalize(rec, holder, spec.label, snapRes.centerWorld, snapRes);
+        }
+      };
+
+      // Mode C: Dynamic Sculpt
+      if (S.mode === 'C') {
+        if (APP.dynamicSculpt?.manifest) {
+          setStatus('Running Dynamic Sculpt…', 'busy');
+          const dynRes = await APP.dynamicSculpt.manifest({
+            strokes, base, hint, snap, yawQ, color: colorProf.dominant.hex,
+            colorProfile: colorProf, nearby,
+            centerWorld: drawCenterWorld.clone(), rec, alive
+          });
+          if (!alive()) return;
+          if (dynRes?.ok) {
+            if (rec.magicVFX) {
+              rec.magicVFX.emitBurst(ctrW.x, ctrW.y, ctrW.z, 18, 26, 30);
+              APP.sculptVFX?.pushBurst?.(rec.magicVFX, 1.0);
+              rec.magicVFX = null;
+            }
+            group.visible = false;
+            APP.sculptVFX?.cleanHolo?.(rec);
+            rec.root = dynRes.group || null;
+            rec.entity = dynRes.entity || null;
+            rec.label = dynRes.label || 'Dynamic Shape';
+            if (rec.entity) rec.entity.grabbable = true;
+            toast('✓ ' + rec.label + ' created!', 2400);
+            return;
+          }
+        } else {
+          toast('dynamic_sculpt.txt not loaded — using AI Mode', 2400);
+        }
+      }
+
+      // Generating Brush: Analyze & spawn aligned matching GLB from assets/glb/...
+      if (S.mode === 'GEN') {
+        await ensureModuleLoaded('generating_brush.txt', () => !!APP.generatingBrush);
+        if (APP.generatingBrush) {
+          const genRes = await APP.generatingBrush.manifestFromDrawing({
+            strokes, base, hint, snap, yawQ, nearby, colorProf,
+            customColorPicked: S.customColorPicked, activeColor: activeColor(),
+            alive, onStatus: setStatus
+          });
+          if (!alive()) return;
+          if (genRes?.holder && genRes?.spec) {
+            rec.animations = genRes.animations || [];
+            await finishWithRelationAndMorph(genRes.holder, genRes.spec);
+            return;
+          }
+        }
+      }
+
+      // Pure AI Mode (ai_mode.txt — NO GLB spawn!)
+      await aiMod.manifestAI({
+        strokes, base, hint, snap, yawQ, nearby, colorProf,
+        customColorPicked: S.customColorPicked, activeColor: activeColor(),
+        alive, onStatus: setStatus, finishWithRelationAndMorph
+      });
+    } catch (e) {
+      if (!rec.cancelled) {
+        console.error('[inst4] manifest failed', e);
+        toast('Sculpt Error: ' + (e && e.message || e), 5000);
+        undoLast();
+      }
+    } finally {
+      if (S.active === rec && rec.root) { S.busy = false; S.active = null; setStatus('Done: ' + (rec.label || 'Model'), 'ok'); }
+      if (S.active === rec && !rec.root) { S.busy = false; S.active = null; }
+      S.state = 0; S.dirty = true;
+    }
+  }
+
+  // ------------------------------------------------------------------ Non-Destructive Undo & Clear
+  function removeManifestedRecord(rec) {
+    if (!rec) return;
+    rec.cancelled = true;
+    if (typeof rec.revertFn === 'function') {
+      try { rec.revertFn(); } catch (_) {}
+      rec.revertFn = null;
+      return;
+    }
+    try { if (rec.mixer) rec.mixer.stopAllAction(); } catch (_) {}
+    rec.mixer = null; rec.actions = null;
+    if (S.active === rec) { S.active = null; S.busy = false; }
+    try { APP.sculptVFX?.cleanHolo?.(rec); } catch (_) {}
+    if (rec.entity) {
+      if (handGrabs.L.ent === rec.entity) releaseProceduralHandGrab('L');
+      if (handGrabs.R.ent === rec.entity) releaseProceduralHandGrab('R');
+      const rbIdx = rigidBodies.indexOf(rec.entity);
+      if (rbIdx !== -1) rigidBodies.splice(rbIdx, 1);
+      try { APP.removeEntity(rec.entity, false); } catch (_) {}
+      try { if (rec.root?.parent) rec.root.parent.remove(rec.root); disposeDeep(rec.root); } catch (_) {}
+    } else if (rec.root) {
+      try { if (rec.root.parent) rec.root.parent.remove(rec.root); disposeDeep(rec.root); } catch (_) {}
+    }
+  }
+
+  function undoLast() {
+    endAllStrokes();
+    const rec = S.undo.pop(); if (!rec) { toast('Nothing to undo'); return; }
+
+    if (rec.type === 'paint') {
+      removeManifestedRecord(rec);
+      S.busy = false; S.active = null; S.state = 0; S.dirty = true;
+      setStatus('Undid color paint', 'ok');
+      toast('Undid last paint stroke', 1600);
+      return;
+    }
+
+    if (rec.type === 'edit') {
+      removeManifestedRecord(rec);
+      const restored = rec.group, cur = S.strokes;
+      if (restored) {
+        cur.forEach((s) => { if (s.mesh) restored.add(s.mesh); });
+        if (S.rawGroup && S.rawGroup !== restored) { if (S.rawGroup.parent) S.rawGroup.parent.remove(S.rawGroup); disposeDeep(S.rawGroup); }
+        restored.visible = true; restored.userData.locked = false;
+        if (!restored.parent) APP.scene.add(restored);
+        S.rawGroup = restored; S.strokes = rec.strokes.concat(cur); S.viewFwd = rec.viewFwd;
+      }
+      S.busy = false; S.active = null; S.state = 0; S.dirty = true;
+      setStatus('Edit reverted', 'ok');
+      toast('Reverted model edit', 1800);
+      return;
+    }
+
+    if (rec.label) {
+      APP.sculptAIMode?.recordLesson?.('CORRECTION', `User undid "${rec.label}".`);
+      APP.sculptAIMode?.penalizeLearnedLabel?.(rec.label);
+    }
+    removeManifestedRecord(rec);
+
+    const restored = rec.group, cur = S.strokes;
+    if (restored) {
+      cur.forEach((s) => { if (s.mesh) restored.add(s.mesh); });
+      if (S.rawGroup && S.rawGroup !== restored) {
+        if (S.rawGroup.parent) S.rawGroup.parent.remove(S.rawGroup);
+        disposeDeep(S.rawGroup);
+      }
+      restored.visible = true; restored.userData.locked = false;
+      if (!restored.parent) APP.scene.add(restored);
+      rec.strokes.forEach((s) => { if (s.mesh && s.mat) s.mesh.material = s.mat; });
+      S.rawGroup = restored; S.strokes = rec.strokes.concat(cur); S.viewFwd = rec.viewFwd;
+    }
+    S.busy = false; S.active = null; S.state = 0; S.dirty = true;
+    setStatus('Raw strokes restored', 'ok');
+  }
+
+  let clearingNow = false;
+  function clearAll() {
+    if (clearingNow) return;
+    clearingNow = true;
+    try {
+      S.jobId++;
+      pend.forEach((p) => { try { p.rej(new Error('cleared')); } catch (_) {} });
+      pend.clear();
+      try { endAllStrokes(); } catch (_) {}
+      S.cur.clear();
+      if (S.active) { S.active.cancelled = true; S.active = null; }
+      S.busy = false; S.state = 0; S.keyG = false; S.mouse.down = false; S.paintSessionActive = false;
+      releaseProceduralHandGrab('L');
+      releaseProceduralHandGrab('R');
+      while (S.undo.length) {
+        const rec = S.undo.pop();
+        if (rec.type === 'paint' || rec.type === 'edit') {
+          try { rec.revertFn?.(); } catch (_) {}
+        } else {
+          removeManifestedRecord(rec);
+        }
+        try {
+          if (rec.group) {
+            if (rec.group.parent) rec.group.parent.remove(rec.group);
+            disposeDeep(rec.group);
+          }
+        } catch (_) {}
+      }
+      APP.sculptVFX?.clearBursts?.();
+      APP.coloringBrush?.clearAllPaint?.();
+      try { discardStrokes(); } catch (_) {}
+      if (S.rawGroup) {
+        try { if (S.rawGroup.parent) S.rawGroup.parent.remove(S.rawGroup); disposeDeep(S.rawGroup); } catch (_) {}
+      }
+      const leftovers = APP.scene.children.filter((c) => c && typeof c.name === 'string' && (c.name.startsWith('sculpt_') || c.name === 'sculpt_raw_strokes') && c !== P.root);
+      for (const l of leftovers) {
+        try { APP.scene.remove(l); disposeDeep(l); } catch (_) {}
+      }
+      newRawGroup();
+      S.hint = null; S.dirty = true;
+      setStatus('Cleared — ready!', 'ok');
+      toast('Cleared all drawings & sculpts');
+    } finally {
+      clearingNow = false;
+    }
+  }
+
+  const origClearAllEntities = APP.clearAllEntities;
+  const origClearAllAlias = APP.clearAll;
+  APP.clearAllEntities = APP.clearAll = function () {
+    clearAll();
+    if (!clearingNow && typeof origClearAllEntities === 'function' && origClearAllEntities !== APP.clearAllEntities) {
+      clearingNow = true;
+      try { origClearAllEntities.call(APP); } catch (_) {}
+      finally { clearingNow = false; }
+    }
+  };
+
+  // ------------------------------------------------------------------ Voice / Mic & Bot Tools
+  const AR_VOICE_HINTS = [
+    /\b(i'?m going to|i am going to|i will|i'?ll|i'?m|i am|going to|want to|wanna|gonna|let'?s|can i)\s+(be\s+)?(draw|drawing|sketch|sketching|sculpt|sculpting|paint|painting|color|coloring|edit|editing)\s+/i,
+    /\b(draw|sketch|sculpt|paint|color|add|grow|extend|clone)\s+(a|an|the|me|his|her|its)?\s*/i,
+    /^(راني رايح نرسم|راني باغي نرسم|راني حاب نرسم|راني نرسم|باغي نرسم|حاب نرسم|راح نرسم|غادي نرسم|سأرسم|ارسم|أرسم|نرسم|ندير|نخدم|أريد رسم|هيا نرسم|بغيت نرسم|حبيت نرسم|لون|نلون|عدل|كبر|طول)\s+/i
+  ];
+  const SCULPT_CMD_IGNORE_RE = /^(clear|clean|undo|gravity|mode|sculpt|mic|glb|anim|play|stop|pause|cancel|help|portal|matrix|construct|passthrough|geeny|delete|remove|reset|spawn|create|make|open|close|move|load|turn|set|change|امسح|نظف|تراجع|جاذبية|ايقاف)/i;
+
+  function parseVoiceHint(text) {
+    if (APP.sculptAIMode?.parseHint) return APP.sculptAIMode.parseHint(text);
+    const s = String(text || '').trim();
+    return s ? { label: s.toLowerCase(), keywords: [s.toLowerCase()], text: s, rawVoice: s } : null;
+  }
+
+  function setHint(text, forceSaid = true) {
+    const h = parseVoiceHint(text);
+    if (!h) { toast('Say what you want to draw/edit/color', 2600); return null; }
+    S.hint = h;
+    if (forceSaid) S.nameMode = 'said';
+    S.dirty = true;
+    setStatus('Target: ' + h.label + ' — brush now!', 'ok');
+    toast('Target: "' + h.label + '" — draw in the air now!', 2400);
+    return h;
+  }
+
+  function setNameMode(m) {
+    S.nameMode = m === 'said' ? 'said' : 'auto'; S.dirty = true;
+    toast(S.nameMode === 'said' ? 'Say It First: ON' : 'Auto AI Recognition: ON', 2200);
+  }
+
+  function interceptSculptVoiceText(rawText) {
+    if (!S.sculptOn) return false;
+    const t = String(rawText || '').trim();
+    if (!t || SCULPT_CMD_IGNORE_RE.test(t)) return false;
+
+    if (/^(ai mode|pure ai|ai sculpt)$/i.test(t)) { setMode('A'); return true; }
+    if (/^(generating brush|gen brush|glb brush|spawn brush)$/i.test(t)) { setMode('GEN'); return true; }
+    if (/^(editing brush|edit brush|modify brush)$/i.test(t)) { setMode('EDIT'); return true; }
+    if (/^(coloring brush|color brush|paint brush)$/i.test(t)) { setMode('COLOR'); return true; }
+
+    const explicit = AR_VOICE_HINTS.some((r) => r.test(t));
+    const shortNounInSaidMode = (S.nameMode === 'said') && (t.split(/\s+/).length <= 4);
+    if (!explicit && !shortNounInSaidMode) return false;
+
+    const h = setHint(t, true);
+    if (h) {
+      APP.sculptAIMode?.recordLesson?.('COMMAND', `Voice "${t}" -> "${h.label}"`);
+      try {
+        const msg = /[\u0600-\u06FF]/.test(t) ? 'تمام، ارسم الآن' : ('Got it, use the brush for ' + h.label + ' now.');
+        APP.speakTTS?.(msg);
+      } catch (_) {}
+      return true;
+    }
+    return false;
+  }
+
+  let sculptRec = null, sculptGroqStream = null, sculptGroqRec = null, sculptGroqTimer = null;
+  function stopSculptMic() {
+    S.micOn = false;
+    if (sculptRec) { try { sculptRec.onend = null; sculptRec.stop(); } catch (_) {} sculptRec = null; }
+    if (sculptGroqTimer) { clearInterval(sculptGroqTimer); sculptGroqTimer = null; }
+    if (sculptGroqRec && sculptGroqRec.state !== 'inactive') { try { sculptGroqRec.stop(); } catch (_) {} }
+    sculptGroqRec = null;
+    if (sculptGroqStream) { sculptGroqStream.getTracks().forEach((t) => { try { t.stop(); } catch (_) {} }); sculptGroqStream = null; }
+    S.dirty = true;
+  }
+
+  async function toggleSculptMic(force) {
+    const wantOn = typeof force === 'boolean' ? force : !S.micOn;
+    if (!wantOn) { stopSculptMic(); toast('Sculpt Mic: OFF', 1800); return false; }
+    stopSculptMic();
+    S.micOn = true;
+    if (!S.sculptOn) toggleSculpt(true);
+    S.dirty = true;
+
+    const handleSpokenText = (spoken) => {
+      if (!spoken) return;
+      if (interceptSculptVoiceText(spoken)) return;
+      if (/^(clear|clean|clear all|امسح|نظف)/i.test(spoken)) { clearAll(); return; }
+      if (/^(undo|تراجع)/i.test(spoken)) { undoLast(); return; }
+      if (/^(gravity|جاذبية)/i.test(spoken)) { toggleGravity(); return; }
+      if (/^(sculpt\s*off|stop\s*sculpt|ايقاف)/i.test(spoken)) { toggleSculpt(false); return; }
+      if (/^(play anim|glb anim|animations)/i.test(spoken)) { toggleGlbAnim(); return; }
+      if (typeof origExecuteCommand === 'function') origExecuteCommand.call(APP, spoken, 'voice');
+    };
+
+    const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
+    if (SpeechRec) {
+      try {
+        sculptRec = new SpeechRec();
+        sculptRec.lang = APP.lang || 'en-US';
+        sculptRec.continuous = true; sculptRec.interimResults = false;
+        sculptRec.onresult = (ev) => {
+          if (APP.isSpeakingTTS || APP.botSpeaking) return;
+          const res = ev.results?.[ev.results.length - 1];
+          if (!res || !res.isFinal) return;
+          handleSpokenText(res[0]?.transcript?.trim());
+        };
+        sculptRec.onerror = () => {};
+        sculptRec.onend = () => { if (S.micOn && !S.disposed) { try { sculptRec.start(); } catch (_) {} } };
+        sculptRec.start();
+        toast('🎤 Sculpt Mic: ON (Continuous)', 2600);
+        return true;
+      } catch (_) {}
+    }
+
+    if (APP.ai?.keys?.groq && APP.ai?.transcribeWithGroq && navigator.mediaDevices?.getUserMedia) {
+      try {
+        sculptGroqStream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true } });
+        const AC = window.AudioContext || window.webkitAudioContext, actx = new AC();
+        const src = actx.createMediaStreamSource(sculptGroqStream), an = actx.createAnalyser();
+        an.fftSize = 512; src.connect(an);
+        const buf = new Uint8Array(an.frequencyBinCount);
+        let chunks = [], recOn = false, silStart = 0;
+        sculptGroqTimer = setInterval(() => {
+          if (!S.micOn || APP.botSpeaking || APP.isSpeakingTTS) return;
+          an.getByteTimeDomainData(buf);
+          let sum = 0; for (let i = 0; i < buf.length; i++) { const v = (buf[i] - 128) / 128; sum += v * v; }
+          const rms = Math.sqrt(sum / buf.length), now = performance.now();
+          if (rms > 0.032) {
+            silStart = 0;
+            if (!recOn) {
+              recOn = true; chunks = [];
+              sculptGroqRec = new MediaRecorder(sculptGroqStream);
+              sculptGroqRec.ondataavailable = (e) => { if (e.data?.size) chunks.push(e.data); };
+              sculptGroqRec.onstop = async () => {
+                const blob = new Blob(chunks, { type: sculptGroqRec?.mimeType || 'audio/webm' });
+                if (blob.size < 1800) return;
+                const tr = await APP.ai.transcribeWithGroq(blob, APP.lang);
+                if (tr.ok && tr.text) handleSpokenText(tr.text);
+              };
+              sculptGroqRec.start();
+            }
+          } else if (recOn) {
+            if (!silStart) silStart = now;
+            else if (now - silStart > 700) { recOn = false; try { sculptGroqRec?.stop(); } catch (_) {} }
+          }
+        }, 65);
+        toast('🎤 Sculpt Mic: ON (Groq Whisper)', 2600);
+        return true;
+      } catch (e) { stopSculptMic(); toast('Mic error: ' + e.message, 3000); return false; }
+    }
+    toast('Use HUD Mic ON/OFF or main voice mic!', 3000);
+    return true;
+  }
+
+  const origExecuteCommand = APP.executeCommand;
+  APP.executeCommand = async function (rawText, source = 'text') {
+    if (interceptSculptVoiceText(rawText)) return { ok: true, sculptedHint: S.hint?.label };
+    return origExecuteCommand ? await origExecuteCommand.call(APP, rawText, source) : undefined;
+  };
+
+  let origBotHandle = null, origSendLiveText = null;
+  function attachBotIntegration() {
+    if (APP.bot && typeof APP.bot.handleCommand === 'function' && !APP.bot._inst4WrappedHandle) {
+      origBotHandle = APP.bot.handleCommand;
+      APP.bot.handleCommand = async function (userText, opts = {}) {
+        if (interceptSculptVoiceText(userText)) return { ok: true, text: 'Ready to brush: ' + S.hint?.label };
+        return await origBotHandle.call(APP.bot, userText, opts);
+      };
+      APP.bot._inst4WrappedHandle = true;
+    }
+
+    if (APP.bot && typeof APP.bot.sendLiveText === 'function' && !APP.bot._inst4WrappedLive) {
+      origSendLiveText = APP.bot.sendLiveText;
+      APP.bot.sendLiveText = async function (text) {
+        if (interceptSculptVoiceText(text)) {
+          return await origSendLiveText.call(
+            APP.bot,
+            `[SYSTEM NOTE: Sculpt Mode (${S.mode}) is ON. The user just set their brush target to "${S.hint?.label}". Do NOT spawn it yourself—briefly tell them to draw/brush now.]`
+          );
+        }
+        return await origSendLiveText.call(APP.bot, text);
+      };
+      APP.bot._inst4WrappedLive = true;
+    }
+
+    if (typeof APP.bot?.registerTool === 'function') {
+      APP.bot.registerTool(
+        {
+          name: 'set_sculpt_intent',
+          description: 'ONLY use when Sculpt Mode is ON and user says what they will draw/edit/color in 3D air.',
+          parameters: {
+            type: 'object',
+            properties: {
+              label: { type: 'string', description: 'English noun/edit intent (e.g. hat, beard, banana, grow head, pants)' },
+              mode: { type: 'string', description: 'Optional: A (AI Mode) | GEN (Generating Brush) | EDIT (Editing Brush) | COLOR (Coloring Brush) | C (Dynamic)' }
+            },
+            required: ['label']
+          }
+        },
+        async (args) => {
+          if (!S.sculptOn) return { ok: false, error: 'Sculpt Mode is currently OFF.' };
+          const lbl = String(args?.label || '').trim();
+          if (!lbl) return { ok: false, error: 'Missing label' };
+          if (args?.mode && MODES.some((m) => m.id === String(args.mode).toUpperCase())) setMode(String(args.mode).toUpperCase());
+          const h = setHint(lbl, true);
+          return { ok: true, label: h?.label || lbl, mode: S.mode, message: 'Target set to "' + (h?.label || lbl) + '".' };
+        }
+      );
+
+      APP.bot.registerTool(
+        {
+          name: 'sculpt_control',
+          description: 'Turn 3D Sculpt ON/OFF, switch brushes (A, GEN, EDIT, COLOR, C), toggle Gravity, Awareness Fill, GLB Anim, undo, or clear.',
+          parameters: {
+            type: 'object',
+            properties: {
+              action: { type: 'string', description: 'on | off | toggle | gravity_on | gravity_off | anim_on | anim_off | fill_on | fill_off | set_mode | undo | clear' },
+              mode: { type: 'string', description: 'A | GEN | EDIT | COLOR | C' }
+            },
+            required: ['action']
+          }
+        },
+        async (args) => {
+          const act = String(args?.action || '').toLowerCase();
+          if (act === 'on') toggleSculpt(true);
+          else if (act === 'off') toggleSculpt(false);
+          else if (act === 'toggle') toggleSculpt();
+          else if (act === 'gravity_on') toggleGravity(true);
+          else if (act === 'gravity_off') toggleGravity(false);
+          else if (act === 'anim_on') toggleGlbAnim(true);
+          else if (act === 'anim_off') toggleGlbAnim(false);
+          else if (act === 'fill_on') toggleAwarenessFill(true);
+          else if (act === 'fill_off') toggleAwarenessFill(false);
+          else if (act === 'set_mode' && MODES.some((m) => m.id === String(args?.mode).toUpperCase())) setMode(String(args.mode).toUpperCase());
+          else if (act === 'undo') undoLast();
+          else if (act === 'clear') clearAll();
+          return { ok: true, sculptOn: S.sculptOn, gravityOn: S.gravityOn, glbAnimOn: S.glbAnimOn, awarenessFillOn: S.awarenessFillOn, mode: S.mode };
+        }
+      );
+    }
+  }
+  attachBotIntegration();
+  const unsubMods = APP.on?.('modules:loaded', attachBotIntegration);
+
+  // ------------------------------------------------------------------ Strict Fully-Closed Pinch & Safe Side-Trigger Input
+  function vecOf(o) {
+    if (!o) return null; if (o.isVector3) return o; if (o.position && o.position.isVector3) return o.position;
+    if (o.getWorldPosition) { const v = new V3(); o.getWorldPosition(v); return v; } if (typeof o.x === 'number') return new V3(o.x, o.y, o.z); return null;
+  }
+  function readHand(h, side) {
+    const flt = S.handFilter[side];
+    if (!h || !h.active) {
+      flt.smoothTip = null; flt.grip = false; flt.trig = false;
+      flt.gripSince = flt.relSince = flt.trigSince = flt.trigRelSince = 0;
+      return null;
+    }
+    const b = h.gamepad && h.gamepad.buttons;
+    const isHand = !!h.isHand;
+    const now = performance.now();
+
+    let rawFront = false, rawSide = false;
+    if (isHand) {
+      const thumbJoint = h.fingerTips?.thumb || (h.xrHand?.joints?.['thumb-tip']?.visible !== false ? h.xrHand?.joints?.['thumb-tip'] : null);
+      const indexJoint = h.fingerTips?.index || (h.xrHand?.joints?.['index-finger-tip']?.visible !== false ? h.xrHand?.joints?.['index-finger-tip'] : null);
+      const tPos = vecOf(thumbJoint), iPos = vecOf(indexJoint);
+      const hasExactJoints = !!(tPos && iPos);
+      const pinchDist = hasExactJoints ? tPos.distanceTo(iPos) : (h.pinching ? 0.014 : 0.10);
+      const wantPress = pinchDist < 0.015;
+      const wantRelease = pinchDist > 0.036;
+      const holdMs = hasExactJoints ? 110 : 140;
+
+      if (side === 'L') {
+        if (!flt.grip) {
+          if (wantPress) { if (!flt.gripSince) flt.gripSince = now; if (now - flt.gripSince >= holdMs) { flt.grip = true; flt.relSince = 0; } }
+          else flt.gripSince = 0;
+        } else {
+          if (wantRelease) { if (!flt.relSince) flt.relSince = now; if (now - flt.relSince >= 90) { flt.grip = false; flt.gripSince = 0; } }
+          else flt.relSince = 0;
+        }
+        rawSide = flt.grip; rawFront = flt.grip;
+      } else {
+        if (!flt.trig) {
+          if (wantPress) { if (!flt.trigSince) flt.trigSince = now; if (now - flt.trigSince >= holdMs) { flt.trig = true; flt.trigRelSince = 0; } }
+          else flt.trigSince = 0;
+        } else {
+          if (wantRelease) { if (!flt.trigRelSince) flt.trigRelSince = now; if (now - flt.trigRelSince >= 90) { flt.trig = false; flt.trigSince = 0; } }
+          else flt.trigRelSince = 0;
+        }
+        rawFront = flt.trig;
+      }
+    } else {
+      const tv = b?.[0]?.value ?? (b?.[0]?.pressed || h.trigger ? 1 : 0);
+      const gv = b?.[1]?.value ?? (b?.[1]?.pressed || h.gripping ? 1 : 0);
+      flt.trig = flt.trig ? (tv > 0.34) : (tv > 0.58);
+      flt.grip = flt.grip ? (gv > 0.34) : (gv > 0.58);
+      rawFront = flt.trig; rawSide = flt.grip;
+    }
+
+    const grip = isHand ? (side === 'L' ? rawSide : false) : rawSide;
+    const trig = isHand ? (side === 'R' ? rawFront : false) : rawFront;
+    const val = (b && b[0]) ? (b[0].value != null ? b[0].value : (b[0].pressed ? 1 : 0)) : 1;
+
+    let tip = isHand ? vecOf(h.fingerTips && h.fingerTips.index) : null;
+    if (!tip && h.rayOrigin && h.rayDir) tip = new V3().copy(h.rayOrigin).addScaledVector(h.rayDir, 0.04);
+    if (!tip) tip = vecOf(h.pos);
+
+    if (tip) {
+      const alpha = isHand ? 0.28 : 0.55;
+      if (!flt.smoothTip) flt.smoothTip = tip.clone();
+      else flt.smoothTip.lerp(tip, alpha);
+      tip = flt.smoothTip.clone();
+    }
+
+    return { h, side, isHand, grip, trig, rawTrig: rawFront, rawUiTap: rawFront || rawSide, val, tip };
+  }
+
+  function mouseRay() {
+    const el = APP.renderer.domElement, r = el.getBoundingClientRect(), cam = APP.camera, o = cam.getWorldPosition(new V3());
+    const p = new V3(((S.mouse.x - r.left) / r.width) * 2 - 1, -((S.mouse.y - r.top) / r.height) * 2 + 1, 0.5).unproject(cam);
+    return { origin: o, dir: p.sub(o).normalize() };
+  }
+  function mouseWorld() {
+    const mr = mouseRay();
+    return mr.origin.clone().addScaledVector(mr.dir, S.mouse.depth);
+  }
+  function cursorAt(id, pos, show, rad) {
+    let c = S.cursors.get(id);
+    if (!c) { c = new THREE.Mesh(cursorGeo, cursorMat); c.frustumCulled = false; APP.scene.add(c); S.cursors.set(id, c); }
+    c.visible = !!(show && pos); if (pos) { c.position.copy(pos); c.scale.setScalar(rad || S.brushRadius); }
+  }
+
+  // ------------------------------------------------------------------ Two-Stage State Machine (+ Live Coloring Brush Paint)
+  const uiHoveredSides = new Set();
+  function tickSculpt() {
+    if (!S.rawGroup || !S.rawGroup.parent) newRawGroup();
+    if (!S.rawGroup.visible && !S.busy) S.rawGroup.visible = true;
+
+    const lh = readHand(APP.hands?.left, 'L');
+    const rh = readHand(APP.hands?.right, 'R');
+    const ins = [lh, rh].filter(Boolean);
+
+    if (!S.sculptOn || S.busy) {
+      endAllStrokes(); S.cursors.forEach((c) => (c.visible = false));
+      if (!S.busy) S.state = 0;
+      return;
+    }
+
+    const usingHandTracking = ins.some((i) => i.isHand);
+
+    const startGrip = usingHandTracking
+      ? !!(lh && lh.grip && !uiHoveredSides.has('L') && !S.uiPressGrip.L)
+      : (ins.some((i) => i.grip && !uiHoveredSides.has(i.side) && !S.uiPressGrip[i.side]) || S.keyG);
+
+    const keepGrip = usingHandTracking
+      ? !!(lh && lh.grip && !S.uiPressGrip.L)
+      : (ins.some((i) => i.grip && !S.uiPressGrip[i.side]) || S.keyG);
+
+    if (S.state === 0 && startGrip) {
+      S.state = 1; S.dirty = true;
+      if (S.mode === 'COLOR') {
+        S.paintSessionActive = true;
+        APP.coloringBrush?.beginPaintSession?.();
+      }
+    }
+
+    const paintStep = (id, worldPoint, rayOrigin, rayDir) => {
+      if (S.mode !== 'COLOR' || !APP.coloringBrush?.paintStrokeStep) return null;
+      const hitPos = APP.coloringBrush.paintStrokeStep({
+        strokeId: id,
+        worldPoint,
+        rayOrigin,
+        rayDir,
+        colorHex: activeColor().hex,
+        radius: Math.max(0.022, S.brushRadius * 1.9)
+      });
+      return hitPos;
+    };
+
+    if (S.state === 1) {
+      if (keepGrip) {
+        ins.forEach((i) => { if (i.h.heldEntity && (i.grip || i.isHand)) { try { APP.releaseEntity?.(i.h); } catch (_) {} } });
+
+        if (usingHandTracking) {
+          if (rh && rh.tip && !uiHoveredSides.has('R')) {
+            let dispPos = rh.tip;
+            if (rh.trig) {
+              const s = S.cur.get('R_HAND');
+              s ? addPoint(s, rh.tip, 1) : startStroke('R_HAND', rh.tip, 1);
+              const hp = paintStep('R_HAND', rh.tip, null, null);
+              if (hp) dispPos = hp;
+            } else if (S.cur.has('R_HAND')) endStroke('R_HAND');
+            cursorAt('R_HAND', dispPos, true, S.mode === 'COLOR' ? Math.max(0.012, S.brushRadius * 0.9) : S.brushRadius);
+          } else {
+            cursorAt('R_HAND', null, false);
+            if (S.cur.has('R_HAND')) endStroke('R_HAND');
+          }
+        } else {
+          ins.forEach((i) => {
+            if (uiHoveredSides.has(i.side)) {
+              cursorAt(i.side, null, false);
+              if (S.cur.has(i.side)) endStroke(i.side);
+              return;
+            }
+            let dispPos = i.tip;
+            if (i.trig && i.tip) {
+              const s = S.cur.get(i.side);
+              s ? addPoint(s, i.tip, i.val) : startStroke(i.side, i.tip, i.val);
+              const hp = paintStep(i.side, i.tip, i.h.rayOrigin, i.h.rayDir);
+              if (hp) dispPos = hp;
+            } else if (S.cur.has(i.side)) endStroke(i.side);
+            cursorAt(i.side, dispPos, true, S.mode === 'COLOR' ? Math.max(0.012, S.brushRadius * 0.9) : S.brushRadius);
+          });
+        }
+
+        if (S.keyG && APP.xrMode === 'none') {
+          const mr = mouseRay();
+          let p = mouseWorld();
+          if (S.mouse.down) {
+            const s = S.cur.get('M');
+            s ? addPoint(s, p, 1) : startStroke('M', p, 1);
+            const hp = paintStep('M', p, mr.origin, mr.dir);
+            if (hp) p = hp;
+          } else if (S.cur.has('M')) endStroke('M');
+          cursorAt('M', p, true, S.mode === 'COLOR' ? Math.max(0.012, S.brushRadius * 0.9) : S.brushRadius);
+        } else if (S.cur.has('M')) endStroke('M');
+      } else {
+        endAllStrokes(); S.cursors.forEach((c) => (c.visible = false));
+        manifest();
+      }
+    }
+    if (S.state === 0) S.cursors.forEach((c) => (c.visible = false));
+  }
+
+  // ------------------------------------------------------------------ Actions, Panel & HUD
+  function placePanel() {
+    if (!P.root) return; const f = flatFwd(), right = new V3().crossVectors(f, UP).normalize(), h = headPos();
+    P.root.position.copy(h).addScaledVector(f, 0.56).addScaledVector(right, -0.26); P.root.position.y = h.y - 0.10; faceHead();
+  }
+  function faceHead() { const h = headPos(); P.root.rotation.set(0, Math.atan2(h.x - P.root.position.x, h.z - P.root.position.z), 0); }
+  function toggleSculpt(force) {
+    S.sculptOn = typeof force === 'boolean' ? force : !S.sculptOn; S.dirty = true;
+    if (!S.sculptOn) { endAllStrokes(); S.state = 0; }
+    if (S.sculptOn && APP.xrMode !== 'none' && !S.panelMoved) placePanel();
+    setStatus(S.sculptOn ? `Sculpt ON (${MODES.find((m) => m.id === S.mode)?.name})` : 'Sculpt OFF', 'ok');
+    toast(S.sculptOn ? 'Sculpt ON: Select Brush / Mode & draw!' : 'Sculpt OFF');
+  }
+  function toggleGlbAnim(force) {
+    S.glbAnimOn = typeof force === 'boolean' ? force : !S.glbAnimOn;
+    for (const r of S.undo) {
+      if (r.actions) r.actions.forEach((a) => { a.paused = !S.glbAnimOn; });
+    }
+    S.dirty = true;
+    toast('GLB Animations: ' + (S.glbAnimOn ? 'ON' : 'OFF'), 1800);
+  }
+  function toggleAwarenessFill(force) {
+    S.awarenessFillOn = typeof force === 'boolean' ? force : !S.awarenessFillOn;
+    S.dirty = true;
+    toast('AI Awareness Fill: ' + (S.awarenessFillOn ? 'ON' : 'OFF (Manual Brush)'), 1800);
+  }
+  const setMode = (id) => {
+    const found = MODES.find((m) => m.id === id);
+    if (!found) return;
+    S.mode = id; S.dirty = true;
+    toast(`${found.name} (${found.sub})`, 1800);
+  };
+  const cycleMode = () => setMode(MODES[(MODES.findIndex((m) => m.id === S.mode) + 1) % MODES.length].id);
+  function setBrushRadius(r) { S.brushRadius = clamp(Number(r) || 0.014, MIN_R, MAX_R); S.dirty = true; }
+  function setColorIndex(idx) {
+    S.colorIdx = ((Number(idx) || 0) % COLORS.length + COLORS.length) % COLORS.length;
+    S.customColorPicked = true;
+    cursorMat.color.set(activeColor().hex);
+    S.dirty = true;
+    toast('Color: ' + activeColor().name, 1100);
+  }
+  function setMinimized(b) { S.minimized = b; if (P.board) { P.board.visible = !b; P.orb.visible = b; } S.dirty = true; syncPokes(); }
+
+  const SLIDER_RECT = [24, 306, 976, 84];
+  const SLIDER_X0 = 290, SLIDER_X1 = 954;
+  const ALWAYS_CLICKABLE = new Set(['clear', 'undo', 'sculpt', 'min', 'mic_tog', 'glb_anim', 'fill_tog']);
+
+  const BTN = [
+    { id: 'fill_tog', row: 0, rect: [220, 14, 152, 64], label: () => (S.awarenessFillOn ? '🎨 Fill: ON' : '🎨 Fill: OFF'), active: () => S.awarenessFillOn, act: () => toggleAwarenessFill(), hud: false },
+    { id: 'glb_anim', row: 0, rect: [382, 14, 174, 64], label: () => (S.glbAnimOn ? '🎬 Anim: ON' : '🎬 Anim: OFF'), active: () => S.glbAnimOn, act: () => toggleGlbAnim(), hud: false },
+    { id: 'mic_tog',  row: 0, rect: [566, 14, 198, 64], label: () => (S.micOn ? '🎤 Mic: ON' : '🎤 Mic: OFF'), active: () => S.micOn, act: () => toggleSculptMic(), hud: false },
+    { id: 'min',      row: 0, rect: [880, 14, 120, 64], label: () => '—', act: () => setMinimized(true), hud: false },
+    { id: 'sculpt',   row: 1, rect: [24, 94, 240, 92], label: () => (S.sculptOn ? 'SCULPT: ON' : 'SCULPT: OFF'), active: () => S.sculptOn, act: () => toggleSculpt() },
+    { id: 'grav',     row: 1, rect: [276, 94, 198, 92], label: () => 'Gravity\n' + (S.gravityOn ? 'ON + Shelf' : 'OFF'), active: () => S.gravityOn, act: () => toggleGravity() },
+    { id: 'name',     row: 1, rect: [486, 94, 224, 92], label: () => (S.nameMode === 'said' ? 'I SAY IT\n' + (S.hint ? S.hint.label.slice(0, 12) : 'Speak…') : 'AUTO\nrecognise'), active: () => S.nameMode === 'said', act: () => setNameMode(S.nameMode === 'said' ? 'auto' : 'said') },
+    { id: 'undo',     row: 1, rect: [722, 94, 134, 92], label: () => '↶ Undo', act: () => undoLast() },
+    { id: 'clear',    row: 1, rect: [868, 94, 132, 92], label: () => '✕ Clear', act: () => clearAll() }
+  ].concat(MODES.map((m, i) => ({
+    id: 'm' + m.id, row: 2, rect: [24 + i * 197, 200, 186, 90],
+    label: () => m.name + '\n' + m.sub, active: () => S.mode === m.id, act: () => setMode(m.id)
+  })))
+    .concat([{ id: 'brush_slider', row: 3, rect: SLIDER_RECT, hud: false, allowHold: true, act: (px) => { const t = clamp((px - SLIDER_X0) / (SLIDER_X1 - SLIDER_X0), 0, 1); setBrushRadius(MIN_R + t * (MAX_R - MIN_R)); } }])
+    .concat(COLORS.map((c, i) => ({ id: 'col_' + i, row: 4, rect: [126 + i * 73, 410, 64, 70], color: c.hex, colorName: c.name, active: () => S.colorIdx === i, act: () => setColorIndex(i), hud: false })));
+
+  function pressBtn(id, px, isHold) {
+    const now = performance.now();
+    const b = BTN.find((x) => x.id === id);
+    if (!b) return;
+    if (!b.allowHold && (isHold || now - S.lastPressT < 200)) return;
+    if (b.allowHold && isHold && now - S.lastPressT < 28) return;
+    S.lastPressT = now;
+    b.act(px);
+    if (!b.allowHold) S.flash = { id, t: now };
+    S.dirty = true;
+  }
+  const btnAt = (px, py) => BTN.find((b) => px >= b.rect[0] && px <= b.rect[0] + b.rect[2] && py >= b.rect[1] && py <= b.rect[1] + b.rect[3]);
+  const uvToPx = (uv) => [uv.x * 1024, (1 - uv.y) * 768];
+
+  const P = {};
+  function rr(c, x, y, w, h, r) { c.beginPath(); c.moveTo(x + r, y); c.arcTo(x + w, y, x + w, y + h, r); c.arcTo(x + w, y + h, x, y + h, r); c.arcTo(x, y + h, x, y, r); c.arcTo(x, y, x + w, y, r); c.closePath(); }
+  function drawPanel() {
+    const c = P.ctx, W = 1024, H = 768; c.clearRect(0, 0, W, H);
+    const g = c.createLinearGradient(0, 0, 0, H); g.addColorStop(0, '#0f1c27'); g.addColorStop(1, '#070d13'); c.fillStyle = g; rr(c, 0, 0, W, H, 36); c.fill();
+    c.strokeStyle = '#2fd6ff'; c.lineWidth = 4; rr(c, 3, 3, W - 6, H - 6, 34); c.stroke();
+    c.fillStyle = '#8fe9ff'; c.font = 'bold 30px sans-serif'; c.textBaseline = 'middle'; c.textAlign = 'left'; c.fillText('✦ SCULPT', 26, 46);
+    const now = performance.now();
+
+    for (const b of BTN) {
+      const [x, y, w, h] = b.rect, act = b.active && b.active(), hov = S.hover === b.id, fl = S.flash && S.flash.id === b.id && now - S.flash.t < 220;
+      if (b.id === 'brush_slider') {
+        c.fillStyle = hov ? '#193142' : '#112230'; rr(c, x, y, w, h, 20); c.fill();
+        c.strokeStyle = hov ? '#7dd3fc' : '#2f5a70'; c.lineWidth = 3; rr(c, x, y, w, h, 20); c.stroke();
+        const mm = Math.round(S.brushRadius * 1000);
+        c.fillStyle = '#d6f4ff'; c.font = 'bold 28px sans-serif'; c.textAlign = 'left';
+        c.fillText(`Brush: ${mm} mm`, x + 20, y + h / 2);
+        const t = clamp((S.brushRadius - MIN_R) / (MAX_R - MIN_R), 0, 1);
+        const kx = SLIDER_X0 + t * (SLIDER_X1 - SLIDER_X0), ky = y + h / 2;
+        c.fillStyle = '#091520'; rr(c, SLIDER_X0, ky - 8, SLIDER_X1 - SLIDER_X0, 16, 8); c.fill();
+        c.fillStyle = activeColor().hex; rr(c, SLIDER_X0, ky - 8, Math.max(12, kx - SLIDER_X0), 16, 8); c.fill();
+        c.beginPath(); c.arc(kx, ky, 18, 0, Math.PI * 2); c.fillStyle = '#ffffff'; c.fill();
+        c.lineWidth = 4; c.strokeStyle = activeColor().hex; c.stroke();
+        continue;
+      }
+      if (b.color) {
+        c.fillStyle = b.color; rr(c, x, y, w, h, 16); c.fill();
+        c.strokeStyle = act ? '#ffffff' : (hov ? '#7dd3fc' : '#475569');
+        c.lineWidth = act ? 6 : 3; rr(c, x, y, w, h, 16); c.stroke();
+        continue;
+      }
+      c.fillStyle = fl ? '#ffffff' : act ? '#14a8c9' : hov ? '#27465a' : '#162a38'; rr(c, x, y, w, h, 20); c.fill();
+      c.strokeStyle = act ? '#9ff3ff' : '#2f5a70'; c.lineWidth = 3; rr(c, x, y, w, h, 20); c.stroke();
+      c.fillStyle = fl ? '#06202a' : act ? '#04141b' : '#d6f4ff'; c.textAlign = 'center'; const lines = b.label().split('\n');
+      c.font = (b.row === 2 ? 'bold 24px' : (lines.length > 1 ? 'bold 28px' : 'bold 26px')) + ' sans-serif';
+      lines.forEach((ln, i) => { if (i === 1) c.font = (b.row === 2 ? '20px' : '23px') + ' sans-serif'; c.fillText(ln, x + w / 2, y + h / 2 + (lines.length > 1 ? (i === 0 ? -15 : 19) : 0)); });
+    }
+
+    c.fillStyle = '#9fd7e8'; c.font = 'bold 24px sans-serif'; c.textAlign = 'left';
+    c.fillText(activeColor().name, 26, 445);
+
+    const glbCnt = APP.generatingBrush?.getCount?.() || 0;
+    const memCnt = APP.sculptAIMode?.getStats?.()?.sigs || 0;
+    const L = strokeLenAll();
+    c.font = '24px sans-serif'; c.fillStyle = '#9fd7e8';
+    c.fillText(`State: ${['Idle', 'Brushing', 'Processing…'][S.state]}  ·  GLBs: ${glbCnt}  ·  Mem: ${memCnt}  ·  ${L.toFixed(2)} m`, 28, 536);
+    c.fillStyle = S.busy ? '#ffd36b' : '#7be3a4'; c.fillText(S.status.slice(0, 58), 28, 592);
+    c.fillStyle = '#6d8fa0'; c.font = '20px sans-serif';
+    const modeDesc = {
+      A: 'AI Mode: Draw -> pure photorealistic AI 3D sculpting (no GLB spawn)',
+      GEN: 'Gen Brush: Draw -> spawns aligned matching GLB from assets/glb/',
+      EDIT: 'Edit Brush: Draw near closest model to add hat/beard/clothes, grow, extend or clone',
+      COLOR: 'Color Brush: Paint part of a model & AI Awareness Fill completes the full part!',
+      C: 'Dynamic Mode: Physics-reactive animated creations'
+    }[S.mode] || '';
+    c.fillText(modeDesc, 28, 654);
+    c.fillText('Hands: Full Pinch L+R (draw) · Grab/Lift/Throw with VR Arms!', 28, 700);
+    P.tex.needsUpdate = true;
+  }
+  const strokeLenAll = () => { let l = 0; S.strokes.forEach((s) => { l += strokeLen(s); }); return l; };
+  function buildPanel() {
+    const cv = document.createElement('canvas'); cv.width = 1024; cv.height = 768; P.cv = cv; P.ctx = cv.getContext('2d');
+    P.tex = new THREE.CanvasTexture(cv); P.tex.anisotropy = 8; if (THREE.SRGBColorSpace) P.tex.colorSpace = THREE.SRGBColorSpace;
+    P.root = new THREE.Group(); P.root.name = 'sculpt_vr_panel'; P.board = new THREE.Group(); P.root.add(P.board);
+    P.screen = new THREE.Mesh(new THREE.PlaneGeometry(0.44, 0.33), new THREE.MeshBasicMaterial({ map: P.tex, transparent: true, toneMapped: false }));
+    P.screen.position.z = 0.008;
+    P.frame = new THREE.Mesh(new THREE.BoxGeometry(0.456, 0.346, 0.012), new THREE.MeshStandardMaterial({ color: 0x0a1016, metalness: 0.6, roughness: 0.35, emissive: 0x062a36 }));
+    P.bar = new THREE.Mesh(new THREE.BoxGeometry(0.22, 0.024, 0.018), new THREE.MeshStandardMaterial({ color: 0x1b6f86, emissive: 0x1fc8ee, emissiveIntensity: 0.7 }));
+    P.bar.position.set(0, 0.194, 0.002);
+    P.orb = new THREE.Mesh(new THREE.SphereGeometry(0.035, 24, 16), new THREE.MeshStandardMaterial({ color: 0x1fc8ee, emissive: 0x1fc8ee, emissiveIntensity: 1, roughness: 0.3 })); P.orb.visible = false;
+    P.board.add(P.frame, P.screen, P.bar); P.root.add(P.orb); APP.scene.add(P.root);
+    P.screen.userData.onPoke = (hit) => {
+      if (!hit || !hit.uv) return;
+      const [px, py] = uvToPx(hit.uv), b = btnAt(px, py);
+      if (b && (S.state !== 1 || ALWAYS_CLICKABLE.has(b.id) || b.id.startsWith('col_') || b.id === 'brush_slider')) pressBtn(b.id, px, false);
+    };
+    P.bar.userData.onPoke = () => {};
+    P.orb.userData.onPoke = () => { const n = performance.now(); if (n - S.lastPressT > 260) { S.lastPressT = n; setMinimized(false); } };
+    P.root.position.set(0, 1.2, -0.7); P.rc = new THREE.Raycaster(); P.rc.far = 4;
+  }
+  function syncPokes() {
+    const set = APP.pokeTargets; if (!set || !P.screen) return; const vis = APP.xrMode !== 'none', key = vis + ':' + S.minimized; if (key === S.pokeKey) return; S.pokeKey = key;
+    [P.screen, P.bar].forEach((m) => (vis && !S.minimized ? set.add(m) : set.delete(m))); vis && S.minimized ? set.add(P.orb) : set.delete(P.orb);
+  }
+  const prevFront = { L: false, R: false }, prevSide = { L: false, R: false };
+  function tickPanel() {
+    uiHoveredSides.clear();
+    const xr = APP.xrMode !== 'none'; P.root.visible = xr; syncPokes();
+    if (xr && S.lastXr === 'none') placePanel(); S.lastXr = APP.xrMode; if (!xr) { S.hover = null; return; }
+    const hands = [readHand(APP.hands?.left, 'L'), readHand(APP.hands?.right, 'R')].filter(Boolean); let hover = null;
+    for (const i of hands) {
+      const h = i.h, side = i.side, targets = S.minimized ? [P.orb] : [P.screen, P.bar];
+      if (!i.grip) S.uiPressGrip[side] = false;
+
+      let hit = null;
+      if (h.rayOrigin && h.rayDir) { P.rc.set(h.rayOrigin, h.rayDir); hit = P.rc.intersectObjects(targets, false)[0] || null; }
+      let touch = null;
+      if (!S.minimized && h.isHand && i.tip) { const l = P.screen.worldToLocal(i.tip.clone()); if (Math.abs(l.x) < 0.22 && Math.abs(l.y) < 0.165 && Math.abs(l.z) < 0.026) touch = { uv: { x: l.x / 0.44 + 0.5, y: l.y / 0.33 + 0.5 }, object: P.screen }; }
+      const target = hit || touch;
+      if (target) {
+        uiHoveredSides.add(side);
+        if (i.grip && (!prevSide[side] || S.state === 0)) S.uiPressGrip[side] = true;
+      }
+
+      const frontPress = i.rawTrig && !prevFront[side];
+      const sidePress = i.grip && !prevSide[side];
+      const press = frontPress || sidePress || (!!touch && !S.prevNear[side]);
+      const holdingUi = i.rawTrig || (S.uiPressGrip[side] && i.grip) || !!touch;
+
+      if (target && target.object === P.screen && target.uv) {
+        const [px, py] = uvToPx(target.uv), b = btnAt(px, py);
+        if (b) {
+          hover = b.id;
+          const canClickNow = S.state !== 1 || ALWAYS_CLICKABLE.has(b.id) || b.id.startsWith('col_') || b.id === 'brush_slider';
+          if (canClickNow) {
+            if (press) {
+              if (b.id === 'brush_slider') S.sliderDragSide = side;
+              pressBtn(b.id, px, false);
+            } else if (S.sliderDragSide === side && holdingUi && b.id === 'brush_slider') {
+              pressBtn('brush_slider', px, true);
+            }
+          }
+        }
+      }
+      if (!holdingUi && S.sliderDragSide === side) S.sliderDragSide = null;
+      if (S.state !== 1 && target && press) {
+        if (target.object === P.orb) { const n = performance.now(); if (n - S.lastPressT > 260) { S.lastPressT = n; setMinimized(false); } }
+        else if (target.object === P.bar && hit) { S.drag = { side, dist: hit.distance, off: P.root.position.clone().sub(hit.point), h }; S.panelMoved = true; }
+      }
+      if (S.drag && S.drag.side === side) {
+        if (holdingUi && h.rayOrigin && h.rayDir) { const t = new V3().copy(h.rayOrigin).addScaledVector(h.rayDir, S.drag.dist).add(S.drag.off); P.root.position.lerp(t, 0.6); faceHead(); } else S.drag = null;
+      }
+      prevFront[side] = i.rawTrig;
+      prevSide[side] = i.grip;
+      S.prevTrig[side] = i.rawUiTap;
+      S.prevNear[side] = !!touch;
+    }
+    if (hover !== S.hover) { S.hover = hover; S.dirty = true; }
+  }
+
+  // ------------------------------------------------------------------ 2D Desktop HUD
+  const hud = document.createElement('div'); hud.id = 'inst4-hud';
+  hud.style.cssText = 'position:fixed;left:12px;top:64px;z-index:9998;background:rgba(8,14,22,.92);color:#cfefff;border:1px solid #2fd6ff66;border-radius:12px;padding:9px 11px;font:12px system-ui,sans-serif;display:none;width:392px;user-select:none;backdrop-filter:blur(10px);';
+  const hudBtns = [], hudRows = {};
+  BTN.filter((b) => b.hud !== false).forEach((b) => {
+    if (!hudRows[b.row]) { const r = document.createElement('div'); r.style.cssText = 'display:flex;gap:5px;margin:4px 0;flex-wrap:wrap'; hud.appendChild(r); hudRows[b.row] = r; }
+    const el = document.createElement('button'); el.style.cssText = 'flex:1;min-width:58px;padding:5px 6px;border-radius:8px;border:1px solid #2f5a70;background:#162a38;color:#d6f4ff;cursor:pointer;font:inherit;font-weight:600;font-size:11px;';
+    el.addEventListener('click', () => pressBtn(b.id, 0, false)); hudRows[b.row].appendChild(el); hudBtns.push({ b, el });
+  });
+
+  const sliderRow = document.createElement('div');
+  sliderRow.style.cssText = 'display:flex;align-items:center;gap:8px;margin:6px 0;';
+  const sliderLbl = document.createElement('span'); sliderLbl.style.cssText = 'min-width:78px;color:#9fd7e8;font-weight:600;';
+  const sliderEl = document.createElement('input');
+  sliderEl.type = 'range'; sliderEl.min = String(MIN_R); sliderEl.max = String(MAX_R); sliderEl.step = '0.001'; sliderEl.value = String(S.brushRadius);
+  sliderEl.style.cssText = 'flex:1;accent-color:#38bdf8;cursor:pointer;';
+  sliderEl.addEventListener('input', (e) => setBrushRadius(e.target.value));
+  sliderRow.append(sliderLbl, sliderEl);
+  hud.appendChild(sliderRow);
+
+  const colRow = document.createElement('div');
+  colRow.style.cssText = 'display:flex;align-items:center;gap:5px;margin:6px 0;flex-wrap:wrap;';
+  const colBtns = COLORS.map((c, idx) => {
+    const sw = document.createElement('button');
+    sw.title = c.name;
+    sw.style.cssText = `width:22px;height:22px;border-radius:50%;background:${c.hex};border:2px solid #475569;cursor:pointer;padding:0;`;
+    sw.addEventListener('click', () => setColorIndex(idx));
+    colRow.appendChild(sw);
+    return sw;
+  });
+  hud.appendChild(colRow);
+
+  const voiceRow = document.createElement('div');
+  voiceRow.style.cssText = 'display:flex;gap:5px;margin-top:6px;';
+  const fillBtn = document.createElement('button');
+  fillBtn.textContent = '🎨 Fill: ON';
+  fillBtn.style.cssText = 'padding:6px 7px;border-radius:8px;border:1px solid #2fd6ff88;background:#14a8c9;color:#04141b;cursor:pointer;font-weight:600;white-space:nowrap;font-size:11px;';
+  fillBtn.addEventListener('click', () => toggleAwarenessFill());
+  const animBtn = document.createElement('button');
+  animBtn.textContent = '🎬 Anim: ON';
+  animBtn.style.cssText = 'padding:6px 7px;border-radius:8px;border:1px solid #2fd6ff88;background:#14a8c9;color:#04141b;cursor:pointer;font-weight:600;white-space:nowrap;font-size:11px;';
+  animBtn.addEventListener('click', () => toggleGlbAnim());
+  const voiceBtn = document.createElement('button');
+  voiceBtn.textContent = '🎤 Mic: OFF';
+  voiceBtn.style.cssText = 'padding:6px 7px;border-radius:8px;border:1px solid #2fd6ff88;background:#162a38;color:#d6f4ff;cursor:pointer;font-weight:600;white-space:nowrap;font-size:11px;';
+  voiceBtn.addEventListener('click', () => toggleSculptMic());
+  const hudIn = document.createElement('input');
+  hudIn.placeholder = 'Hint: "hat", "pants"...';
+  hudIn.style.cssText = 'flex:1;min-width:85px;padding:6px 8px;border-radius:8px;border:1px solid #2f5a70;background:#0c1820;color:#d6f4ff;font:inherit;';
+  hudIn.addEventListener('keydown', (e) => { e.stopPropagation(); if (e.key === 'Enter') { setHint(hudIn.value, true); hudIn.value = ''; } });
+  voiceRow.append(fillBtn, animBtn, voiceBtn, hudIn);
+  hud.appendChild(voiceRow);
+
+  const hudStatus = document.createElement('div'); hudStatus.style.cssText = 'margin-top:5px;color:#9fd7e8;font-size:11px;'; hud.appendChild(hudStatus);
+  const hudHint = document.createElement('div'); hudHint.style.cssText = 'color:#6d8fa0;font-size:10.5px;margin-top:2px;'; hudHint.textContent = 'Hold G + drag mouse to draw/edit/paint · release G to apply'; hud.appendChild(hudHint);
+  document.body.appendChild(hud);
+
+  function refreshHud() {
+    hudBtns.forEach(({ b, el }) => { const a = b.active && b.active(); el.textContent = b.label().replace('\n', ' · '); el.style.background = a ? '#14a8c9' : '#162a38'; el.style.color = a ? '#04141b' : '#d6f4ff'; });
+    sliderLbl.textContent = `Brush: ${Math.round(S.brushRadius * 1000)}mm`;
+    sliderEl.value = String(S.brushRadius);
+    colBtns.forEach((sw, i) => { sw.style.borderColor = S.colorIdx === i ? '#ffffff' : '#475569'; sw.style.transform = S.colorIdx === i ? 'scale(1.18)' : 'scale(1)'; });
+    fillBtn.textContent = S.awarenessFillOn ? '🎨 Fill: ON' : '🎨 Fill: OFF';
+    fillBtn.style.background = S.awarenessFillOn ? '#14a8c9' : '#162a38';
+    fillBtn.style.color = S.awarenessFillOn ? '#04141b' : '#d6f4ff';
+    animBtn.textContent = S.glbAnimOn ? '🎬 Anim: ON' : '🎬 Anim: OFF';
+    animBtn.style.background = S.glbAnimOn ? '#14a8c9' : '#162a38';
+    animBtn.style.color = S.glbAnimOn ? '#04141b' : '#d6f4ff';
+    voiceBtn.textContent = S.micOn ? '🎤 Mic: ON' : '🎤 Mic: OFF';
+    voiceBtn.style.background = S.micOn ? '#14a8c9' : '#162a38';
+    voiceBtn.style.color = S.micOn ? '#04141b' : '#d6f4ff';
+    const glbCnt = APP.generatingBrush?.getCount?.() || 0;
+    hudStatus.textContent = `${MODES.find((m) => m.id === S.mode)?.name} · ${activeColor().name} · GLBs:${glbCnt} · ${S.status.slice(0, 32)}`;
+  }
+
+  // ------------------------------------------------------------------ Desktop Input
+  const typing = (e) => { const t = e.target && e.target.tagName; return t === 'INPUT' || t === 'TEXTAREA' || (e.target && e.target.isContentEditable); };
+  on(window, 'keydown', (e) => { if (typing(e)) return; if (e.key === 'g' || e.key === 'G') S.keyG = true; if (e.key === '[') setBrushRadius(S.brushRadius - 0.004); if (e.key === ']') setBrushRadius(S.brushRadius + 0.004); });
+  on(window, 'keyup', (e) => { if (e.key === 'g' || e.key === 'G') S.keyG = false; });
+  on(window, 'blur', () => { S.keyG = false; S.mouse.down = false; });
+  const dom = APP.renderer.domElement;
+  on(dom, 'pointerdown', (e) => { S.mouse.x = e.clientX; S.mouse.y = e.clientY; if (S.keyG && S.sculptOn) { S.mouse.down = true; e.stopImmediatePropagation(); e.preventDefault(); } }, { capture: true });
+  on(window, 'pointermove', (e) => { S.mouse.x = e.clientX; S.mouse.y = e.clientY; });
+  on(window, 'pointerup', () => { S.mouse.down = false; });
+  on(dom, 'wheel', (e) => { if (S.keyG && S.sculptOn) { S.mouse.depth = clamp(S.mouse.depth * (e.deltaY > 0 ? 1.06 : 0.94), 0.25, 3); e.preventDefault(); e.stopImmediatePropagation(); } }, { capture: true, passive: false });
+
+  // ------------------------------------------------------------------ Boot & Frame Loop
+  buildPanel(); newRawGroup(); S.prevLocal = APP.renderer.localClippingEnabled; APP.renderer.localClippingEnabled = true; drawPanel(); refreshHud();
+  const unsub = APP.onUpdate((dt) => {
+    if (S.disposed) return;
+    const safeDt = Math.min(dt || 0.016, 0.05);
+    const tm = performance.now() / 1000;
+    S.undo.forEach((r) => {
+      if (r.holoMat) r.holoMat.uniforms.uTime.value = tm;
+      if (r.magicVFX) r.magicVFX.step(safeDt, tm);
+      if (S.glbAnimOn && r.mixer) r.mixer.update(safeDt);
+    });
+    APP.sculptVFX?.stepBursts?.(safeDt, tm);
+    try { tickPanel(); } catch (e) { console.warn('[inst4] panel tick', e); }
+    try { tickSculpt(); } catch (e) { console.warn('[inst4] sculpt tick', e); }
+    try { stepRigidBodies(safeDt); } catch (e) { console.warn('[inst4] physics', e); }
+    try { tickProceduralHandGrab(safeDt); } catch (e) { console.warn('[inst4] hand grab', e); }
+    const now = performance.now();
+    if (S.dirty && now - S.lastDraw > 75) { S.lastDraw = now; S.dirty = false; drawPanel(); refreshHud(); }
+    hud.style.display = (APP.xrMode === 'none') ? 'block' : 'none';
+  });
+
+  APP._inst4 = {
+    toggle: toggleSculpt, toggleGravity, toggleMic: toggleSculptMic, toggleGlbAnim, toggleAwarenessFill,
+    undo: undoLast, clear: clearAll, setMode, cycleMode, setHint, setNameMode, setBrushRadius, setColorIndex,
+    refreshPhysics: (ent, root, pinned) => initRigidBody(ent, root, pinned),
+    getRawGroup: () => S.rawGroup,
+    getUndoStack: () => S.undo,
+    state: S
+  };
+
+  APP._inst4Cleanup = () => {
+    S.disposed = true;
+    stopSculptMic();
+    try { unsub && unsub(); } catch (_) {}
+    try { unsubMods && unsubMods(); } catch (_) {}
+    if (origExecuteCommand) APP.executeCommand = origExecuteCommand;
+    if (origClearAllEntities) APP.clearAllEntities = origClearAllEntities;
+    if (origClearAllAlias) APP.clearAll = origClearAllAlias;
+    if (APP.bot && origBotHandle) { APP.bot.handleCommand = origBotHandle; APP.bot._inst4WrappedHandle = false; }
+    if (APP.bot && origSendLiveText) { APP.bot.sendLiveText = origSendLiveText; APP.bot._inst4WrappedLive = false; }
+    releaseProceduralHandGrab('L');
+    releaseProceduralHandGrab('R');
+    listeners.forEach((fn) => { try { fn(); } catch (_) {} });
+    try { if (worker) worker.terminate(); } catch (_) {} pend.forEach((p) => p.rej(new Error('disposed'))); pend.clear(); worker = null;
+    APP.sculptVFX?.clearBursts?.();
+    endAllStrokes(); S.cursors.forEach((c) => APP.scene.remove(c)); S.cursors.clear();
+    S.undo.forEach((r) => {
+      if (r.mixer) { try { r.mixer.stopAllAction(); } catch (_) {} }
+      APP.sculptVFX?.cleanHolo?.(r);
+      if (r.group) disposeDeep(r.group);
+      if (r.root) disposeDeep(r.root);
+    });
+    if (S.rawGroup) disposeDeep(S.rawGroup);
+    if (workFloor) { if (workFloor.parent) workFloor.parent.remove(workFloor); disposeDeep(workFloor); workFloor = null; }
+    try { [P.screen, P.bar, P.orb].forEach((m) => APP.pokeTargets && APP.pokeTargets.delete(m)); } catch (_) {}
+    try { APP.scene.remove(P.root); P.tex.dispose(); disposeDeep(P.root); } catch (_) {}
+    try { hud.remove(); } catch (_) {}
+    disposers.forEach((fn) => { try { fn(); } catch (_) {} });
+    try { APP.renderer.localClippingEnabled = !!S.prevLocal; } catch (_) {}
+    if (APP._inst4 && APP._inst4.state === S) APP._inst4 = null;
+  };
+  toast('Sculpt v14 Hub ready — AI / Gen / Edit / Color Brushes!', 3000);
+})();
+@end
+
+@ability: sculpt_toggle
+@pin: Sculpt ON/OFF
+@desc: Toggle 3D air-drawing (sculpt) mode on or off
+@match: sculpt on | sculpt off | toggle sculpt | start sculpting | stop sculpting
+@code:
+(async function () {
+  if (!APP._inst4) { APP.ui?.toast?.('Sculpt module not loaded yet', 2500); return; }
+  APP._inst4.toggle();
+})();
+@end
+
+@ability: sculpt_gravity_toggle
+@pin: Sculpt Gravity
+@desc: Toggle rigid-body gravity and hand-height workbench floor for sculpted objects
+@match: sculpt gravity | gravity shelf | hand floor | جاذبية النحت
+@code:
+(async function () {
+  if (!APP._inst4) { APP.ui?.toast?.('Sculpt module not loaded yet', 2500); return; }
+  APP._inst4.toggleGravity();
+})();
+@end
+
+@ability: sculpt_glb_anim_toggle
+@pin: GLB Animations
+@desc@desc: Toggle GLB model animation playback ON or OFF
+@match: glb animations | play animations | stop animations | toggle animations
+@code:
+(async function () {
+  if (!APP._inst4) { APP.ui?.toast?.('Sculpt module not loaded yet', 2500); return; }
+  APP._inst4.toggleGlbAnim();
+})();
+@end
+
+@ability: sculpt_awareness_fill
+@pin: Awareness Fill
+@desc: Toggle AI Awareness Fill ON/OFF for Coloring Brush
+@match: awareness fill | toggle fill | smart fill
+@code:
+(async function () {
+  if (!APP._inst4) { APP.ui?.toast?.('Sculpt module not loaded yet', 2500); return; }
+  APP._inst4.toggleAwarenessFill();
+})();
+@end
+
+@ability: sculpt_undo
+@pin: Sculpt Undo
+@desc: Undo last sculpt, edit, or color paint
+@match: undo sculpt | undo drawing | restore strokes
+@code:
+(async function () {
+  if (!APP._inst4) { APP.ui?.toast?.('Sculpt module not loaded yet', 2500); return; }
+  APP._inst4.undo();
+})();
+@end
+
+@ability: sculpt_mode_cycle
+@pin: Sculpt Mode
+@desc: Cycle between AI Mode, Generating Brush, Editing Brush, Coloring Brush, Dynamic
+@match: sculpt mode | change sculpt mode | switch brush | next brush
+@code:
+(async function () {
+  if (!APP._inst4) { APP.ui?.toast?.('Sculpt module not loaded yet', 2500); return; }
+  APP._inst4.cycleMode();
+})();
+@end
+
+@ability: sculpt_ai_mode
+@pin: AI Mode
+@desc: Switch to pure AI Sculpt Mode (no GLB spawn)
+@match: ai mode | ai sculpt | pure ai
+@code:
+(async function () {
+  if (!APP._inst4) return;
+  APP._inst4.setMode('A');
+})();
+@end
+
+@ability: sculpt_generating_brush
+@pin: Gen Brush
+@desc: Switch to Generating Brush (spawn matching GLB from assets/glb)
+@match: generating brush | gen brush | glb brush | spawn brush
+@code:
+(async function () {
+  if (!APP._inst4) return;
+  APP._inst4.setMode('GEN');
+})();
+@end
+
+@ability: sculpt_editing_brush
+@pin: Edit Brush
+@desc: Switch to Editing Brush (edit closest 3D model / GLB)
+@match: editing brush | edit brush | modify brush
+@code:
+(async function () {
+  if (!APP._inst4) return;
+  APP._inst4.setMode('EDIT');
+})();
+@end
+
+@ability: sculpt_coloring_brush
+@pin: Color Brush
+@desc: Switch to Coloring Brush with AI Awareness Fill
+@match: coloring brush | color brush | paint brush
+@code:
+(async function () {
+  if (!APP._inst4) return;
+  APP._inst4.setMode('COLOR');
+})();
+@end
+
+@ability: sculpt_mic_toggle
+@pin: Sculpt Mic
+@desc: Toggle continuous sculpt microphone ON/OFF
+@match: sculpt mic | toggle sculpt mic | voice mic | مايك النحت
+@code:
+(async function () {
+  if (!APP._inst4) { APP.ui?.toast?.('Sculpt module not loaded yet', 2500); return; }
+  APP._inst4.toggleMic();
+})();
+@end
+
+@ability: sculpt_name_hint
+@pin: Name my drawing
+@desc: Tell the sculpt/edit/color tool your intent in EN, AR, or Darja
+@match: i'm drawing | i am drawing | i will draw | i'll draw | i'm going to draw | i am going to draw | راني رايح نرسم | باغي نرسم | حاب نرسم | راح نرسم | سأرسم | نرسم
+@code:
+(async function () {
+  if (!APP._inst4) { APP.ui?.toast?.('Sculpt module not loaded yet', 2500); return; }
+  if (!APP._inst4.state.sculptOn) { APP.ui?.toast?.('Turn Sculpt ON first', 2200); return; }
+  const said = String(command || '').trim();
+  if (said) APP._inst4.setHint(said, true);
+  else APP._inst4.setNameMode('said');
+})();
+@end
+
+@ability: sculpt_name_mode
+@pin: Name first / Auto
+@desc: Switch between Say It First and Auto AI recognition
+@match: name first | say it first | recognise automatically | auto recognise | auto mode
+@code:
+(async function () {
+  if (!APP._inst4) { APP.ui?.toast?.('Sculpt module not loaded yet', 2500); return; }
+  APP._inst4.setNameMode(APP._inst4.state.nameMode === 'said' ? 'auto' : 'said');
+})();
+@end
