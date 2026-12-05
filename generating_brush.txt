@@ -1,14 +1,15 @@
 # ======================================================================
-# generating_brush.txt — GLB Matching & Aligned Spawning Brush
-#   - Scans organized GitHub repo:
-#     assets/glb/objects, characters, animals, scenes (+ subfolders)
-#   - Catalog-aware AI + synonym matching
-#   - SkinnedMesh-safe cloning & PCA/curve-aligned tight fitting
+# generating_brush.txt — GLB Matching & Aligned Spawning Brush (v2)
+#   - Scans ALL folders inside assets/glb/ (objects, characters,
+#     animals, scenes, food, etc.) + assets/ + APP.importedGLBs
+#   - Handles public & private GitHub repos + any default branch
+#   - Never locks into an empty boot cache (auto-retries until indexed)
+#   - Catalog-aware AI + CamelCase/synonym matching + PCA alignment
 # ======================================================================
 
 @ability: sculpt_generating_brush_core
 @autorun
-@desc: Generating Brush: analyzes 3D drawing, matches organized GLBs in assets/glb/{objects,characters,animals,scenes}, aligns via PCA + bend, and morphs into scene.
+@desc: Generating Brush: analyzes 3D drawing, matches GLBs in assets/glb/<any-folder>/, aligns via PCA + bend, and morphs into scene.
 @match: generating brush core | glb generating brush
 @code:
 (function () {
@@ -18,9 +19,19 @@
   const UP = new V3(0, 1, 0);
   const clamp = (x, a, b) => Math.max(a, Math.min(b, x));
   const toast = (m, ms = 2400) => { try { APP.ui?.toast?.(m, ms); } catch (_) {} };
-  const normName = (s) => String(s || '').toLowerCase().replace(/\.(glb|gltf)$/, '').replace(/[^a-z0-9]+/g, ' ').trim();
+  const normName = (s) => String(s || '')
+    .replace(/\.(glb|gltf)$/i, '')
+    .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim();
 
-  const GLB_CATEGORIES = ['objects', 'characters', 'animals', 'scenes'];
+  const COMMON_SUBFOLDERS = [
+    'objects', 'characters', 'animals', 'scenes', 'food', 'fruits',
+    'vehicles', 'weapons', 'furniture', 'nature', 'plants', 'tools',
+    'clothes', 'accessories', 'props', 'buildings', 'electronics', 'other'
+  ];
+
   const SYNONYMS = {
     guy: ['guy', 'man', 'male', 'boy', 'dude', 'human', 'person', 'character'],
     man: ['man', 'guy', 'male', 'boy', 'human', 'person'],
@@ -35,6 +46,9 @@
     hat: ['hat', 'cap', 'fedora', 'beanie', 'cowboy hat', 'helmet'],
     glasses: ['glasses', 'sunglasses', 'eyewear', 'goggles', 'spectacles'],
     sword: ['sword', 'blade', 'katana', 'dagger'],
+    knife: ['knife', 'dagger', 'blade', 'cleaver', 'kitchen knife'],
+    banana: ['banana', 'plantain', 'fruit'],
+    apple: ['apple', 'fruit'],
     chair: ['chair', 'armchair', 'seat', 'stool'],
     table: ['table', 'desk', 'coffee table'],
     house: ['house', 'cabin', 'cottage', 'home', 'building'],
@@ -44,29 +58,54 @@
 
   let glbEntries = [];
   let glbIndexPromise = null;
+  let lastScanAt = 0;
+  let lastRepoSig = '';
   const glbCache = new Map();
+  const createdBlobUrls = [];
 
   function inferRepoInfo() {
-    if (APP.repo && APP.repo.owner && APP.repo.name) return APP.repo;
+    const raw = APP.repo || APP.github || APP.gh || APP.config?.repo || null;
+    if (raw && raw.owner && (raw.name || raw.repo)) {
+      return {
+        owner: String(raw.owner).trim(),
+        name: String(raw.name || raw.repo).trim(),
+        branch: String(raw.branch || raw.ref || '').trim(),
+        pat: String(raw.pat || raw.token || raw.auth || '').trim()
+      };
+    }
+    // Check common localStorage repo keys if APP.repo isn't populated yet
+    try {
+      for (const k of ['APP_REPO', 'nxr_repo', 'github_repo', 'repo']) {
+        const s = localStorage.getItem(k);
+        if (s && s.startsWith('{')) {
+          const j = JSON.parse(s);
+          if (j && j.owner && (j.name || j.repo)) {
+            return { owner: j.owner, name: j.name || j.repo, branch: j.branch || '', pat: j.pat || j.token || '' };
+          }
+        }
+      }
+    } catch (_) {}
+
     const host = window.location?.hostname || '';
     const path = (window.location?.pathname || '').split('/').filter(Boolean);
     if (host.endsWith('.github.io') && path.length >= 1) {
-      return { owner: host.split('.')[0], name: path[0], branch: 'main', pat: '' };
+      return { owner: host.split('.')[0], name: path[0], branch: '', pat: '' };
     }
     return null;
   }
 
   function detectCategory(pathStr) {
-    const p = String(pathStr || '').toLowerCase();
-    for (const c of GLB_CATEGORIES) if (p.includes(`/glb/${c}/`) || p.startsWith(`assets/glb/${c}/`) || p.includes(`/${c}/`)) return c;
+    const p = String(pathStr || '').replace(/\\/g, '/');
+    const m = p.match(/(?:^|\/)assets\/glb\/([^/]+)\//i) || p.match(/(?:^|\/)glb\/([^/]+)\//i) || p.match(/(?:^|\/)assets\/([^/]+)\//i);
+    if (m && m[1] && !/\.(glb|gltf)$/i.test(m[1])) return m[1].toLowerCase();
     return 'other';
   }
 
-  function addEntry(map, name, pathStr, url) {
+  function addEntry(map, name, pathStr, url, repoMeta) {
     const clean = normName(name);
     if (!clean) return;
     const cat = detectCategory(pathStr || url);
-    const key = `${cat}:${clean}:${name}`;
+    const key = `${cat}:${clean}:${name.toLowerCase()}`;
     if (!map.has(key)) {
       map.set(key, {
         name,
@@ -74,91 +113,137 @@
         tokens: clean.split(' ').filter(Boolean),
         path: pathStr || url,
         category: cat,
-        url
+        url,
+        repoMeta: repoMeta || null
       });
     }
   }
 
-  async function scanContentsDir(r, dirPath, headers, map, depth = 0) {
-    if (depth > 3) return;
+  function encodePath(p) {
+    return String(p || '').split('/').map((seg) => encodeURIComponent(seg)).join('/');
+  }
+
+  async function resolveDefaultBranch(r, headers) {
+    if (r.branch) return r.branch;
     try {
-      const res = await fetch(`https://api.github.com/repos/${r.owner}/${r.name}/contents/${dirPath}?ref=${encodeURIComponent(r.branch || 'main')}&t=${Date.now()}`, { cache: 'no-store', headers });
-      if (!res.ok) return;
+      const res = await fetch(`https://api.github.com/repos/${r.owner}/${r.name}`, { headers });
+      if (res.ok) {
+        const j = await res.json();
+        if (j?.default_branch) { r.branch = j.default_branch; return r.branch; }
+      }
+    } catch (_) {}
+    return 'main';
+  }
+
+  async function scanContentsDir(r, branch, dirPath, headers, map, depth = 0) {
+    if (depth > 4) return false;
+    try {
+      const refQ = branch ? `?ref=${encodeURIComponent(branch)}` : '';
+      const url = `https://api.github.com/repos/${r.owner}/${r.name}/contents/${encodePath(dirPath)}${refQ}`;
+      const res = await fetch(url, { headers });
+      if (!res.ok) return false;
       const list = await res.json();
-      if (!Array.isArray(list)) return;
+      if (!Array.isArray(list)) return false;
+
       const subDirs = [];
       for (const it of list) {
         if (it.type === 'file' && /\.(glb|gltf)$/i.test(it.name)) {
-          const url = it.download_url || `./${it.path}`;
-          addEntry(map, it.name, it.path, url);
-        } else if (it.type === 'dir' && depth < 3) {
+          addEntry(map, it.name, it.path, it.download_url || `./${it.path}`, { ...r, branch });
+        } else if (it.type === 'dir' && depth < 4) {
           subDirs.push(it.path);
         }
       }
-      if (subDirs.length) await Promise.all(subDirs.map((sd) => scanContentsDir(r, sd, headers, map, depth + 1)));
-    } catch (_) {}
+      if (subDirs.length) {
+        await Promise.all(subDirs.map((sd) => scanContentsDir(r, branch, sd, headers, map, depth + 1)));
+      }
+      return true;
+    } catch (_) {
+      return false;
+    }
   }
 
   async function collectGLBs(force = false) {
-    if (!force && glbIndexPromise) return glbIndexPromise;
+    const r = inferRepoInfo();
+    const repoSig = r ? `${r.owner}/${r.name}:${r.branch}:${!!r.pat}` : 'norepo';
+    const now = Date.now();
+
+    // Never keep a stale empty cache! Re-scan automatically if 0 GLBs were found or repo changed.
+    if (!force && glbIndexPromise && glbEntries.length > 0 && repoSig === lastRepoSig && (now - lastScanAt) < 120000) {
+      return glbIndexPromise;
+    }
+
+    lastRepoSig = repoSig;
+    lastScanAt = now;
+
     glbIndexPromise = (async () => {
       const map = new Map();
+
+      // 1. Collect from core app's importedGLBs
       try { if (APP.importedGLBs && APP.importedGLBs.size === 0) await APP.scanRepoAssets?.(); } catch (_) {}
       APP.importedGLBs && APP.importedGLBs.forEach((v, k) => {
         const fname = v.name || k;
-        if (/\.(glb|gltf)$/i.test(fname) || v.url) addEntry(map, fname, v.path || v.url, v.url);
+        if (/\.(glb|gltf)$/i.test(fname) || v.url) addEntry(map, fname, v.path || v.url, v.url, r);
       });
 
-      const r = inferRepoInfo();
+      // 2. Scan GitHub Repository (Recursive Git Tree + Contents API across ALL assets/glb/* subfolders!)
       if (r && r.owner && r.name) {
         const headers = r.pat ? { Authorization: 'Bearer ' + r.pat } : {};
+        let branch = await resolveDefaultBranch(r, headers);
+
+        // Try recursive Contents scan starting at assets/glb first for private repos (gives signed download_url!)
+        // OR use Git Trees API for 1-shot discovery of ALL nested subfolders!
         let treeOk = false;
-        try {
-          const tr = await fetch(`https://api.github.com/repos/${r.owner}/${r.name}/git/trees/${encodeURIComponent(r.branch || 'main')}?recursive=1&t=${Date.now()}`, { cache: 'no-store', headers });
-          if (tr.ok) {
-            const j = await tr.json();
-            if (Array.isArray(j.tree)) {
-              treeOk = true;
-              const isLocalPages = window.location?.hostname?.endsWith('.github.io') || window.location?.hostname === 'localhost' || window.location?.hostname === '127.0.0.1';
-              for (const it of j.tree) {
-                if (it.type === 'blob' && /\.(glb|gltf)$/i.test(it.path)) {
+        for (const brTry of [...new Set([branch, 'main', 'master'])]) {
+          try {
+            const tr = await fetch(`https://api.github.com/repos/${r.owner}/${r.name}/git/trees/${encodeURIComponent(brTry)}?recursive=1`, { headers });
+            if (tr.ok) {
+              const j = await tr.json();
+              if (Array.isArray(j.tree)) {
+                treeOk = true;
+                branch = brTry;
+                const glbItems = j.tree.filter((it) => it.type === 'blob' && /\.(glb|gltf)$/i.test(it.path));
+                for (const it of glbItems) {
                   const fname = it.path.split('/').pop();
-                  const url = (isLocalPages && !r.pat)
-                    ? `./${it.path}`
-                    : `https://raw.githubusercontent.com/${r.owner}/${r.name}/${encodeURIComponent(r.branch || 'main')}/${it.path}`;
-                  addEntry(map, fname, it.path, url);
+                  // Note: For private repos, loadGLB will fetch via API with PAT; for public repos raw URL works everywhere.
+                  const rawUrl = `https://raw.githubusercontent.com/${r.owner}/${r.name}/${encodeURIComponent(branch)}/${encodePath(it.path)}`;
+                  addEntry(map, fname, it.path, rawUrl, { ...r, branch });
                 }
+                break;
               }
             }
-          }
-        } catch (_) {}
+          } catch (_) {}
+        }
 
-        if (!treeOk || map.size === 0) {
-          await Promise.all([
-            scanContentsDir(r, 'assets/glb/objects', headers, map, 0),
-            scanContentsDir(r, 'assets/glb/characters', headers, map, 0),
-            scanContentsDir(r, 'assets/glb/animals', headers, map, 0),
-            scanContentsDir(r, 'assets/glb/scenes', headers, map, 0),
-            scanContentsDir(r, 'assets/glb', headers, map, 0),
-            scanContentsDir(r, 'assets', headers, map, 0)
-          ]);
+        // Also run recursive Contents API if tree failed, was truncated, or repo is private (so download_url tokens are fresh)
+        if (!treeOk || map.size === 0 || r.pat) {
+          const okGlb = await scanContentsDir(r, branch, 'assets/glb', headers, map, 0);
+          if (!okGlb) await scanContentsDir(r, branch, 'assets', headers, map, 0);
         }
       }
 
       glbEntries = Array.from(map.values());
+      console.log(`[generating_brush] Indexed ${glbEntries.length} GLBs`, glbEntries.map((e) => e.path));
+      if (APP._inst4?.state) APP._inst4.state.dirty = true;
       return glbEntries;
     })();
+
     return glbIndexPromise;
   }
+
+  // Trigger initial scan + re-scan when repo/modules load
   collectGLBs();
+  const unsubRepo = APP.on?.('modules:loaded', () => { if (glbEntries.length === 0) collectGLBs(true); });
+  const unsubAssets = APP.on?.('assets:loaded', () => collectGLBs(true));
 
   function getCatalogSummary() {
     if (!glbEntries.length) return '';
-    const byCat = { characters: [], animals: [], objects: [], scenes: [], other: [] };
-    for (const e of glbEntries) (byCat[e.category] || byCat.other).push(e.name.replace(/\.(glb|gltf)$/i, ''));
+    const byCat = {};
+    for (const e of glbEntries) {
+      if (!byCat[e.category]) byCat[e.category] = [];
+      byCat[e.category].push(e.name.replace(/\.(glb|gltf)$/i, ''));
+    }
     return Object.entries(byCat)
-      .filter(([, arr]) => arr.length)
-      .map(([cat, arr]) => `${cat}: [${arr.slice(0, 28).join(', ')}]`)
+      .map(([cat, arr]) => `${cat}: [${arr.slice(0, 32).join(', ')}]`)
       .join(' | ');
   }
 
@@ -179,7 +264,9 @@
   }
 
   async function findGLB(keywords, preferredMatch = '', categoryHint = '') {
-    const list = await collectGLBs();
+    let list = await collectGLBs();
+    if (!list.length) list = await collectGLBs(true);
+
     const expanded = expandKeywords(keywords);
     const prefNorm = normName(preferredMatch);
 
@@ -191,29 +278,34 @@
     let best = null, bestScore = 0;
     for (const entry of list) {
       let score = 0;
-      if (categoryHint && entry.category === categoryHint) score += 2.5;
+      if (categoryHint && entry.category === categoryHint) score += 2.0;
       for (let idx = 0; idx < expanded.length; idx++) {
         const kw = expanded[idx];
         const primaryBoost = idx < (keywords?.length || 1) ? 2.0 : 1.0;
-        if (entry.cleanName === kw) score += 12 * primaryBoost;
-        else if (entry.tokens.includes(kw)) score += 7 * primaryBoost;
+        if (entry.cleanName === kw) score += 14 * primaryBoost;
+        else if (entry.tokens.includes(kw)) score += 8 * primaryBoost;
         else if (kw.length > 2 && (entry.cleanName.includes(kw) || kw.includes(entry.cleanName))) score += 4 * primaryBoost;
       }
       if (score > bestScore) { bestScore = score; best = entry; }
     }
     if (best && bestScore >= 4) return best;
 
-    // Relative static file probe fallback across assets/glb/{objects,characters,animals,scenes}
-    for (const kw of expanded.slice(0, 4)) {
+    // Static relative file probe fallback across ALL common folders + assets/glb/ root
+    for (const kw of expanded.slice(0, 5)) {
       const slug = kw.replace(/\s+/g, '');
       const slugDash = kw.replace(/\s+/g, '_');
-      for (const nameTry of [slug, slugDash]) {
-        for (const cat of GLB_CATEGORIES) {
-          for (const url of [`./assets/glb/${cat}/${nameTry}.glb`, `./assets/glb/${cat}/${nameTry}.gltf`]) {
-            try { const r = await fetch(url, { method: 'HEAD' }); if (r.ok) return { name: nameTry + '.glb', cleanName: kw, category: cat, url }; } catch (_) {}
-          }
+      const names = [...new Set([slug, slugDash])];
+      for (const nameTry of names) {
+        const probeUrls = [`./assets/glb/${nameTry}.glb`, `./assets/${nameTry}.glb`];
+        for (const cat of COMMON_SUBFOLDERS) {
+          probeUrls.push(`./assets/glb/${cat}/${nameTry}.glb`, `./assets/glb/${cat}/${nameTry}.gltf`);
         }
-        try { const r = await fetch(`./assets/${nameTry}.glb`, { method: 'HEAD' }); if (r.ok) return { name: nameTry + '.glb', cleanName: kw, category: 'other', url: `./assets/${nameTry}.glb` }; } catch (_) {}
+        for (const url of probeUrls) {
+          try {
+            const res = await fetch(url, { method: 'HEAD' });
+            if (res.ok) return { name: nameTry + '.glb', cleanName: kw, category: detectCategory(url), path: url, url };
+          } catch (_) {}
+        }
       }
     }
     return null;
@@ -237,13 +329,52 @@
     return clone;
   }
 
-  function loadGLB(url) {
-    if (!glbCache.has(url)) {
-      glbCache.set(url, new Promise((res, rej) => {
-        APP.gltfLoader.load(url, (g) => res({ scene: g.scene || g.scenes[0], animations: g.animations || [] }), undefined, rej);
-      }).catch((e) => { glbCache.delete(url); throw e; }));
+  async function fetchGLBAsBlobIfNeeded(entryOrUrl) {
+    const entry = typeof entryOrUrl === 'string' ? { url: entryOrUrl } : entryOrUrl;
+    const url = entry.url;
+    // Try direct loader first unless private repo PAT requires authenticated GitHub API fetch
+    if (!entry.repoMeta?.pat) return url;
+
+    const r = entry.repoMeta;
+    if (entry.path && !entry.path.startsWith('http')) {
+      try {
+        const apiUrl = `https://api.github.com/repos/${r.owner}/${r.name}/contents/${encodePath(entry.path)}?ref=${encodeURIComponent(r.branch || 'main')}`;
+        const res = await fetch(apiUrl, {
+          headers: { Authorization: 'Bearer ' + r.pat, Accept: 'application/vnd.github.raw' }
+        });
+        if (res.ok) {
+          const blob = await res.blob();
+          const bUrl = URL.createObjectURL(blob);
+          createdBlobUrls.push(bUrl);
+          return bUrl;
+        }
+      } catch (_) {}
     }
-    return glbCache.get(url).then((g) => ({ model: cloneGLBScene(g.scene), animations: g.animations }));
+    return url;
+  }
+
+  function loadGLB(entryOrUrl) {
+    const key = typeof entryOrUrl === 'string' ? entryOrUrl : (entryOrUrl.path || entryOrUrl.url);
+    if (!glbCache.has(key)) {
+      glbCache.set(key, (async () => {
+        const resolvedUrl = await fetchGLBAsBlobIfNeeded(entryOrUrl);
+        return await new Promise((res, rej) => {
+          APP.gltfLoader.load(
+            resolvedUrl,
+            (g) => res({ scene: g.scene || g.scenes[0], animations: g.animations || [] }),
+            undefined,
+            async (err) => {
+              // Secondary fallback: try relative path ./<path> if remote raw URL failed
+              const entry = typeof entryOrUrl === 'object' ? entryOrUrl : null;
+              if (entry?.path && !entry.path.startsWith('./') && !entry.path.startsWith('http')) {
+                APP.gltfLoader.load('./' + entry.path, (g2) => res({ scene: g2.scene || g2.scenes[0], animations: g2.animations || [] }), undefined, () => rej(err));
+              } else rej(err);
+            }
+          );
+        });
+      })().catch((e) => { glbCache.delete(key); throw e; }));
+    }
+    return glbCache.get(key).then((g) => ({ model: cloneGLBScene(g.scene), animations: g.animations }));
   }
 
   // ------------------------------------------------------------------ Tight Bounds + PCA + Bend Alignment
@@ -402,7 +533,7 @@
   async function manifestFromDrawing({ strokes, base, hint, snap, nearby, colorProf, customColorPicked, activeColor, alive, onStatus }) {
     const aiMod = APP.sculptAIMode;
     if (!aiMod) throw new Error('ai_mode.txt not loaded');
-    await collectGLBs();
+    await collectGLBs(glbEntries.length === 0);
 
     const fallbackHex = activeColor?.hex || '#b89c72';
     let spec = hint ? aiMod.specFromHint(hint, colorProf, customColorPicked, fallbackHex) : null;
@@ -422,6 +553,7 @@
 
     const catHint = /\b(guy|man|girl|woman|boy|person|human|robot|character)\b/i.test(spec.label) ? 'characters'
       : /\b(dog|cat|horse|bird|fish|dragon|lion|bear)\b/i.test(spec.label) ? 'animals'
+      : /\b(banana|apple|orange|pizza|burger|cake|bread|food|fruit)\b/i.test(spec.label) ? 'food'
       : /\b(house|room|forest|city|scene|park)\b/i.test(spec.label) ? 'scenes' : 'objects';
 
     const hit = await findGLB(spec.keywords.concat([spec.label]), spec.catalogMatch, catHint);
@@ -430,7 +562,7 @@
     if (hit) {
       try {
         onStatus && onStatus(`Loading ${hit.name}…`, 'busy');
-        const loaded = await loadGLB(hit.url);
+        const loaded = await loadGLB(hit);
         if (!alive()) return null;
         toast(`Matrix Morphing → ${hit.name} (${hit.category})`, 1900);
         const holder = conformAndFitToDrawing(loaded.model, base);
@@ -441,7 +573,9 @@
       }
     }
 
-    toast(`No GLB in assets/glb/ for "${spec.label}" — AI fallback`, 2400);
+    const r = inferRepoInfo();
+    const diag = !r ? 'No GitHub repo info found' : `${glbEntries.length} GLBs indexed`;
+    toast(`No GLB match for "${spec.label}" (${diag}) — AI fallback`, 2800);
     return null;
   }
 
@@ -453,7 +587,10 @@
   };
 
   APP._generatingBrushCleanup = () => {
+    try { unsubRepo && unsubRepo(); } catch (_) {}
+    try { unsubAssets && unsubAssets(); } catch (_) {}
     glbCache.clear();
+    createdBlobUrls.forEach((u) => { try { URL.revokeObjectURL(u); } catch (_) {} });
     APP.generatingBrush = null;
   };
 })();
