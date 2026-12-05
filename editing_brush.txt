@@ -1,19 +1,17 @@
 # ======================================================================
-# editing_brush.txt — GLB-First Closest-Alternative & Visual Model Editor (v4.1)
-#   - Strictly spawns closest logical GLB from catalog first (e.g. cap.glb
-#     when user draws a helmet if no helmet.glb exists); only improvises
-#     when NO GLB in the catalog logically fits the zone/object
-#   - True Visual + Bone-Isolated Skull/Region & Facing Alignment (immune
-#     to arms/weapons/capes AABB bias; auto-detects cap visors & glasses nose)
-#   - Active Generating-Style VFX while editing + completion burst
-#   - Textured ON/OFF Switch Button:
-#       OFF -> spawns the exact untouched GLB
-#       ON  -> recolors GLB texture/surfaces to match drawn color(s)
+# editing_brush.txt — GLB-First Visual Model Editor (v5)
+#   - Strictly spawns closest logical GLB (narrow semantic families:
+#     helmet->cap OK, backpack->wings NEVER!)
+#   - Immune to fake/collider/transparent/T-pose geometry
+#   - Combines Drawing Position + Rational Logic + 4-View Visual Pre-Test
+#   - Added/cloned parts are separated into independent movable entities;
+#     size/curve/retexture edits modify the target GLB directly
+#   - Active Generating-Style VFX + Textured ON/OFF Switch
 # ======================================================================
 
 @ability: sculpt_editing_brush_core
 @autorun
-@desc: GLB-first Editing Brush with closest logical asset selection, visual & bone-true alignment, active editing VFX, and Textured ON/OFF switch.
+@desc: GLB-first Editing Brush with visual pre-verification, drawing+rational alignment, separated movable parts, VFX, and Textured switch.
 @match: editing brush core | glb editing brush
 @code:
 (function () {
@@ -36,6 +34,28 @@
       if (n.geometry) n.geometry.dispose();
       if (n.material) (Array.isArray(n.material) ? n.material : [n.material]).forEach((m) => { m?.map?.dispose?.(); m?.dispose?.(); });
     });
+  }
+
+  function isRealVisibleMesh(m, stopAt = null) {
+    if (!m || !m.isMesh || !m.geometry?.attributes?.position || m.geometry.attributes.position.count < 3) return false;
+    if (/collider|hitbox|proxy|bounds|helper|gizmo|debug|shadow_plane|workfloor|outline/i.test(m.name || '')) return false;
+    let cur = m;
+    while (cur) {
+      if (cur.visible === false) return false;
+      if (cur === stopAt) break;
+      cur = cur.parent;
+    }
+    const mats = Array.isArray(m.material) ? m.material : [m.material];
+    const hasOpaqueOrVisible = mats.some((mt) => !mt || (mt.visible !== false && !(mt.transparent && mt.opacity <= 0.02)));
+    return hasOpaqueOrVisible;
+  }
+
+  function yawQuatFromDirs(fromDir, toDir) {
+    const a = fromDir.clone().setY(0), b = toDir.clone().setY(0);
+    if (a.lengthSq() < 1e-6 || b.lengthSq() < 1e-6) return new THREE.Quaternion();
+    a.normalize(); b.normalize();
+    const angle = Math.atan2(a.z * b.x - a.x * b.z, a.x * b.x + a.z * b.z);
+    return new THREE.Quaternion().setFromAxisAngle(UP, angle);
   }
 
   const TRAIN_FILES = ['sculpt_training.txt', 'sclupt_training.txt'];
@@ -214,7 +234,7 @@
       const lbl = String(label || root.name || '').replace(/^sculpt_/i, '').trim();
       if (!lbl || /raw_strokes|workfloor|vr_panel|pointer|cursor|active_vfx/i.test(lbl)) return;
       let hasMesh = false;
-      root.traverse((m) => { if (m.isMesh && m.geometry?.attributes?.position) hasMesh = true; });
+      root.traverse((m) => { if (isRealVisibleMesh(m, root)) hasMesh = true; });
       if (!hasMesh) return;
       seen.add(root);
       out.push({ root, label: lbl, entity: entity || null });
@@ -244,7 +264,7 @@
     root.updateMatrixWorld(true);
     const invRoot = root.matrixWorld.clone().invert(), box = new THREE.Box3(), vTmp = new V3();
     root.traverse((m) => {
-      if (!m.isMesh || !m.geometry?.attributes?.position) return;
+      if (!isRealVisibleMesh(m, root)) return;
       if (m.isSkinnedMesh) { try { m.skeleton?.update?.(); } catch (_) {} }
       const pos = m.geometry.attributes.position, step = Math.max(1, Math.floor(pos.count / 350));
       for (let i = 0; i < pos.count; i += step) {
@@ -275,7 +295,7 @@
       cand.root.traverse((m) => { if (m.isSkinnedMesh) { try { m.skeleton?.update?.(); } catch (_) {} } });
       let minSurfDist = Infinity;
       cand.root.traverse((m) => {
-        if (!m.isMesh || !m.geometry?.attributes?.position) return;
+        if (!isRealVisibleMesh(m, cand.root)) return;
         const pos = m.geometry.attributes.position, step = Math.max(1, Math.floor(pos.count / 90));
         subBox.makeEmpty();
         for (let i = 0; i < pos.count; i += step) {
@@ -327,12 +347,12 @@
     };
   }
 
-  // ------------------------------------------------------------------ 3. True Bone- & Surface-Aware Anatomical Analysis
+  // ------------------------------------------------------------------ 3. True Bone- & Visible-Surface Anatomical Analysis
   function inspectModelParts(target) {
     const root = target.root, invRoot = root.matrixWorld.clone().invert();
     const meshes = [], bones = [], seenBones = new Set(), vTmp = new V3();
     root.traverse((n) => {
-      if (n.isMesh && n.geometry?.attributes?.position) {
+      if (isRealVisibleMesh(n, root)) {
         const b = new THREE.Box3(), pos = n.geometry.attributes.position, step = Math.max(1, Math.floor(pos.count / 110));
         for (let i = 0; i < pos.count; i += step) {
           safeReadVert(n, pos, i, vTmp).applyMatrix4(n.matrixWorld).applyMatrix4(invRoot);
@@ -377,11 +397,34 @@
     return bones[0].bone;
   }
 
-  function analyzeTrueCharacterRegions(target, parts, modelFrontHint = 'unknown') {
+  function sampleAllVisibleVerticesLocal(target, maxPerMesh = 420) {
     const root = target.root; root.updateMatrixWorld(true);
-    const invRoot = root.matrixWorld.clone().invert();
-    const baseReg = target.regions || APP.sculptAIMode?.analyzeCharacterRegions?.(root);
+    const invRoot = root.matrixWorld.clone().invert(), pts = [], vTmp = new V3();
+    root.traverse((m) => {
+      if (!isRealVisibleMesh(m, root)) return;
+      const pos = m.geometry.attributes.position, step = Math.max(1, Math.floor(pos.count / maxPerMesh));
+      for (let i = 0; i < pos.count; i += step) {
+        safeReadVert(m, pos, i, vTmp).applyMatrix4(m.matrixWorld).applyMatrix4(invRoot);
+        if (Number.isFinite(vTmp.x) && Number.isFinite(vTmp.y) && Number.isFinite(vTmp.z)) pts.push(vTmp.clone());
+      }
+    });
+    return pts;
+  }
 
+  function percentileSpan(vals, lo = 0.04, hi = 0.96) {
+    if (!vals.length) return { min: 0, max: 0, span: 0.1 };
+    const s = [...vals].sort((a, b) => a - b);
+    const i0 = clamp(Math.floor(s.length * lo), 0, s.length - 1);
+    const i1 = clamp(Math.floor(s.length * hi), 0, s.length - 1);
+    return { min: s[i0], max: s[i1], span: Math.max(1e-4, s[i1] - s[i0]) };
+  }
+
+  function analyzeTrueCharacterRegions(target, parts, modelFrontHint = 'unknown') {
+    const H = Math.max(0.05, target.size.y);
+    const allPts = sampleAllVisibleVerticesLocal(target, 420);
+    const baseReg = target.regions || APP.sculptAIMode?.analyzeCharacterRegions?.(target.root);
+
+    // 1. Character forward & left vectors
     let charForward = null;
     const pairSearch = [
       [/left.*eye|l_eye/i, /right.*eye|r_eye/i],
@@ -397,7 +440,6 @@
         if (rightToLeft.lengthSq() > 1e-5) { charForward = new V3().crossVectors(rightToLeft.normalize(), UP).normalize(); break; }
       }
     }
-
     if (!charForward && modelFrontHint && modelFrontHint !== 'unknown') {
       const m = modelFrontHint.trim().toUpperCase();
       if (m === '+Z') charForward = new V3(0, 0, 1);
@@ -405,7 +447,6 @@
       else if (m === '+X') charForward = new V3(1, 0, 0);
       else if (m === '-X') charForward = new V3(-1, 0, 0);
     }
-
     if (!charForward && baseReg?.headCenter) {
       const dir = target.localDrawCenter.clone().sub(baseReg.headCenter).setY(0);
       if (dir.lengthSq() > 1e-4) charForward = dir.normalize();
@@ -413,69 +454,93 @@
     if (!charForward) charForward = new V3(0, 0, 1);
     const charLeft = new V3().crossVectors(UP, charForward).normalize();
 
+    // 2. Determine full-body vs bust, and isolate STRICT head vertices (NEVER hardcode 0.22m!)
+    const isFullBodyRig = parts.bones.some((b) => /hips|pelvis|leg|thigh|foot|calf|shin|knee/i.test(b.name));
+    const isBust = !isFullBodyRig && (H < target.size.x * 1.65);
     const headBoneInfo = parts.bones.find((b) => /^head$|cranium|skull/i.test(b.name)) || parts.bones.find((b) => /head/i.test(b.name));
     const neckBoneInfo = parts.bones.find((b) => /neck/i.test(b.name));
-    const headVerts = [], vTmp = new V3();
 
-    if (headBoneInfo) {
-      const hPos = headBoneInfo.localPos, neckY = neckBoneInfo ? neckBoneInfo.localPos.y : (hPos.y - target.size.y * 0.05);
-      const maxHeadR = Math.max(target.size.y * 0.22, target.size.x * 0.45, 0.22);
-      root.traverse((m) => {
-        if (!m.isMesh || !m.geometry?.attributes?.position) return;
-        const pos = m.geometry.attributes.position, step = Math.max(1, Math.floor(pos.count / 450));
-        for (let i = 0; i < pos.count; i += step) {
-          safeReadVert(m, pos, i, vTmp).applyMatrix4(m.matrixWorld).applyMatrix4(invRoot);
-          if (Number.isFinite(vTmp.x) && vTmp.y >= neckY - 0.02 && vTmp.distanceTo(hPos) <= maxHeadR) headVerts.push(vTmp.clone());
-        }
-      });
+    let headVerts = [];
+    if (headBoneInfo && allPts.length) {
+      const hPos = headBoneInfo.localPos;
+      const neckY = neckBoneInfo ? neckBoneInfo.localPos.y : (hPos.y - H * (isBust ? 0.16 : 0.04));
+      const maxVertY = target.localBox.max.y;
+      const maxRadialXZ = H * (isBust ? 0.45 : 0.145);
+      headVerts = allPts.filter((p) => p.y >= neckY && p.y <= maxVertY + 0.001 && Math.hypot(p.x - hPos.x, p.z - hPos.z) <= maxRadialXZ);
+    }
+    if (headVerts.length < 14 && allPts.length) {
+      // Unrigged fallback: top 16% of height for full body (or top 55% for bust), clustered horizontally around upper median!
+      const yCut = target.localBox.min.y + H * (isBust ? 0.42 : 0.82);
+      const topPts = allPts.filter((p) => p.y >= yCut);
+      if (topPts.length >= 10) {
+        const xs = topPts.map((p) => p.x).sort((a, b) => a - b);
+        const zs = topPts.map((p) => p.z).sort((a, b) => a - b);
+        const medX = xs[Math.floor(xs.length / 2)], medZ = zs[Math.floor(zs.length / 2)];
+        const maxR = H * (isBust ? 0.45 : 0.15);
+        headVerts = topPts.filter((p) => Math.hypot(p.x - medX, p.z - medZ) <= maxR);
+      }
     }
 
-    let headBox = baseReg?.headBox ? baseReg.headBox.clone() : target.localBox.clone();
-    if (headVerts.length >= 16) {
-      headBox.makeEmpty(); for (const hv of headVerts) headBox.expandByPoint(hv);
-    } else if (!baseReg) {
-      const topCut = target.localBox.min.y + target.size.y * 0.72;
-      root.traverse((m) => {
-        if (!m.isMesh || !m.geometry?.attributes?.position) return;
-        const pos = m.geometry.attributes.position, step = Math.max(1, Math.floor(pos.count / 350));
-        for (let i = 0; i < pos.count; i += step) {
-          safeReadVert(m, pos, i, vTmp).applyMatrix4(m.matrixWorld).applyMatrix4(invRoot);
-          if (Number.isFinite(vTmp.x) && vTmp.y >= topCut) headVerts.push(vTmp.clone());
-        }
-      });
-      if (headVerts.length >= 12) { headBox.makeEmpty(); headVerts.forEach((p) => headBox.expandByPoint(p)); }
-    }
+    const headBox = new THREE.Box3();
+    if (headVerts.length >= 10) headVerts.forEach((p) => headBox.expandByPoint(p));
+    else if (baseReg?.headBox) headBox.copy(baseReg.headBox);
+    else headBox.copy(target.localBox);
 
     const headSize = headBox.getSize(new V3()), headCenter = headBox.getCenter(new V3());
-    let minW = Infinity, maxW = -Infinity, minD = Infinity, maxD = -Infinity, crownSumX = 0, crownSumZ = 0, crownCnt = 0;
-    const crownCutY = headBox.min.y + headSize.y * 0.72, vertsForMeasure = headVerts.length >= 12 ? headVerts : [headBox.min, headBox.max];
 
-    for (const p of vertsForMeasure) {
-      const rel = p.clone().sub(headCenter), wProj = rel.dot(charLeft), dProj = rel.dot(charForward);
-      if (wProj < minW) minW = wProj; if (wProj > maxW) maxW = wProj;
-      if (dProj < minD) minD = dProj; if (dProj > maxD) maxD = dProj;
-      if (p.y >= crownCutY) { crownSumX += p.x; crownSumZ += p.z; crownCnt++; }
+    // Measure skull width/depth using 4%-96% percentiles to ignore single stray hair/ear spikes
+    const wVals = [], dVals = [], eyeWVals = [];
+    const eyeYEst = headBox.min.y + headSize.y * 0.55;
+    let crownSumX = 0, crownSumZ = 0, crownCnt = 0, crownMaxY = -Infinity;
+    const crownCutY = headBox.min.y + headSize.y * 0.72;
+
+    const measurePts = headVerts.length >= 10 ? headVerts : [headBox.min, headBox.max];
+    for (const p of measurePts) {
+      const rel = p.clone().sub(headCenter);
+      const wP = rel.dot(charLeft), dP = rel.dot(charForward);
+      wVals.push(wP); dVals.push(dP);
+      if (Math.abs(p.y - eyeYEst) <= headSize.y * 0.12) eyeWVals.push(wP);
+      if (p.y >= crownCutY) {
+        crownSumX += p.x; crownSumZ += p.z; crownCnt++;
+        if (p.y > crownMaxY) crownMaxY = p.y;
+      }
     }
 
-    const skullW = vertsForMeasure.length >= 12 ? Math.max(0.05, maxW - minW) : (baseReg?.skullW || headSize.x);
-    const skullD = vertsForMeasure.length >= 12 ? Math.max(0.05, maxD - minD) : (baseReg?.skullD || headSize.z);
-    const frontOffset = vertsForMeasure.length >= 12 ? maxD : skullD * 0.5;
-    const crownXZ = crownCnt >= 4 ? new V3(crownSumX / crownCnt, headBox.max.y, crownSumZ / crownCnt) : new V3(headCenter.x, headBox.max.y, headCenter.z);
+    const wSpan = measurePts.length >= 10 ? percentileSpan(wVals, 0.04, 0.96) : { span: headSize.x };
+    const dSpan = measurePts.length >= 10 ? percentileSpan(dVals, 0.04, 0.96) : { max: headSize.z * 0.5, span: headSize.z };
+    const eyeSpan = eyeWVals.length >= 6 ? percentileSpan(eyeWVals, 0.04, 0.96) : wSpan;
+
+    const skullW = clamp(wSpan.span, H * 0.05, H * 0.65);
+    const eyeW = clamp(eyeSpan.span, H * 0.05, skullW * 1.08);
+    const skullD = clamp(dSpan.span, H * 0.05, H * 0.65);
+    const frontOffset = measurePts.length >= 10 ? dSpan.max : skullD * 0.5;
+    const crownY = Number.isFinite(crownMaxY) ? crownMaxY : headBox.max.y;
+    const crownXZ = crownCnt >= 4 ? new V3(crownSumX / crownCnt, crownY, crownSumZ / crownCnt) : new V3(headCenter.x, crownY, headCenter.z);
+
+    // 3. Isolate Torso bounds cleanly (y in [0.42*H .. 0.80*H] near horizontal torso median)
+    const torsoPts = allPts.filter((p) => {
+      const ry = (p.y - target.localBox.min.y) / H;
+      return ry >= 0.42 && ry <= 0.80 && Math.hypot(p.x - target.center.x, p.z - target.center.z) <= H * 0.24;
+    });
+    const torsoBox = new THREE.Box3();
+    if (torsoPts.length >= 10) torsoPts.forEach((p) => torsoBox.expandByPoint(p));
+    else if (baseReg?.torsoBox) torsoBox.copy(baseReg.torsoBox);
+    else torsoBox.copy(target.localBox);
 
     return {
-      fullBox: target.localBox, headBox, headSize, headCenter, skullW, skullD,
-      crownY: headBox.max.y, crownXZ, frontOffset,
-      eyeY: headBox.min.y + headSize.y * 0.56, mustacheY: headBox.min.y + headSize.y * 0.28, chinY: headBox.min.y + headSize.y * 0.14,
-      torsoBox: baseReg?.torsoBox || target.localBox, charForward, charLeft
+      fullBox: target.localBox, headBox, headSize, headCenter,
+      skullW, eyeW, skullD, crownY, crownXZ, frontOffset,
+      eyeY: eyeYEst, mustacheY: headBox.min.y + headSize.y * 0.28, chinY: headBox.min.y + headSize.y * 0.14,
+      torsoBox, charForward, charLeft
     };
   }
 
-  // ------------------------------------------------------------------ 4. GLB Self-Orientation & Attachment Profiling
+  // ------------------------------------------------------------------ 4. GLB Self-Orientation & Surface Helpers
   function measureHatGeometry(partObj) {
     partObj.updateMatrixWorld(true);
     const pts = [], vTmp = new V3(), box = new THREE.Box3();
     partObj.traverse((m) => {
-      if (!m.isMesh || !m.geometry?.attributes?.position) return;
+      if (!isRealVisibleMesh(m, partObj)) return;
       const pos = m.geometry.attributes.position, step = Math.max(1, Math.floor(pos.count / 450));
       for (let i = 0; i < pos.count; i += step) {
         safeReadVert(m, pos, i, vTmp).applyMatrix4(m.matrixWorld);
@@ -493,18 +558,18 @@
         if (p.z < dMinZ) dMinZ = p.z; if (p.z > dMaxZ) dMaxZ = p.z;
       } else { bSumX += p.x; bSumZ += p.z; bCnt++; }
     }
-    const domeCenter = dCnt >= 6 ? new V3(dSumX / dCnt, ctr.y, dSumZ / dCnt) : ctr.clone();
-    const brimCenter = bCnt >= 6 ? new V3(bSumX / bCnt, ctr.y, bSumZ / bCnt) : ctr.clone();
-    const visorVec = brimCenter.clone().sub(domeCenter).setY(0);
+    const domeCenterXZ = dCnt >= 6 ? new V3(dSumX / dCnt, box.min.y, dSumZ / dCnt) : new V3(ctr.x, box.min.y, ctr.z);
+    const brimCenterXZ = bCnt >= 6 ? new V3(bSumX / bCnt, box.min.y, bSumZ / bCnt) : new V3(ctr.x, box.min.y, ctr.z);
+    const visorVec = brimCenterXZ.clone().sub(domeCenterXZ).setY(0);
     const localFront = visorVec.length() > Math.max(sz.x, sz.z) * 0.045 ? visorVec.normalize() : new V3(0, 0, 1);
-    return { box, size: sz, center: domeCenter, bandW: dCnt >= 6 ? Math.max(0.02, dMaxX - dMinX) : sz.x, bandD: dCnt >= 6 ? Math.max(0.02, dMaxZ - dMinZ) : sz.z, localFront };
+    return { box, size: sz, center: domeCenterXZ, bandW: dCnt >= 6 ? Math.max(0.02, dMaxX - dMinX) : sz.x, bandD: dCnt >= 6 ? Math.max(0.02, dMaxZ - dMinZ) : sz.z, localFront };
   }
 
   function measureGlassesGeometry(partObj) {
     partObj.updateMatrixWorld(true);
     const pts = [], vTmp = new V3(), box = new THREE.Box3();
     partObj.traverse((m) => {
-      if (!m.isMesh || !m.geometry?.attributes?.position) return;
+      if (!isRealVisibleMesh(m, partObj)) return;
       const pos = m.geometry.attributes.position, step = Math.max(1, Math.floor(pos.count / 450));
       for (let i = 0; i < pos.count; i += step) {
         safeReadVert(m, pos, i, vTmp).applyMatrix4(m.matrixWorld);
@@ -523,16 +588,15 @@
     }
     const bridgeD = bridgeCnt > 0 ? bridgeDepthSum / bridgeCnt : 0, armD = armCnt > 0 ? armDepthSum / armCnt : 0;
     const localFront = depthAxis.clone().multiplyScalar(bridgeD >= armD ? 1 : -1);
-    const frontEdgeD = localFront.dot(depthAxis) > 0 ? (depthSpan * 0.5) : (-depthSpan * 0.5);
-    const lensPlaneCenter = ctr.clone().addScaledVector(localFront, Math.abs(frontEdgeD) * 0.45);
-    return { box, size: sz, center: lensPlaneCenter, widthSpan: acrossSpan, depthSpan, localFront, acrossAxis };
+    const lensPlaneCenter = ctr.clone().addScaledVector(localFront, depthSpan * 0.32);
+    return { box, size: sz, center: lensPlaneCenter, widthSpan: acrossSpan, depthSpan, localFront };
   }
 
   function measureGeneralProfile(partObj) {
     partObj.updateMatrixWorld(true);
     const box = new THREE.Box3(), vTmp = new V3();
     partObj.traverse((m) => {
-      if (!m.isMesh || !m.geometry?.attributes?.position) return;
+      if (!isRealVisibleMesh(m, partObj)) return;
       const pos = m.geometry.attributes.position, step = Math.max(1, Math.floor(pos.count / 350));
       for (let i = 0; i < pos.count; i += step) {
         safeReadVert(m, pos, i, vTmp).applyMatrix4(m.matrixWorld);
@@ -547,8 +611,8 @@
     const root = target.root, invRoot = root.matrixWorld.clone().invert(), vTmp = new V3(), nTmp = new V3();
     let bestPt = null, bestNormal = null, bestD2 = Infinity;
     root.traverse((m) => {
-      if (!m.isMesh || !m.geometry?.attributes?.position) return;
-      const g = m.geometry, pos = g.attributes.position, nrm = g.attributes.normal, step = Math.max(1, Math.floor(pos.count / 320));
+      if (!isRealVisibleMesh(m, root)) return;
+      const g = m.geometry, pos = g.attributes.position, nrm = g.attributes.normal, step = Math.max(1, Math.floor(pos.count / 360));
       for (let i = 0; i < pos.count; i += step) {
         safeReadVert(m, pos, i, vTmp).applyMatrix4(m.matrixWorld).applyMatrix4(invRoot);
         const d2 = vTmp.distanceToSquared(localPt);
@@ -562,15 +626,22 @@
     return { point: bestPt || localPt.clone(), normal: bestNormal || new V3(0, 1, 0), dist: Math.sqrt(bestD2) };
   }
 
-  // ------------------------------------------------------------------ 5. Asset-First Closest Alternative Resolver
+  // ------------------------------------------------------------------ 5. Strict Narrow Semantic Asset Resolver
   const ASSET_FAMILIES = [
-    { name: 'headwear', zones: ['top_head'], words: ['hat', 'cap', 'helmet', 'beanie', 'fedora', 'beret', 'crown', 'tiara', 'headband', 'turban', 'sombrero', 'hood', 'pirate', 'cowboy', 'wizard', 'santa', 'chef', 'hard', 'hair', 'wig', 'afro', 'mohawk', 'headgear', 'visor', 'bonnet', 'tophat'] },
+    { name: 'headwear_hat', zones: ['top_head'], words: ['hat', 'cap', 'helmet', 'beanie', 'fedora', 'beret', 'crown', 'tiara', 'headband', 'turban', 'sombrero', 'hood', 'pirate', 'cowboy', 'wizard', 'santa', 'chef', 'hard', 'visor', 'bonnet', 'tophat', 'headgear'] },
+    { name: 'headwear_hair', zones: [], words: ['hair', 'wig', 'afro', 'mohawk'] },
     { name: 'eyewear', zones: ['eyes'], words: ['glasses', 'sunglasses', 'goggles', 'spectacles', 'monocle', 'eyewear', 'shades', 'blindfold'] },
-    { name: 'facial_wear', zones: ['mustache', 'chin'], words: ['beard', 'mustache', 'moustache', 'stache', 'goatee', 'mask', 'bandana', 'gas_mask'] },
+    { name: 'facial_hair', zones: ['mustache', 'chin'], words: ['beard', 'mustache', 'moustache', 'stache', 'goatee'] },
+    { name: 'face_mask', zones: [], words: ['mask', 'bandana', 'gas_mask'] },
+    { name: 'back_pack', zones: [], words: ['backpack', 'backbag', 'rucksack', 'bag', 'satchel', 'knapsack'] },
+    { name: 'back_wings', zones: [], words: ['wings', 'wing', 'jetpack'] },
     { name: 'earwear', zones: ['ears'], words: ['earring', 'earrings', 'headphones', 'headset', 'earmuffs'] },
     { name: 'neckwear', zones: ['neck'], words: ['scarf', 'tie', 'necktie', 'bowtie', 'collar', 'necklace', 'choker'] },
-    { name: 'torsowear', zones: ['torso'], words: ['shirt', 'tshirt', 'jacket', 'coat', 'hoodie', 'vest', 'armor', 'chestplate', 'sweater', 'dress', 'cape', 'cloak', 'robe', 'suit', 'backpack', 'wings', 'jetpack'] },
-    { name: 'handheld', zones: ['left_hand', 'right_hand'], words: ['sword', 'katana', 'knife', 'dagger', 'axe', 'hammer', 'wand', 'staff', 'gun', 'pistol', 'rifle', 'shield', 'bow', 'torch', 'lantern', 'cup', 'mug', 'bottle', 'wrench', 'tool', 'bat', 'club'] },
+    { name: 'torso_clothes', zones: ['torso'], words: ['shirt', 'tshirt', 'jacket', 'coat', 'hoodie', 'vest', 'armor', 'chestplate', 'sweater', 'dress', 'cape', 'cloak', 'robe', 'suit'] },
+    { name: 'handheld_blade', zones: [], words: ['sword', 'katana', 'knife', 'dagger', 'machete', 'saber'] },
+    { name: 'handheld_tool', zones: [], words: ['axe', 'hammer', 'wand', 'staff', 'wrench', 'bat', 'club', 'torch', 'lantern'] },
+    { name: 'handheld_gun', zones: [], words: ['gun', 'pistol', 'rifle', 'blaster'] },
+    { name: 'drinkware', zones: [], words: ['cup', 'mug', 'goblet', 'bottle', 'flask'] },
     { name: 'footwear', zones: ['left_leg', 'right_leg'], words: ['shoe', 'shoes', 'boot', 'boots', 'sneaker', 'sandal', 'heel'] }
   ];
 
@@ -604,13 +675,14 @@
     if (aiMod && catalogStr) {
       const training = getTrainingText();
       const sys = [
-        'The Editing Brush is a GLB-spawning brush. You MUST pick the SINGLE CLOSEST LOGICAL GLB from the Catalog.',
-        'EVEN IF the user drew a slightly different shape (e.g. drew a helmet or crown, and Catalog has cap or pirate_hat), you MUST pick the closest logical substitute (cap / pirate_hat) — NEVER return "none" when a logical zone/category substitute exists!',
-        'ONLY return "none" if literally NO GLB in the Catalog belongs logically on that target & zone.',
+        'Pick the closest LOGICAL GLB from Catalog for the requested item.',
+        'Functional substitutes in the SAME category are GOOD (e.g. cap/pirate_hat for helmet or hat; sunglasses for glasses; katana for sword).',
+        'NEVER substitute an unrelated category (e.g. NEVER pick wings or shirt for a backpack/bag, NEVER pick teapot for head).',
+        'If NO GLB in Catalog belongs to the same object category, reply {"match":"none"}.',
         training ? `Rules:\n${training}` : '',
         'Reply ONLY JSON: {"match":"exact_glb_name_without_ext_or_none"}'
       ].filter(Boolean).join('\n');
-      const usr = `Needed: "${plan.partName}" for zone "${plan.anchorZone}" on "${plan.targetLabel || 'model'}" (colors="${colorProf?.summary || ''}")\nCatalog:\n${catalogStr}`;
+      const usr = `Needed: "${plan.partName}" (zone="${plan.anchorZone}", target="${plan.targetLabel || 'model'}")\nCatalog:\n${catalogStr}`;
       try {
         const raw = await aiMod.callAI(sys, usr, undefined);
         const parsed = aiMod.extractJSON(raw), m = String(parsed?.match || '').trim();
@@ -746,7 +818,7 @@
       rationalRule ? `STRICT RATIONAL RULE for zone "${parts.guessedZone}": ${rationalRule}` : '',
       training ? `Training Rules:\n${training}` : '',
       catalog ? `Available Repository GLB Assets:\n${catalog}` : '',
-      'ASSET-FIRST RULE: Editing Brush ALWAYS prefers spawning a logical GLB from Catalog! If ANY GLB is a logical substitute for this zone/item (e.g. cap/pirate_hat/crown/hair for headwear/helmet, sunglasses for eyewear), set "assetMatch" to that exact GLB name!',
+      'ASSET-FIRST RULE: If a GLB in Catalog belongs to the SAME category as the drawn item (e.g. cap/pirate_hat for helmet/hat, sunglasses for glasses), set "assetMatch" to that exact GLB name. NEVER set "assetMatch" to an unrelated item (e.g. NEVER pick wings for a backpack!).',
       'Inspect the 4 views visually: set "modelFront" to which local axis the model visually faces ("+Z", "-Z", "+X", "-X", or "unknown").',
       'Reply ONLY with 1 JSON line:',
       '//SPEC:{"action":"add_part|retexture_part|grow_part|shrink_part|extend_part|clone_part","partName":"noun","assetMatch":"exact_glb_or_empty","modelFront":"+Z|-Z|+X|-X|unknown","targetPartHint":"bone_or_mesh_name","anchorZone":"top_head|eyes|mustache|chin|ears|neck|torso|waist|left_arm|right_arm|left_hand|right_hand|left_leg|right_leg|custom","scaleFactor":1.42,"extendAmount":0.14,"mirrorClone":false,"material":"fabric|hair|brushed_metal|leather|glass|organic","color":"#rrggbb","color2":"#rrggbb","summary":"short action"}'
@@ -773,9 +845,9 @@
     else if (/\b(texture|material|metallic|leather|denim|wood)\b/.test(hintTxt) && !/\b(add|put|wear)\b/.test(hintTxt)) action = 'retexture_part';
 
     const anchorZone = String(parsed.anchorZone || parts.guessedZone || 'custom');
-    let partName = String(parsed.partName || hint?.label || 'accessory').trim();
+    let partName = String(parsed.partName || hint?.label || 'accessory').trim().replace(/\bbackbag\b/gi, 'backpack');
     let assetMatch = String(parsed.assetMatch || '').trim();
-    let mat = String(parsed.material || (/beard|mustache|hair|fur/i.test(partName) ? 'hair' : (/shirt|pants|jacket|hat|cap|clothes/i.test(partName) ? 'fabric' : 'organic')));
+    let mat = String(parsed.material || (/beard|mustache|hair|fur/i.test(partName) ? 'hair' : (/shirt|pants|jacket|hat|cap|backpack|clothes/i.test(partName) ? 'fabric' : 'organic')));
 
     const rat = aiMod.enforceRationalContext ? aiMod.enforceRationalContext(partName, anchorZone, null, colorProf?.dominant?.hex) : { overridden: false };
     if (rat.overridden) { partName = rat.label; if (rat.material) mat = rat.material; assetMatch = ''; }
@@ -797,7 +869,100 @@
     };
   }
 
-  // ------------------------------------------------------------------ 8. Direct GLB & Improvised Edit Execution
+  // ------------------------------------------------------------------ 8. Visual Pre-Test Before Finalizing + Independent Entity Registration
+  async function verifyAndRefinePlacementVisually(target, partHolder, reg, plan, usedName, alive, onStatus) {
+    const aiMod = APP.sculptAIMode;
+    if (!aiMod?.renderObjectViews || !aiMod?.callAI) return;
+
+    const charFwd = reg.charForward.clone().normalize();
+    const charLeft = reg.charLeft.clone().normalize();
+
+    for (let pass = 0; pass < 2; pass++) {
+      if (!alive()) return;
+      onStatus && onStatus(pass === 0 ? `Visually verifying "${usedName}"…` : `Refining alignment…`, 'busy');
+      target.root.updateMatrixWorld(true);
+      const snapCheck = aiMod.renderObjectViews(target.root);
+      const partBox = computeLocalBoundsSafe(partHolder);
+      const pSz = partBox.getSize(new V3()).multiply(partHolder.scale);
+
+      const sys = [
+        'Visual 3D Placement Inspector. Look closely at ALL 4 views (front, side, top, 3/4) showing the model WITH the newly placed part.',
+        `Evaluate "${usedName}" on "${target.label}" (zone="${plan.anchorZone}"):`,
+        '1. Position: Does it sit naturally with ZERO empty floating gap and ZERO deep overlapping/sinking inside the head/body?',
+        '2. Size: Is it natural & proportional to the head/body (NOT giant, NOT tiny)?',
+        '3. Orientation: Does its front (cap visor, glasses lenses, backpack outer pack) face the right way?',
+        'If it looks cleanly placed, reply ONLY: {"ok":true}',
+        'If it needs fixing, reply ONLY JSON:',
+        '{"ok":false,"shiftUpRatio":0.0,"shiftFwdRatio":0.0,"shiftRightRatio":0.0,"scaleMul":1.0,"yawDeg":0,"reason":"short"}',
+        'Note: shift*Ratio is a fraction of the part own size (e.g. -0.35 moves down 35% of part height; +0.3 moves toward character front; scaleMul=0.65 shrinks to 65%; yawDeg=180 flips front/back).'
+      ].join('\n');
+
+      try {
+        const raw = await aiMod.callAI(sys, `Inspect "${usedName}" placement now.`, snapCheck);
+        if (!alive()) return;
+        const res = aiMod.extractJSON(raw);
+        if (!res || res.ok === true) return;
+
+        const su = clamp(Number(res.shiftUpRatio) || 0, -1.8, 1.8);
+        const sf = clamp(Number(res.shiftFwdRatio) || 0, -1.8, 1.8);
+        const sr = clamp(Number(res.shiftRightRatio) || 0, -1.8, 1.8);
+        const sm = clamp(Number(res.scaleMul) || 1, 0.3, 2.8);
+        const yd = clamp(Number(res.yawDeg) || 0, -180, 180);
+
+        const changed = Math.abs(su) > 0.04 || Math.abs(sf) > 0.04 || Math.abs(sr) > 0.04 || Math.abs(sm - 1) > 0.06 || Math.abs(yd) > 5;
+        if (!changed) return;
+
+        partHolder.position.addScaledVector(UP, su * Math.max(0.02, pSz.y));
+        partHolder.position.addScaledVector(charFwd, sf * Math.max(0.02, pSz.z, pSz.x));
+        partHolder.position.addScaledVector(charLeft, -sr * Math.max(0.02, pSz.x, pSz.z));
+        partHolder.scale.multiplyScalar(sm);
+        if (Math.abs(yd) > 5) {
+          partHolder.quaternion.premultiply(new THREE.Quaternion().setFromAxisAngle(UP, (yd * Math.PI) / 180));
+        }
+
+        const bigFix = Math.abs(su) > 0.25 || Math.abs(sf) > 0.25 || sm < 0.72 || sm > 1.35 || Math.abs(yd) >= 45;
+        if (!bigFix) return;
+      } catch (_) {
+        return;
+      }
+    }
+  }
+
+  function detachToIndependentEntity(partHolder, target, usedName, refreshPhysics) {
+    target.root.updateMatrixWorld(true);
+    partHolder.updateMatrixWorld(true);
+    const finalWorldM = partHolder.matrixWorld.clone();
+    const worldParent = target.root.parent || findSceneRoot(target.root);
+    if (partHolder.parent) partHolder.parent.remove(partHolder);
+
+    if (worldParent) {
+      worldParent.updateMatrixWorld(true);
+      const localM = worldParent.matrixWorld.clone().invert().multiply(finalWorldM);
+      localM.decompose(partHolder.position, partHolder.quaternion, partHolder.scale);
+      worldParent.add(partHolder);
+    }
+
+    const newEntity = {
+      id: 'edit_part_' + Date.now() + '_' + Math.floor(Math.random() * 9999),
+      name: usedName,
+      group: partHolder,
+      root: partHolder,
+      category: 'sculpt',
+      isPen: false,
+      movable: true,
+      selectable: true,
+      parentTarget: target.label
+    };
+    partHolder.userData.entity = newEntity;
+    partHolder.userData._sculptEditPart = usedName;
+    partHolder.userData.movable = true;
+    if (Array.isArray(APP.entities)) APP.entities.push(newEntity);
+    try { if (typeof refreshPhysics === 'function') refreshPhysics(newEntity, partHolder); } catch (_) {}
+    try { APP.emit?.('entity:added', newEntity); } catch (_) {}
+    return newEntity;
+  }
+
+  // ------------------------------------------------------------------ 9. Direct GLB & Improvised Edit Execution
   function ensureEditableGeometry(mesh, backupsMap) {
     if (!backupsMap.has(mesh)) {
       if (!mesh.userData._editClonedGeo) { mesh.geometry = mesh.geometry.clone(); mesh.userData._editClonedGeo = true; }
@@ -805,7 +970,7 @@
     }
   }
 
-  async function executeAddPart({ target, parts, plan, snap, strokes, colorProf, alive, onStatus }) {
+  async function executeAddPart({ target, parts, plan, snap, strokes, colorProf, alive, onStatus, refreshPhysics }) {
     const aiMod = APP.sculptAIMode;
     let builtObj = null, fromAsset = false, usedName = plan.partName;
 
@@ -830,10 +995,16 @@
     const hBox = reg.headBox, hSz = reg.headSize, hCtr = reg.headCenter;
     const tBox = reg.torsoBox, tSz = tBox.getSize(new V3()), tCtr = tBox.getCenter(new V3());
 
-    const isClothes = /\b(shirt|jacket|hoodie|coat|vest|pants|trousers|shorts|skirt|dress|cape|clothes|outfit|armor)\b/i.test(usedName);
-    const isHeadZone = ['top_head', 'eyes', 'chin', 'mustache', 'ears'].includes(plan.anchorZone);
-    const desiredSize = isClothes ? [tSz.x * 1.08, tSz.y * 0.92, tSz.z * 1.12]
-      : isHeadZone ? [reg.skullW * 1.06, hSz.y * 0.45, reg.skullD * 1.08]
+    const isBackpack = /\b(backpack|backbag|rucksack|knapsack|satchel|bag)\b/i.test(usedName);
+    const isWings = /\b(wings|wing|jetpack)\b/i.test(usedName);
+    const isClothes = !isBackpack && !isWings && /\b(shirt|jacket|hoodie|coat|vest|pants|trousers|shorts|skirt|dress|cape|clothes|outfit|armor)\b/i.test(usedName);
+    const isHatLike = /\b(hat|cap|beanie|fedora|helmet|crown|tiara|beret|sombrero|headband|hair|wig|afro|mohawk|pirate)\b/i.test(usedName) || plan.anchorZone === 'top_head';
+    const isGlasses = /\b(glasses|sunglasses|goggles|spectacles|visor|monocle|eyewear|shades)\b/i.test(usedName) || plan.anchorZone === 'eyes';
+    const isFacialHair = /\b(beard|goatee|mustache|moustache|stache|mask)\b/i.test(usedName) || ['chin', 'mustache'].includes(plan.anchorZone);
+
+    const desiredSize = isBackpack ? [tSz.x * 0.65, tSz.y * 0.62, Math.max(tSz.z * 0.55, tSz.x * 0.35)]
+      : isClothes ? [tSz.x * 1.08, tSz.y * 0.92, tSz.z * 1.12]
+      : (isHatLike || isGlasses || isFacialHair) ? [reg.skullW * 1.04, hSz.y * 0.45, reg.skullD * 1.06]
       : [Math.max(0.06, target.drawSizeWorld.x), Math.max(0.06, target.drawSizeWorld.y), Math.max(0.06, target.drawSizeWorld.z)];
 
     if (!builtObj) {
@@ -841,18 +1012,13 @@
       onStatus && onStatus(`No matching GLB — improvising "${usedName}"…`, 'busy');
       builtObj = await aiMod.buildRealisticAI3D(spec, null, snap, alive, strokes, colorProf, null, {
         customColorPicked: true, fallbackHex: plan.color, targetSize: desiredSize,
-        extraContext: `Improvise clean wearable "${usedName}" for "${target.label}" at "${plan.anchorZone}". Front +Z, top +Y, curved/hollow inside.`
+        extraContext: `Improvise clean "${usedName}" for "${target.label}" at "${plan.anchorZone}". Front +Z, top +Y.`
       });
     }
     if (!builtObj || !alive()) return null;
 
-    const isHatLike = /\b(hat|cap|beanie|fedora|helmet|crown|tiara|beret|sombrero|headband|hair|wig|afro|mohawk|pirate)\b/i.test(usedName) || plan.anchorZone === 'top_head';
-    const isGlasses = /\b(glasses|sunglasses|goggles|spectacles|visor|monocle|eyewear|shades)\b/i.test(usedName) || plan.anchorZone === 'eyes';
-    const isFacialHair = /\b(beard|goatee|mustache|moustache|stache|mask)\b/i.test(usedName) || ['chin', 'mustache'].includes(plan.anchorZone);
-
     const partHolder = new THREE.Group();
     partHolder.name = 'edit_part_' + usedName;
-    partHolder.userData._sculptEditPart = usedName;
     const pre = new THREE.Group(); pre.add(builtObj); partHolder.add(pre);
     partHolder.updateMatrixWorld(true);
 
@@ -860,36 +1026,58 @@
     pre.position.copy(prof.center).negate();
     partHolder.updateMatrixWorld(true);
 
-    const localQuat = new THREE.Quaternion(), charFwd = reg.charForward.clone().normalize();
+    const charFwd = reg.charForward.clone().normalize();
+    let localQuat = new THREE.Quaternion();
     if (isHatLike || isGlasses || isFacialHair || isClothes) {
-      const partFwd = (prof.localFront || new V3(0, 0, 1)).clone().setY(0).normalize();
-      if (partFwd.lengthSq() > 1e-5) localQuat.setFromUnitVectors(partFwd, charFwd);
+      localQuat = yawQuatFromDirs(prof.localFront || new V3(0, 0, 1), charFwd);
+    } else if (isBackpack || isWings) {
+      localQuat = yawQuatFromDirs(prof.localFront || new V3(0, 0, 1), charFwd.clone().negate());
     }
 
     const pSz = prof.size;
     let localAnchor = target.localDrawCenter.clone(), scaleVec = new V3(1, 1, 1);
 
     if (isHatLike) {
+      // Combine drawing awareness (side/back head if user drew far off-center on large object) + rational skull crown seating
       const isHair = /\b(hair|wig|afro|mohawk)\b/i.test(usedName);
-      const sx = (reg.skullW * (isHair ? 1.12 : 1.08)) / Math.max(prof.bandW, 1e-4);
-      const sz = (reg.skullD * (isHair ? 1.12 : 1.08)) / Math.max(prof.bandD, 1e-4);
+      const sx = (reg.skullW * (isHair ? 1.12 : 1.06)) / Math.max(prof.bandW, 1e-4);
+      const sz = (reg.skullD * (isHair ? 1.12 : 1.06)) / Math.max(prof.bandD, 1e-4);
       const sUniform = clamp((sx + sz) * 0.5, 0.02, 25.0);
       scaleVec.setScalar(sUniform);
-      const scaledH = pSz.y * sUniform, browLineY = hBox.min.y + hSz.y * 0.77;
-      const finalY = isHair ? (reg.crownY - scaledH * 0.14) : Math.max(browLineY + scaledH * 0.34, (reg.crownY + 0.004) - scaledH * 0.40);
-      localAnchor.set(reg.crownXZ.x, finalY, reg.crownXZ.z);
+
+      const scaledH = pSz.y * sUniform;
+      // prof.center.y is prof.box.min.y (bottom rim of hat!), so rimY places the bottom rim cleanly near upper forehead/crown
+      const rimY = isHair ? (reg.crownY - scaledH * 0.65) : (reg.crownY - Math.min(hSz.y * 0.24, scaledH * 0.42));
+      localAnchor.set(reg.crownXZ.x, rimY, reg.crownXZ.z);
     } else if (isGlasses) {
-      const sUniform = clamp((reg.skullW * 1.05) / Math.max(prof.widthSpan || pSz.x, 1e-4), 0.02, 25.0);
+      const targetW = reg.eyeW * 1.04;
+      const sUniform = clamp(targetW / Math.max(prof.widthSpan || pSz.x, 1e-4), 0.02, 25.0);
       scaleVec.setScalar(sUniform);
-      const frontPos = hCtr.clone().addScaledVector(charFwd, reg.frontOffset + 0.006);
-      localAnchor.set(frontPos.x, reg.eyeY, frontPos.z);
+      const rayOrigin = new V3(hCtr.x, reg.eyeY, hCtr.z).addScaledVector(charFwd, reg.skullD * 0.85);
+      const faceSurf = findNearestTargetSurface(target, rayOrigin);
+      const faceFrontProj = faceSurf.point.clone().sub(hCtr).dot(charFwd);
+      const frontDist = Math.max(reg.frontOffset * 0.85, faceFrontProj) + Math.max(0.004, targetW * 0.04);
+      const frontPos = new V3(hCtr.x, reg.eyeY, hCtr.z).addScaledVector(charFwd, frontDist);
+      localAnchor.copy(frontPos);
     } else if (isFacialHair) {
       const isMustache = /mustache|moustache|stache/i.test(usedName) || plan.anchorZone === 'mustache';
-      const sUniform = clamp((reg.skullW * (isMustache ? 0.48 : 0.90)) / Math.max(pSz.x, 1e-4), 0.02, 25.0);
+      const targetW = reg.skullW * (isMustache ? 0.48 : 0.88);
+      const sUniform = clamp(targetW / Math.max(pSz.x, 1e-4), 0.02, 25.0);
       scaleVec.setScalar(sUniform);
       const depthShift = (pSz.z * sUniform) * (isMustache ? 0.12 : 0.24);
       const frontPos = hCtr.clone().addScaledVector(charFwd, Math.max(0.01, reg.frontOffset - depthShift));
       localAnchor.set(frontPos.x, isMustache ? reg.mustacheY : reg.chinY, frontPos.z);
+    } else if (isBackpack || isWings) {
+      const targetH = clamp((target.drawSizeWorld.y + tSz.y * 0.58) * 0.5, tSz.y * 0.38, tSz.y * 0.78);
+      const sUniform = clamp(targetH / Math.max(pSz.y, 1e-4), 0.02, 25.0);
+      scaleVec.setScalar(sUniform);
+      // Anchor on the torso back surface at the drawn height (clamped rationally within torso Y)
+      const backDir = charFwd.clone().negate();
+      const clampedY = clamp(target.localDrawCenter.y, tBox.min.y + tSz.y * 0.25, tBox.max.y - tSz.y * 0.12);
+      const probePt = new V3(tCtr.x, clampedY, tCtr.z).addScaledVector(backDir, Math.max(tSz.z, tSz.x) * 0.75);
+      const surf = findNearestTargetSurface(target, probePt);
+      const halfD = (pSz.z * sUniform) * 0.46;
+      localAnchor.copy(surf.point).addScaledVector(backDir, Math.max(0.0, halfD - 0.004));
     } else if (isClothes) {
       scaleVec.set(
         clamp((tSz.x * 1.08) / Math.max(pSz.x, 1e-4), 0.02, 25.0),
@@ -898,31 +1086,44 @@
       );
       localAnchor.copy(tCtr);
     } else {
+      // Hybrid Drawing Position + Surface Contact
       const drawMax = Math.max(target.drawSizeWorld.x, target.drawSizeWorld.y, target.drawSizeWorld.z);
       const sUniform = clamp(drawMax / Math.max(pSz.x, pSz.y, pSz.z, 1e-4), 0.02, 25.0);
       scaleVec.setScalar(sUniform);
       const surf = findNearestTargetSurface(target, target.localDrawCenter), nrm = surf.normal.clone().normalize();
-      if (Math.abs(nrm.y) < 0.85) localQuat.setFromUnitVectors(new V3(0, 0, 1), nrm);
-      else localQuat.setFromUnitVectors(UP, nrm);
+      if (Math.abs(nrm.y) < 0.85) localQuat = yawQuatFromDirs(new V3(0, 0, 1), nrm);
       const halfThick = Math.abs(nrm.x) * (pSz.x * sUniform * 0.44) + Math.abs(nrm.y) * (pSz.y * sUniform * 0.44) + Math.abs(nrm.z) * (pSz.z * sUniform * 0.44);
       localAnchor.copy(surf.point).addScaledVector(nrm, Math.max(0.0, halfThick - 0.003));
     }
 
-    target.root.updateMatrixWorld(true);
-    const localInTargetM = new THREE.Matrix4().compose(localAnchor, localQuat, scaleVec);
-    const desiredWorldM = new THREE.Matrix4().multiplyMatrices(target.root.matrixWorld, localInTargetM);
-    const attachBone = parts.bones.length ? findBestBone(parts.bones, plan.anchorZone, plan.targetPartHint) : null;
-    const attachParent = attachBone || target.root;
-    attachParent.updateMatrixWorld(true);
+    // Temporarily attach to target.root for 4-view Visual Verification Test BEFORE detaching into standalone movable object!
+    partHolder.position.copy(localAnchor);
+    partHolder.quaternion.copy(localQuat);
+    partHolder.scale.copy(scaleVec);
+    target.root.add(partHolder);
 
-    const localM = attachParent.matrixWorld.clone().invert().multiply(desiredWorldM);
-    localM.decompose(partHolder.position, partHolder.quaternion, partHolder.scale);
-    attachParent.add(partHolder);
+    await verifyAndRefinePlacementVisually(target, partHolder, reg, plan, usedName, alive, onStatus);
+    if (!alive()) { if (partHolder.parent) partHolder.parent.remove(partHolder); disposeObj(partHolder); return null; }
 
-    const burstWorldPos = localAnchor.clone().applyMatrix4(target.root.matrixWorld);
-    APP.sculptVFX?.spawnEffectBurst?.(burstWorldPos, Math.max(0.16, pSz.length() * scaleVec.x * 0.55), fromAsset ? 0x22c55e : 0x38bdf8);
-    recordEditTraining('EDIT_ADD', `Added ${fromAsset ? 'asset:' + usedName : 'improvised:' + usedName} on "${target.label}" at ${plan.anchorZone}`);
-    return () => { if (partHolder.parent) partHolder.parent.remove(partHolder); disposeObj(partHolder); };
+    // Detach into independent standalone movable entity!
+    const newEntity = detachToIndependentEntity(partHolder, target, usedName, refreshPhysics);
+    const burstWorldPos = new V3();
+    partHolder.getWorldPosition(burstWorldPos);
+    APP.sculptVFX?.spawnEffectBurst?.(burstWorldPos, Math.max(0.16, pSz.length() * partHolder.scale.x * 0.55), fromAsset ? 0x22c55e : 0x38bdf8);
+    recordEditTraining('EDIT_ADD', `Added separated ${fromAsset ? 'asset:' + usedName : 'improvised:' + usedName} on "${target.label}" at ${plan.anchorZone}`);
+
+    return {
+      root: partHolder,
+      entity: newEntity,
+      revert: () => {
+        if (partHolder.parent) partHolder.parent.remove(partHolder);
+        if (Array.isArray(APP.entities)) {
+          const idx = APP.entities.indexOf(newEntity);
+          if (idx !== -1) APP.entities.splice(idx, 1);
+        }
+        disposeObj(partHolder);
+      }
+    };
   }
 
   function executeRetexturePart({ target, parts, plan }) {
@@ -932,14 +1133,14 @@
     mesh.material = newMat;
     APP.sculptVFX?.spawnEffectBurst?.(target.drawCenterWorld, 0.22, 0x38bdf8);
     recordEditTraining('EDIT_TEX', `Retextured "${matchedSub.name}" on "${target.label}" -> ${plan.material}`);
-    return () => { mesh.material = prevMat; newMat.dispose?.(); };
+    return { revert: () => { mesh.material = prevMat; newMat.dispose?.(); } };
   }
 
   function deformVerticesRadial(target, centerLocalInRoot, radiusLocal, scaleFactor, backupsMap) {
     const invRoot = target.root.matrixWorld.clone().invert(), vWorld = new V3(), vRoot = new V3(), dir = new V3();
     let touched = 0;
     target.root.traverse((m) => {
-      if (!m.isMesh || !m.geometry?.attributes?.position) return;
+      if (!isRealVisibleMesh(m, target.root)) return;
       const pos = m.geometry.attributes.position, invMesh = m.matrixWorld.clone().invert();
       const centerMesh = centerLocalInRoot.clone().applyMatrix4(target.root.matrixWorld).applyMatrix4(invMesh);
       let hasHit = false;
@@ -970,7 +1171,7 @@
     const invRoot = target.root.matrixWorld.clone().invert(), vWorld = new V3(), vRoot = new V3(), dDir = dirLocalInRoot.clone().normalize();
     let touched = 0;
     target.root.traverse((m) => {
-      if (!m.isMesh || !m.geometry?.attributes?.position) return;
+      if (!isRealVisibleMesh(m, target.root)) return;
       const pos = m.geometry.attributes.position, dirMesh = dDir.clone().transformDirection(target.root.matrixWorld).transformDirection(m.matrixWorld.clone().invert()).normalize();
       let hasHit = false;
       for (let i = 0; i < pos.count; i++) {
@@ -1029,32 +1230,32 @@
       const prevScale = matchedBone.scale.clone(); matchedBone.scale.multiplyScalar(sf);
       APP.sculptVFX?.spawnEffectBurst?.(target.drawCenterWorld, 0.22, 0xfacc15);
       recordEditTraining('EDIT_GROW', `Scaled bone "${matchedBone.name}" x${sf.toFixed(2)} on "${target.label}"`);
-      return () => { matchedBone.scale.copy(prevScale); };
+      return { revert: () => { matchedBone.scale.copy(prevScale); } };
     }
     const matchedSub = parts.meshes.find((m) => m.name.toLowerCase().includes(hintLow) && parts.meshes.length > 1);
     if (matchedSub && matchedSub.mesh !== target.root && parts.meshes.length > 1) {
       const m = matchedSub.mesh, prevS = m.scale.clone(); m.scale.multiplyScalar(sf);
       APP.sculptVFX?.spawnEffectBurst?.(target.drawCenterWorld, 0.22, 0xfacc15);
-      return () => { m.scale.copy(prevS); };
+      return { revert: () => { m.scale.copy(prevS); } };
     }
     const backups = new Map(), radius = clamp(Math.max(target.drawSizeWorld.length() * 0.95, target.size.length() * 0.16), 0.08, target.size.length() * 0.48);
     if (deformVerticesRadial(target, target.localDrawCenter, radius, sf, backups) === 0) return null;
     APP.sculptVFX?.spawnEffectBurst?.(target.drawCenterWorld, radius, 0xfacc15);
-    return () => { backups.forEach((arr, mesh) => { mesh.geometry.attributes.position.array.set(arr); mesh.geometry.attributes.position.needsUpdate = true; mesh.geometry.computeVertexNormals(); }); };
+    return { revert: () => { backups.forEach((arr, mesh) => { mesh.geometry.attributes.position.array.set(arr); mesh.geometry.attributes.position.needsUpdate = true; mesh.geometry.computeVertexNormals(); }); } };
   }
 
   function executeExtendPart({ target, parts, plan }) {
     const backups = new Map(), radius = clamp(Math.max(target.drawSizeWorld.length() * 0.85, target.size.length() * 0.14), 0.07, target.size.length() * 0.42);
     if (deformVerticesExtend(target, target.localDrawCenter, target.drawDirLocal, radius, plan.extendAmount, backups) === 0) {
       const bone = findBestBone(parts.bones, plan.anchorZone, plan.targetPartHint);
-      if (bone) { const prevS = bone.scale.clone(); bone.scale.y *= 1.38; APP.sculptVFX?.spawnEffectBurst?.(target.drawCenterWorld, 0.20, 0x22c55e); return () => { bone.scale.copy(prevS); }; }
+      if (bone) { const prevS = bone.scale.clone(); bone.scale.y *= 1.38; APP.sculptVFX?.spawnEffectBurst?.(target.drawCenterWorld, 0.20, 0x22c55e); return { revert: () => { bone.scale.copy(prevS); } }; }
       return null;
     }
     APP.sculptVFX?.spawnEffectBurst?.(target.drawCenterWorld, radius, 0x22c55e);
-    return () => { backups.forEach((arr, mesh) => { mesh.geometry.attributes.position.array.set(arr); mesh.geometry.attributes.position.needsUpdate = true; mesh.geometry.computeVertexNormals(); }); };
+    return { revert: () => { backups.forEach((arr, mesh) => { mesh.geometry.attributes.position.array.set(arr); mesh.geometry.attributes.position.needsUpdate = true; mesh.geometry.computeVertexNormals(); }); } };
   }
 
-  function executeClonePart({ target, parts, plan }) {
+  function executeClonePart({ target, parts, plan, refreshPhysics }) {
     const root = target.root; root.updateMatrixWorld(true);
     const srcInfo = parts.meshes.find((m) => m.name.toLowerCase().includes(plan.targetPartHint.toLowerCase()) && parts.meshes.length > 1) || (parts.meshes.length > 1 ? parts.meshes[0] : null);
     let clonedMesh = null;
@@ -1074,9 +1275,24 @@
       if (clonedMesh) { clonedMesh.position.copy(findNearestTargetSurface(target, target.localDrawCenter).point); if (plan.mirrorClone) clonedMesh.scale.x *= -1; }
     }
     if (!clonedMesh) return null;
-    clonedMesh.name = 'cloned_' + plan.partName; clonedMesh.userData._sculptEditPart = plan.partName; root.add(clonedMesh);
+    const holder = new THREE.Group();
+    holder.name = 'cloned_' + plan.partName;
+    holder.add(clonedMesh);
+    root.add(holder);
+    const newEntity = detachToIndependentEntity(holder, target, plan.partName, refreshPhysics);
     APP.sculptVFX?.spawnEffectBurst?.(target.drawCenterWorld, 0.22, 0xa855f7);
-    return () => { if (clonedMesh.parent) clonedMesh.parent.remove(clonedMesh); disposeObj(clonedMesh); };
+    return {
+      root: holder,
+      entity: newEntity,
+      revert: () => {
+        if (holder.parent) holder.parent.remove(holder);
+        if (Array.isArray(APP.entities)) {
+          const idx = APP.entities.indexOf(newEntity);
+          if (idx !== -1) APP.entities.splice(idx, 1);
+        }
+        disposeObj(holder);
+      }
+    };
   }
 
   async function editClosestFromStrokes({ strokes, hint, activeColor, customColorPicked, alive, onStatus, refreshPhysics }) {
@@ -1095,22 +1311,29 @@
       if (!alive()) return { ok: false };
 
       toast(`🛠 ${plan.summary}`, 2100);
-      let revertFn = null;
-      if (plan.action === 'add_part') revertFn = await executeAddPart({ target, parts, plan, snap, strokes, colorProf, alive, onStatus });
-      else if (plan.action === 'retexture_part') revertFn = executeRetexturePart({ target, parts, plan });
-      else if (plan.action === 'grow_part' || plan.action === 'shrink_part') revertFn = executeGrowOrShrink({ target, parts, plan });
-      else if (plan.action === 'extend_part') revertFn = executeExtendPart({ target, parts, plan });
-      else if (plan.action === 'clone_part') revertFn = executeClonePart({ target, parts, plan });
+      let res = null;
+      if (plan.action === 'add_part') res = await executeAddPart({ target, parts, plan, snap, strokes, colorProf, alive, onStatus, refreshPhysics });
+      else if (plan.action === 'retexture_part') res = executeRetexturePart({ target, parts, plan });
+      else if (plan.action === 'grow_part' || plan.action === 'shrink_part') res = executeGrowOrShrink({ target, parts, plan });
+      else if (plan.action === 'extend_part') res = executeExtendPart({ target, parts, plan });
+      else if (plan.action === 'clone_part') res = executeClonePart({ target, parts, plan, refreshPhysics });
 
-      if (!revertFn) return { ok: false, reason: `Could not apply "${plan.action}" on "${target.label}"` };
-      if (target.entity && typeof refreshPhysics === 'function') refreshPhysics(target.entity, target.root);
+      if (!res || !res.revert) return { ok: false, reason: `Could not apply "${plan.action}" on "${target.label}"` };
+      if (target.entity && typeof refreshPhysics === 'function' && plan.action !== 'add_part' && plan.action !== 'clone_part') {
+        refreshPhysics(target.entity, target.root);
+      }
 
       return {
-        ok: true, summary: plan.summary,
+        ok: true,
+        summary: plan.summary,
+        root: res.root || undefined,
+        entity: res.entity || undefined,
         revertFn: () => {
           recordEditTraining('EDIT_CORRECTION', `User undid "${plan.summary}" on "${target.label}".`);
-          revertFn();
-          if (target.entity && typeof refreshPhysics === 'function') refreshPhysics(target.entity, target.root);
+          res.revert();
+          if (target.entity && typeof refreshPhysics === 'function' && plan.action !== 'add_part' && plan.action !== 'clone_part') {
+            refreshPhysics(target.entity, target.root);
+          }
         }
       };
     } finally {
