@@ -1,5 +1,3 @@
-
-
 <!DOCTYPE html>
 <html lang="en">
 <head>
@@ -205,19 +203,19 @@
   <div id="modal-assets" class="modal-backdrop">
     <div class="modal-card glass">
       <div class="modal-header">
-        <h3>Repo & Local Assets (.glb, .png, .jpg, .mp4)</h3>
+        <h3>Repo & Local Assets (.glb, .vsplat, .png, .jpg, .mp4)</h3>
         <button class="btn" id="btn-close-assets">Close</button>
       </div>
       <div id="modal-assets-body">
         <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
           <label class="btn active" style="cursor:pointer;">
             + Import Local Files
-            <input id="local-asset-input" type="file" multiple accept=".glb,.gltf,.png,.jpg,.jpeg,.webp,.mp4,.webm" style="display:none;" />
+            <input id="local-asset-input" type="file" multiple accept=".glb,.gltf,.png,.jpg,.jpeg,.webp,.mp4,.webm,.vsplat,.ply,.spz,.sog,.splat" style="display:none;" />
           </label>
           <button class="btn" id="btn-refresh-assets">Scan Repo /assets/</button>
           <span style="font-size:12px;color:var(--muted);">Click any asset below to spawn in front of you.</span>
         </div>
-        <div id="asset-tray-list" style="display:grid;grid-template-columns:repeat(auto-fill,minmax(140px,1fr));gap:8px;margin-top:10px;"></div>
+        <div id="asset-tray-list" style="display:grid;grid-template-columns:repeat(auto-fill,minmax(145px,1fr));gap:8px;margin-top:10px;"></div>
       </div>
     </div>
   </div>
@@ -329,6 +327,8 @@
       return 'ai_instructions';
     }
 
+    const REPO_SCOPE_KEY = location.pathname.replace(/\/+$/, '') || '/';
+
     const APP = window.APP = {
       THREE,
       GLTFLoader,
@@ -383,6 +383,7 @@
       importedGLBs: new Map(),
       importedImages: new Map(),
       importedVideos: new Map(),
+      importedSplats: new Map(),
 
       ai: null,
       visual: null,
@@ -391,9 +392,9 @@
       latestVisionB64: null,
 
       repo: {
-        owner: localStorage.getItem('GH_OWNER') || '',
-        name: localStorage.getItem('GH_REPO') || '',
-        branch: localStorage.getItem('GH_BRANCH') || 'main',
+        owner: localStorage.getItem('GH_OWNER_' + REPO_SCOPE_KEY) || '',
+        name: localStorage.getItem('GH_REPO_' + REPO_SCOPE_KEY) || '',
+        branch: localStorage.getItem('GH_BRANCH_' + REPO_SCOPE_KEY) || 'main',
         pat: localStorage.getItem('GH_PAT') || ''
       },
 
@@ -421,6 +422,24 @@
 
     (function normalizeAndInferRepo() {
       const cleanSeg = (v) => String(v || '').trim().replace(/^https?:\/\/github\.com\//i, '').replace(/\.git$/i, '').replace(/^\/+|\/+$/g, '');
+      const isGhPages = location.hostname.endsWith('.github.io');
+
+      // On GitHub Pages, ALWAYS bind to the live URL's owner/repo unless explicitly overridden for THIS path
+      if (isGhPages) {
+        const hostOwner = location.hostname.split('.')[0];
+        const parts = location.pathname.split('/').filter(Boolean);
+        const pathRepo = (parts.length > 0 && !/\.html?$/i.test(parts[0])) ? parts[0] : `${hostOwner}.github.io`;
+        if (!APP.repo.owner) APP.repo.owner = hostOwner;
+        if (!APP.repo.name) APP.repo.name = pathRepo;
+      } else {
+        // On localhost / custom domain, fall back to legacy global keys if path-scoped keys are empty
+        if (!APP.repo.owner) APP.repo.owner = localStorage.getItem('GH_OWNER') || '';
+        if (!APP.repo.name) APP.repo.name = localStorage.getItem('GH_REPO') || '';
+        if (!localStorage.getItem('GH_BRANCH_' + REPO_SCOPE_KEY)) {
+          APP.repo.branch = localStorage.getItem('GH_BRANCH') || 'main';
+        }
+      }
+
       const rawOwner = cleanSeg(APP.repo.owner);
       const rawName = cleanSeg(APP.repo.name);
       if (rawOwner.includes('/')) {
@@ -437,12 +456,14 @@
       } else if (rawName) {
         APP.repo.name = rawName;
       }
-      if (!APP.repo.owner && location.hostname.endsWith('.github.io')) {
-        APP.repo.owner = location.hostname.split('.')[0];
-        const parts = location.pathname.split('/').filter(Boolean);
-        if (!APP.repo.name) {
-          APP.repo.name = (parts.length > 0 && !/\.html?$/i.test(parts[0])) ? parts[0] : `${APP.repo.owner}.github.io`;
-        }
+
+      // Clean stale legacy global repo keys on GitHub Pages so they don't confuse other modules
+      if (isGhPages && APP.repo.owner && APP.repo.name) {
+        try {
+          localStorage.setItem('GH_OWNER', APP.repo.owner);
+          localStorage.setItem('GH_REPO', APP.repo.name);
+          localStorage.setItem('GH_BRANCH', APP.repo.branch || 'main');
+        } catch (_) {}
       }
     })();
 
@@ -1522,18 +1543,27 @@
     };
 
     // =========================================================================
-    // 9. REPO & LOCAL ASSET LOADER (.glb, .gltf, .png, .jpg, .mp4)
+    // 9. REPO & LOCAL ASSET LOADER (Recursive Subfolders + .glb, .vsplat, 360°, .mp4)
     // =========================================================================
     const ASSET_EXT_GLB = /\.(glb|gltf)$/i;
     const ASSET_EXT_IMG = /\.(png|jpe?g|webp)$/i;
     const ASSET_EXT_VID = /\.(mp4|webm)$/i;
+    const ASSET_EXT_SPLAT = /\.(vsplat|ply|spz|sog|splat|ksplat)$/i;
 
-    function registerAssetRecord(name, url, ext) {
+    function registerAssetRecord(name, url, ext, relPath = '') {
       const cleanName = name.replace(/\.[^.]+$/, '').toLowerCase().trim();
-      const rec = { name, cleanName, url, ext: ext.toLowerCase() };
-      if (ASSET_EXT_GLB.test(name)) APP.importedGLBs.set(cleanName, rec);
-      else if (ASSET_EXT_IMG.test(name)) APP.importedImages.set(cleanName, rec);
-      else if (ASSET_EXT_VID.test(name)) APP.importedVideos.set(cleanName, rec);
+      const mapKey = relPath ? relPath.toLowerCase() : cleanName;
+      const rec = { name, cleanName, relPath: relPath || name, url, ext: ext.toLowerCase() };
+      if (ASSET_EXT_GLB.test(name)) APP.importedGLBs.set(mapKey, rec);
+      else if (ASSET_EXT_IMG.test(name)) APP.importedImages.set(mapKey, rec);
+      else if (ASSET_EXT_VID.test(name)) APP.importedVideos.set(mapKey, rec);
+      else if (ASSET_EXT_SPLAT.test(name)) APP.importedSplats.set(mapKey, rec);
+    }
+
+    function clearNonLocalAssets(map) {
+      for (const [k, rec] of map.entries()) {
+        if (!String(rec?.url || '').startsWith('blob:')) map.delete(k);
+      }
     }
 
     async function probeAssetExists(url) {
@@ -1548,27 +1578,63 @@
       return false;
     }
 
+    async function scanFolderContentsRecursive(folderPath, headers, br, depth = 0) {
+      if (depth > 4) return;
+      try {
+        const apiPath = folderPath ? `contents/${folderPath}` : 'contents';
+        const res = await fetch(
+          `https://api.github.com/repos/${encodeURIComponent(APP.repo.owner)}/${encodeURIComponent(APP.repo.name)}/${apiPath}?ref=${br}&t=${Date.now()}`,
+          { cache: 'no-store', headers }
+        );
+        if (!res.ok) return;
+        const items = await res.json();
+        if (!Array.isArray(items)) return;
+        for (const it of items) {
+          if (it.type === 'dir' && (folderPath !== '' || it.name === 'assets')) {
+            await scanFolderContentsRecursive(it.path, headers, br, depth + 1);
+          } else if (it.type === 'file' && (ASSET_EXT_GLB.test(it.name) || ASSET_EXT_IMG.test(it.name) || ASSET_EXT_VID.test(it.name) || ASSET_EXT_SPLAT.test(it.name))) {
+            const relUrl = './' + it.path.split('/').map(encodeURIComponent).join('/');
+            registerAssetRecord(it.name, relUrl, it.name.split('.').pop(), it.path);
+          }
+        }
+      } catch (_) {}
+    }
+
     APP.scanRepoAssets = async function scanRepoAssets() {
+      clearNonLocalAssets(APP.importedGLBs);
+      clearNonLocalAssets(APP.importedImages);
+      clearNonLocalAssets(APP.importedVideos);
+      clearNonLocalAssets(APP.importedSplats);
+
       if (APP.repo.owner && APP.repo.name) {
         const headers = APP.repo.pat ? { Authorization: `Bearer ${APP.repo.pat}` } : {};
-        for (const folder of ['assets', '']) {
-          try {
-            const path = folder ? `contents/${folder}` : 'contents';
-            const res = await fetch(
-              `https://api.github.com/repos/${encodeURIComponent(APP.repo.owner)}/${encodeURIComponent(APP.repo.name)}/${path}?ref=${encodeURIComponent(APP.repo.branch || 'main')}&t=${Date.now()}`,
-              { cache: 'no-store', headers }
-            );
-            if (!res.ok) continue;
-            const items = await res.json();
-            if (!Array.isArray(items)) continue;
-            items.forEach(it => {
-              if (it.type === 'file' && (ASSET_EXT_GLB.test(it.name) || ASSET_EXT_IMG.test(it.name) || ASSET_EXT_VID.test(it.name))) {
-                const encoded = encodeURIComponent(it.name);
-                const url = folder ? `./${folder}/${encoded}` : `./${encoded}`;
-                registerAssetRecord(it.name, url, it.name.split('.').pop());
+        const br = encodeURIComponent(APP.repo.branch || 'main');
+        let usedTree = false;
+
+        try {
+          const treeRes = await fetch(
+            `https://api.github.com/repos/${encodeURIComponent(APP.repo.owner)}/${encodeURIComponent(APP.repo.name)}/git/trees/${br}?recursive=1&t=${Date.now()}`,
+            { cache: 'no-store', headers }
+          );
+          if (treeRes.ok) {
+            const data = await treeRes.json();
+            if (Array.isArray(data?.tree)) {
+              usedTree = true;
+              for (const it of data.tree) {
+                if (it.type !== 'blob') continue;
+                const fileName = it.path.split('/').pop();
+                if (ASSET_EXT_GLB.test(fileName) || ASSET_EXT_IMG.test(fileName) || ASSET_EXT_VID.test(fileName) || ASSET_EXT_SPLAT.test(fileName)) {
+                  const relUrl = './' + it.path.split('/').map(encodeURIComponent).join('/');
+                  registerAssetRecord(fileName, relUrl, fileName.split('.').pop(), it.path);
+                }
               }
-            });
-          } catch (_) {}
+            }
+          }
+        } catch (_) {}
+
+        if (!usedTree) {
+          await scanFolderContentsRecursive('assets', headers, br, 0);
+          await scanFolderContentsRecursive('', headers, br, 0);
         }
       }
       APP.renderAssetTray();
@@ -1579,6 +1645,7 @@
       if (!container) return;
       const all = [
         ...Array.from(APP.importedGLBs.values()).map(r => ({ ...r, kind: '3D GLB' })),
+        ...Array.from(APP.importedSplats.values()).map(r => ({ ...r, kind: 'Splat' })),
         ...Array.from(APP.importedImages.values()).map(r => ({ ...r, kind: 'Image' })),
         ...Array.from(APP.importedVideos.values()).map(r => ({ ...r, kind: 'Video' }))
       ];
@@ -1590,9 +1657,10 @@
       for (const a of all) {
         const btn = document.createElement('button');
         btn.className = 'btn';
+        btn.title = a.relPath || a.name;
         btn.style.cssText = 'flex-direction:column;align-items:flex-start;padding:10px;overflow:hidden;';
-        btn.innerHTML = `<span style="font-size:10px;color:var(--accent);text-transform:uppercase;">${a.kind}</span><span style="overflow:hidden;text-overflow:ellipsis;max-width:100%;">${a.name}</span>`;
-        btn.onclick = () => { APP.spawnAsset(a.cleanName); APP.ui.closeModals(); };
+        btn.innerHTML = `<span style="font-size:10px;color:var(--accent);text-transform:uppercase;">${a.kind}</span><span style="overflow:hidden;text-overflow:ellipsis;max-width:100%;">${a.name}</span><span style="font-size:9.5px;color:var(--muted);overflow:hidden;text-overflow:ellipsis;max-width:100%;">${a.relPath || ''}</span>`;
+        btn.onclick = () => { APP.spawnAsset(a.url || a.cleanName); APP.ui.closeModals(); };
         container.appendChild(btn);
       }
     };
@@ -1602,7 +1670,7 @@
       const files = Array.from(e.target.files || []);
       for (const f of files) {
         const url = URL.createObjectURL(f);
-        registerAssetRecord(f.name, url, f.name.split('.').pop());
+        registerAssetRecord(f.name, url, f.name.split('.').pop(), f.name);
       }
       e.target.value = '';
       APP.renderAssetTray();
@@ -1613,11 +1681,21 @@
       const rawInput = String(queryName || '').trim();
       const rawBase = rawInput.replace(/\.[^.]+$/, '');
       const key = rawBase.toLowerCase();
-      const findIn = (map) => map.get(key) || Array.from(map.values()).find(r => r.cleanName.includes(key));
+      const findIn = (map) => map.get(rawInput.toLowerCase()) || map.get(key) || Array.from(map.values()).find(r => r.url === rawInput || r.cleanName === key || r.cleanName.includes(key));
 
       let glbRec = findIn(APP.importedGLBs);
       let imgRec = findIn(APP.importedImages);
       let vidRec = findIn(APP.importedVideos);
+      let splatRec = findIn(APP.importedSplats);
+
+      if (splatRec) {
+        if (splatRec.relPath?.includes('splat/scenes') && APP._inst1?.loadSplatWorldScene) {
+          return await APP._inst1.loadSplatWorldScene(splatRec.url);
+        }
+        if (APP._inst1?.spawnVsplatModel) {
+          return await APP._inst1.spawnVsplatModel(splatRec.url);
+        }
+      }
 
       if (!glbRec && !imgRec && !vidRec && key) {
         const directUrl = /^(https?:|blob:|data:|\.\/)/i.test(rawInput);
@@ -1633,9 +1711,14 @@
           for (const nm of namesToTry) {
             const enc = encodeURIComponent(nm);
             probeExts.push(
+              { path: `./assets/glb/${enc}.glb`, type: 'glb' },
+              { path: `./assets/glb/${enc}.gltf`, type: 'glb' },
               { path: `./assets/${enc}.glb`, type: 'glb' },
               { path: `./assets/${enc}.gltf`, type: 'glb' },
               { path: `./${enc}.glb`, type: 'glb' },
+              { path: `./assets/360/${enc}.jpg`, type: 'img' },
+              { path: `./assets/360/${enc}.png`, type: 'img' },
+              { path: `./assets/360/${enc}.webp`, type: 'img' },
               { path: `./assets/${enc}.png`, type: 'img' },
               { path: `./assets/${enc}.jpg`, type: 'img' },
               { path: `./assets/${enc}.jpeg`, type: 'img' },
