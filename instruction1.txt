@@ -46,43 +46,65 @@
     const u8 = new Uint8Array(buf);
     let magic = '';
     for (let i = 0; i < 8 && i < u8.length; i++) magic += String.fromCharCode(u8[i]);
-    if (magic !== 'VIGGCHAR') throw new Error('not a VIGGCHAR file');
+    if (magic !== 'VIGGCHAR') throw new Error('not a VIGGCHAR file (first bytes: "' + magic + '")');
     const dv = new DataView(buf);
     const hdrLen = dv.getUint32(16, true);
+    if (20 + hdrLen > buf.byteLength) throw new Error('bad .vsplat header length ' + hdrLen);
     const header = JSON.parse(new TextDecoder().decode(u8.subarray(20, 20 + hdrLen)));
-    const base = 20 + hdrLen;
     const N = header.numSplats | 0;
     const B = header.blocks;
-    if (!N || !B || !B.position) throw new Error('bad .vsplat header');
+    if (!N || !B || !B.position) throw new Error('bad .vsplat header, keys: ' + Object.keys(header).join(','));
+
+    // min/max may be stored as arrays ([x,y,z]) or as a single number -> accept both
+    const rv = (v, i) => (Array.isArray(v) ? (v[i] !== undefined ? v[i] : v[0]) : (typeof v === 'number' ? v : 0));
+
+    // The binary blocks start right after the JSON header; some writers pad to 4/8/16 bytes.
+    const base0 = 20 + hdrLen;
+    const bases = Array.from(new Set([base0, (base0 + 3) & ~3, (base0 + 7) & ~7, (base0 + 15) & ~15]));
+    const fits = (bs) => Object.values(B).every((b) => !b || bs + (b.offset | 0) + (b.length | 0) <= buf.byteLength);
+    let base = bases.find(fits);
+    if (base === undefined) { base = base0; console.warn('[inst1] .vsplat blocks do not fit the file, header says:', B); }
 
     // slice() copies -> guarantees typed-array alignment whatever the header length is
-    const plane = (name, Ctor) => {
+    const plane = (name, Ctor, need) => {
       const b = B[name];
       if (!b) return null;
-      return new Ctor(buf.slice(base + b.offset, base + b.offset + b.length));
+      const arr = new Ctor(buf.slice(base + b.offset, base + b.offset + b.length));
+      if (need && arr.length < need) throw new Error('.vsplat block "' + name + '" too short: ' + arr.length + ' < ' + need);
+      return arr;
     };
 
-    const pq = plane('position', Uint16Array);
-    const sq = plane('scale', Uint8Array);
-    const rq = plane('rotation', Uint8Array);
-    const cq = plane('color', Uint8Array);
-    const oq = plane('opacity', Uint8Array);
+    const pq = plane('position', Uint16Array, N * 3);
+    const sq = plane('scale', Uint8Array, N * 3);
+    const rq = plane('rotation', Uint8Array, N * 3);
+    const cq = plane('color', Uint8Array, N * 3);
+    const oq = plane('opacity', Uint8Array, N);
+    if (!sq || !rq || !cq) throw new Error('.vsplat is missing scale/rotation/color blocks: ' + Object.keys(B).join(','));
     const pmn = B.position.min, pmx = B.position.max;
     const smn = B.scale.min, smx = B.scale.max;
-    const omn = B.opacity.min[0], omx = B.opacity.max[0];
+    const omn = B.opacity ? rv(B.opacity.min, 0) : 0, omx = B.opacity ? rv(B.opacity.max, 0) : 0;
 
     const srgb2lin = (c) => (c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4));
     const lut = new Float32Array(256);
     for (let i = 0; i < 256; i++) lut[i] = srgb2lin(i / 255);
 
     // keep only splats that actually contribute
-    const keep = [];
+    let keep = [];
     const alpha = new Float32Array(N);
     for (let i = 0; i < N; i++) {
-      const logit = omn + (oq[i] / 255) * (omx - omn);
-      const a = 1 / (1 + Math.exp(-logit));
+      let a = 1;
+      if (oq) {
+        const logit = omn + (oq[i] / 255) * (omx - omn);
+        a = 1 / (1 + Math.exp(-logit));
+      }
+      if (!(a >= 0)) a = 1; // NaN guard
       alpha[i] = a;
       if (a >= 0.012) keep.push(i);
+    }
+    if (!keep.length) {
+      console.warn('[inst1] .vsplat: every splat was below the opacity threshold; keeping all of them');
+      keep = Array.from({ length: N }, (_, i) => i);
+      alpha.fill(0.8);
     }
     const n = keep.length;
 
@@ -93,17 +115,17 @@
 
     for (let k = 0; k < n; k++) {
       const i = keep[k];
-      const x = pmn[0] + (pq[i] / 65535) * (pmx[0] - pmn[0]);
-      const y = pmn[1] + (pq[N + i] / 65535) * (pmx[1] - pmn[1]);
-      const z = pmn[2] + (pq[2 * N + i] / 65535) * (pmx[2] - pmn[2]);
+      const x = rv(pmn, 0) + (pq[i] / 65535) * (rv(pmx, 0) - rv(pmn, 0));
+      const y = rv(pmn, 1) + (pq[N + i] / 65535) * (rv(pmx, 1) - rv(pmn, 1));
+      const z = rv(pmn, 2) + (pq[2 * N + i] / 65535) * (rv(pmx, 2) - rv(pmn, 2));
       pos[k * 3] = x; pos[k * 3 + 1] = y; pos[k * 3 + 2] = z;
       if (x < bmin[0]) bmin[0] = x; if (x > bmax[0]) bmax[0] = x;
       if (y < bmin[1]) bmin[1] = y; if (y > bmax[1]) bmax[1] = y;
       if (z < bmin[2]) bmin[2] = z; if (z > bmax[2]) bmax[2] = z;
 
-      const sx = Math.exp(smn[0] + (sq[i] / 255) * (smx[0] - smn[0]));
-      const sy = Math.exp(smn[1] + (sq[N + i] / 255) * (smx[1] - smn[1]));
-      const sz = Math.exp(smn[2] + (sq[2 * N + i] / 255) * (smx[2] - smn[2]));
+      const sx = Math.exp(rv(smn, 0) + (sq[i] / 255) * (rv(smx, 0) - rv(smn, 0)));
+      const sy = Math.exp(rv(smn, 1) + (sq[N + i] / 255) * (rv(smx, 1) - rv(smn, 1)));
+      const sz = Math.exp(rv(smn, 2) + (sq[2 * N + i] / 255) * (rv(smx, 2) - rv(smn, 2)));
 
       let qx = (rq[i] / 255) * 2 - 1, qy = (rq[N + i] / 255) * 2 - 1, qz = (rq[2 * N + i] / 255) * 2 - 1;
       let qw = Math.sqrt(Math.max(0, 1 - (qx * qx + qy * qy + qz * qz)));
@@ -116,7 +138,11 @@
       data[o + 8] = qx; data[o + 9] = qy; data[o + 10] = qz; data[o + 11] = qw;
       data[o + 12] = lut[cq[i]]; data[o + 13] = lut[cq[N + i]]; data[o + 14] = lut[cq[2 * N + i]]; data[o + 15] = 1;
     }
-    return { n, total: N, pos, data, texH, bmin, bmax, header };
+    if (!isFinite(bmin[1]) || !isFinite(bmax[1])) throw new Error('.vsplat positions are not finite (check header min/max): ' + JSON.stringify(B.position));
+    // A rigged .vsplat (bone weights + skeleton) is a character; a bone-less one is a scene/object.
+    const isCharacter = !!(B.boneIndex || B.boneWeight || B.boneIndices || B.boneWeights || B.joints || header.joints || header.skeleton);
+    console.log('[inst1] .vsplat header: numSplats', N, 'blocks', Object.keys(B).join(','), 'bounds', bmin.map((v) => +v.toFixed(2)), bmax.map((v) => +v.toFixed(2)), 'rigged', isCharacter);
+    return { n, total: N, pos, data, texH, bmin, bmax, header, isCharacter };
   }
 
   // Back-to-front counting sort (ascending view-space z => farthest first)
@@ -144,6 +170,8 @@
     'uniform sampler2D uData;',
     'uniform vec2 uViewport;',
     'uniform float uSplatScale;',
+    'uniform float uClipOn;',
+    'uniform vec4 uClipPlane;',
     'attribute float aIdx;',
     'varying vec4 vColor;',
     'varying vec2 vPos;',
@@ -166,6 +194,10 @@
     '  vec4 t3 = texelFetch(uData, ivec2(col + 3, row), 0);',
     '  vec3 center = t0.xyz; float opacity = t0.w;',
     '  vec3 sc = t1.xyz * uSplatScale;',
+    '  if (uClipOn > 0.5) {',
+    '    vec3 wc = (modelMatrix * vec4(center, 1.0)).xyz;',
+    '    if (dot(uClipPlane.xyz, wc) + uClipPlane.w > 0.0) { gl_Position = vec4(0.0, 0.0, 2.0, 1.0); vColor = vec4(0.0); vPos = vec2(0.0); return; }',
+    '  }',
     '  vec4 cam = modelViewMatrix * vec4(center, 1.0);',
     '  vec4 clip = projectionMatrix * cam;',
     '  float cw = clip.w;',
@@ -239,7 +271,9 @@
       uniforms: {
         uData: { value: tex },
         uViewport: { value: new THREE.Vector2(1024, 1024) },
-        uSplatScale: { value: 1.0 }
+        uSplatScale: { value: 1.0 },
+        uClipOn: { value: 0 },
+        uClipPlane: { value: new THREE.Vector4(0, 0, 1, 0) }
       },
       vertexShader: VSPLAT_VERT,
       fragmentShader: VSPLAT_FRAG,
@@ -288,7 +322,9 @@
     };
 
     // The file's character faces +X. Rotate so the character faces +Z (Object3D.lookAt convention).
-    mesh.rotation.y = -Math.PI / 2;
+    const isChar = !!parsed.isCharacter || (parsed.bmax[1] - parsed.bmin[1] <= 2.6);
+    const baseRotY = isChar ? -Math.PI / 2 : 0;
+    mesh.rotation.y = baseRotY;
 
     const root = new THREE.Group();
     root.name = 'vsplat_character';
@@ -296,11 +332,14 @@
     root.userData.isVsplat = true;
     root.userData.heightM = parsed.bmax[1] - parsed.bmin[1];
     root.userData.splatCount = n;
+    root.userData.bmin = parsed.bmin; root.userData.bmax = parsed.bmax;
+    root.userData.isRigged = parsed.isCharacter;
     let t = 0;
     root.update = function (dt) {
       t += dt || 0.016;
-      if (opts.idleSway) mesh.rotation.y = -Math.PI / 2 + Math.sin(t * 0.7) * 0.28;
+      if (opts.idleSway && isChar) mesh.rotation.y = baseRotY + Math.sin(t * 0.7) * 0.28;
     };
+    root.setClip = function (on, plane) { mat.uniforms.uClipOn.value = on; if (plane) mat.uniforms.uClipPlane.value.copy(plane); };
     root.dispose = function () {
       try { geo.dispose(); } catch (_) {}
       try { mat.dispose(); } catch (_) {}
@@ -393,7 +432,10 @@
       const obj = buildVsplatObject(parsed, opts);
       markSkipRealism(obj);
       console.log('[inst1] .vsplat loaded:', parsed.n, '/', parsed.total, 'splats, height', obj.userData.heightM.toFixed(2), 'm');
-      return { obj, kind: 'vsplat', isCharacter: true };
+      const hM = obj.userData.heightM;
+      // size sanity: a rigged character that isn't person-sized gets normalised to ~1.7 m
+      if (parsed.isCharacter && (hM < 0.3 || hM > 4)) obj.scale.setScalar(1.7 / Math.max(hM, 1e-3));
+      return { obj, kind: 'vsplat', isCharacter: parsed.isCharacter || hM <= 2.6 };
     }
 
     // Anything else -> Viggle library (needs CDN + import map)
@@ -780,57 +822,110 @@
     });
   }
 
-  function makePortalWindowMaterial(portalRT) {
+  // ---- Real walk-through portal helpers (no render-target: the world lives in the main scene) ----
+  const PORTAL_RX = 0.58, PORTAL_RY = 0.92;
+
+  function makeOvalRimGeo(rx, ry, w, segs = 96) {
+    const pos = [], uv = [], idx = [];
+    for (let i = 0; i <= segs; i++) {
+      const a = (i / segs) * Math.PI * 2, c = Math.cos(a), s = Math.sin(a);
+      pos.push(c * rx * 0.97, s * ry * 0.97, 0, c * (rx + w), s * (ry + w), 0);
+      uv.push(i / segs, 0, i / segs, 1);
+    }
+    for (let i = 0; i < segs; i++) { const k = i * 2; idx.push(k, k + 1, k + 2, k + 1, k + 3, k + 2); }
+    const g = new THREE.BufferGeometry();
+    g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+    g.setAttribute('uv', new THREE.Float32BufferAttribute(uv, 2));
+    g.setIndex(idx);
+    return g;
+  }
+
+  function makeRimMat() {
     return new THREE.ShaderMaterial({
-      uniforms: {
-        uPortalTex: { value: portalRT.texture },
-        uPortalVP: { value: new THREE.Matrix4() },
-        uTime: { value: 0 },
-        uOpen: { value: 0 },
-        uSmokeTex: { value: sharedPortalSmokeTex },
-        uColRimA: { value: new THREE.Color(0x00f0b4) },
-        uColRimB: { value: new THREE.Color(0x38bdf8) }
-      },
-      transparent: true, depthWrite: true, side: THREE.DoubleSide,
-      vertexShader: [
-        'uniform mat4 uPortalVP;',
-        'varying vec4 vPortalClip;',
-        'varying vec2 vUv;',
-        'void main(){',
-        '  vUv = uv;',
-        '  vec4 wp = modelMatrix * vec4(position, 1.0);',
-        '  vPortalClip = uPortalVP * wp;',
-        '  gl_Position = projectionMatrix * viewMatrix * wp;',
-        '}'
-      ].join('\n'),
+      uniforms: { uTime: { value: 0 }, uOpen: { value: 0 }, uSmoke: { value: sharedPortalSmokeTex } },
+      transparent: true, depthWrite: false, side: THREE.DoubleSide, blending: THREE.AdditiveBlending,
+      vertexShader: 'varying vec2 vUv; void main(){ vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }',
       fragmentShader: [
-        'uniform sampler2D uPortalTex, uSmokeTex;',
-        'uniform float uTime, uOpen;',
-        'uniform vec3 uColRimA, uColRimB;',
-        'varying vec4 vPortalClip;',
-        'varying vec2 vUv;',
+        'uniform sampler2D uSmoke; uniform float uTime, uOpen; varying vec2 vUv;',
         'void main(){',
-        '  vec2 d = (vUv - 0.5) * 2.0;',
-        '  float r = length(d);',
-        '  float ang = atan(d.y, d.x);',
-        '  float waveA = sin(ang * 5.0 + uTime * 2.9) * 0.032 + cos(ang * 8.0 - uTime * 3.7) * 0.022;',
-        '  float sm = texture2D(uSmokeTex, vec2(ang * 0.318 + uTime * 0.09, r - uTime * 0.16)).r;',
-        '  float rimR = r + waveA + (sm - 0.5) * 0.11;',
-        '  float maxR = max(0.001, uOpen);',
-        '  if (rimR > maxR) discard;',
-        '  vec2 pUv = (vPortalClip.xy / max(0.0001, vPortalClip.w)) * 0.5 + 0.5;',
-        '  vec3 sceneCol = texture2D(uPortalTex, clamp(pUv, 0.002, 0.998)).rgb;',
-        '  float edgeBand = smoothstep(maxR - 0.16, maxR - 0.015, rimR);',
-        '  float alphaMask = 1.0 - smoothstep(maxR - 0.075, maxR, rimR);',
-        '  vec3 rimGlow = mix(uColRimA, uColRimB, 0.5 + 0.5 * sin(ang * 3.0 - uTime * 2.4 + sm * 4.0));',
-        '  vec3 outCol = mix(sceneCol, rimGlow * (1.25 + sm * 0.8), edgeBand * 0.82);',
-        '  gl_FragColor = vec4(outCol, alphaMask);',
-        '#include <tonemapping_fragment>',
-        '#include <colorspace_fragment>',
+        '  float sm  = texture2D(uSmoke, vec2(vUv.x * 2.0 + uTime * 0.07, vUv.y * 0.6 - uTime * 0.18)).r;',
+        '  float sm2 = texture2D(uSmoke, vec2(vUv.x * 3.0 - uTime * 0.05, vUv.y * 0.9 + uTime * 0.10)).g;',
+        '  float a = pow(clamp(1.0 - vUv.y - (sm - 0.5) * 0.5, 0.0, 1.0), 1.3) * (0.45 + 0.9 * sm);',
+        '  a *= 0.7 + 0.3 * sin(uTime * 3.0 + vUv.x * 40.0 + sm2 * 6.0);',
+        '  a *= uOpen;',
+        '  if (a < 0.01) discard;',
+        '  vec3 col = mix(vec3(0.0, 0.94, 0.70), vec3(0.22, 0.74, 0.97), clamp(sm2 + 0.5 * sin(vUv.x * 12.566 - uTime * 2.4), 0.0, 1.0)) * 1.6;',
+        '  gl_FragColor = vec4(col, a);',
         '}'
       ].join('\n')
     });
   }
+
+  // Sky shaders draw at (almost) infinite depth. While the viewer is OUTSIDE the portal they only
+  // show for view rays that travel INTO the doorway (local z < 0); the wall-with-hole hides the rest.
+  const SKY_VERT = [
+    'varying vec2 vUv; varying vec3 vWP; varying vec3 vObj;',
+    'void main(){',
+    '  vUv = uv; vObj = position; vWP = (modelMatrix * vec4(position, 1.0)).xyz;',
+    '  vec4 p = projectionMatrix * modelViewMatrix * vec4(position, 1.0);',
+    '  gl_Position = vec4(p.xy, p.w * 0.99999, p.w);',
+    '}'
+  ].join('\n');
+  const SKY_CLIP = [
+    '  if (uClip > 0.5) {',
+    '    vec3 dl = uInvRot * normalize(vWP - cameraPosition);',
+    '    if (dl.z >= -0.0001) discard;',
+    '  }'
+  ].join('\n');
+
+  function makeSkyMat(tex, invRot) {
+    return new THREE.ShaderMaterial({
+      uniforms: { uMap: { value: tex }, uClip: { value: 1 }, uInvRot: { value: invRot } },
+      vertexShader: SKY_VERT,
+      fragmentShader: [
+        'uniform sampler2D uMap; uniform float uClip; uniform mat3 uInvRot;',
+        'varying vec2 vUv; varying vec3 vWP; varying vec3 vObj;',
+        'void main(){',
+        SKY_CLIP,
+        '  gl_FragColor = vec4(texture2D(uMap, vUv).rgb, 1.0);',
+        '  #include <colorspace_fragment>',
+        '}'
+      ].join('\n'),
+      side: THREE.DoubleSide, depthWrite: false, depthTest: true
+    });
+  }
+
+  function makeDomeMat(invRot) {
+    return new THREE.ShaderMaterial({
+      uniforms: { uClip: { value: 1 }, uInvRot: { value: invRot } },
+      vertexShader: SKY_VERT,
+      fragmentShader: [
+        'uniform float uClip; uniform mat3 uInvRot;',
+        'varying vec2 vUv; varying vec3 vWP; varying vec3 vObj;',
+        'void main(){',
+        SKY_CLIP,
+        '  float h = normalize(vObj).y;',
+        '  vec3 col = mix(vec3(0.02, 0.17, 0.21), vec3(0.004, 0.012, 0.05), smoothstep(0.0, 0.85, h));',
+        '  col = mix(col, vec3(0.0, 0.04, 0.06), smoothstep(0.0, -0.35, h));',
+        '  gl_FragColor = vec4(col, 1.0);',
+        '  #include <colorspace_fragment>',
+        '}'
+      ].join('\n'),
+      side: THREE.DoubleSide, depthWrite: false, depthTest: true
+    });
+  }
+
+  // Invisible wall: writes depth only, so everything behind the doorway plane is hidden except through the oval hole.
+  function makeHoleWallGeo() {
+    const S = 4000;
+    const shape = new THREE.Shape();
+    shape.moveTo(-S, -S); shape.lineTo(S, -S); shape.lineTo(S, S); shape.lineTo(-S, S); shape.lineTo(-S, -S);
+    const hole = new THREE.Path();
+    hole.absellipse(0, 0, 1, 1, 0, Math.PI * 2, true, 0); // unit ellipse; the mesh is scaled to RX/RY
+    shape.holes.push(hole);
+    return new THREE.ShapeGeometry(shape, 64);
+  }
+  const depthOnlyMat = (side) => new THREE.MeshBasicMaterial({ colorWrite: false, depthWrite: true, side });
 
   async function resolvePortalSource(query) {
     await scanAllAssets();
@@ -854,29 +949,31 @@
     return null;
   }
 
-  function createFallbackProceduralPortalRoom() {
-    const grp = new THREE.Group();
-    const sky = new THREE.Mesh(
-      new THREE.SphereGeometry(24, 32, 20),
-      new THREE.MeshBasicMaterial({ color: 0x061326, side: THREE.BackSide })
-    );
-    const grid = new THREE.GridHelper(24, 32, 0x00f0b4, 0x164e63);
-    grid.position.y = -0.9;
-    const knot = new THREE.Mesh(
-      new THREE.TorusKnotGeometry(0.45, 0.13, 96, 16),
-      new THREE.MeshStandardMaterial({ color: 0x38bdf8, metalness: 0.7, roughness: 0.2, emissive: 0x0369a1, emissiveIntensity: 0.5 })
-    );
-    knot.position.set(0, 0.2, -2.5);
-    grp.add(sky, grid, knot);
-    return { grp, animObj: knot };
+  function createGridTexture() {
+    const cv = document.createElement('canvas'); cv.width = cv.height = 64;
+    const c = cv.getContext('2d');
+    c.fillStyle = '#03121c'; c.fillRect(0, 0, 64, 64);
+    c.strokeStyle = 'rgba(0,240,180,0.55)'; c.lineWidth = 2; c.strokeRect(0, 0, 64, 64);
+    const t = new THREE.CanvasTexture(cv);
+    t.wrapS = t.wrapT = THREE.RepeatWrapping; t.repeat.set(30, 30); t.anisotropy = 4;
+    t.colorSpace = THREE.SRGBColorSpace;
+    return t;
   }
 
-  // Soft studio floor + glow for characters shown inside a portal (a .vsplat has no room around it)
-  function createCharacterStage() {
+  // Studio for a character .vsplat: a real floor (half behind the doorway, half in front shown only once you are inside).
+  function createCharacterStage(charLocalZ) {
     const g = new THREE.Group();
-    const grid = new THREE.GridHelper(14, 28, 0x00f0b4, 0x164e63);
-    grid.material.transparent = true; grid.material.opacity = 0.55;
-    g.add(grid);
+    const gridTex = createGridTexture();
+    const mk = (start) => {
+      const m = new THREE.Mesh(
+        new THREE.CircleGeometry(30, 64, start, Math.PI),
+        new THREE.MeshBasicMaterial({ map: gridTex, polygonOffset: true, polygonOffsetFactor: 1, polygonOffsetUnits: 1 })
+      );
+      m.rotation.x = -Math.PI / 2; // y>=0 half -> local z<=0 (behind the doorway)
+      return m;
+    };
+    const back = mk(0), front = mk(Math.PI);
+    g.add(back, front);
     const cv = document.createElement('canvas'); cv.width = cv.height = 128;
     const c = cv.getContext('2d');
     const gr = c.createRadialGradient(64, 64, 4, 64, 64, 62);
@@ -886,8 +983,10 @@
       new THREE.PlaneGeometry(2.4, 2.4),
       new THREE.MeshBasicMaterial({ map: new THREE.CanvasTexture(cv), transparent: true, depthWrite: false, blending: THREE.AdditiveBlending })
     );
-    glow.rotation.x = -Math.PI / 2; glow.position.y = 0.01;
+    glow.rotation.x = -Math.PI / 2; glow.position.set(0, 0.01, charLocalZ || 0);
     g.add(glow);
+    g.userData.frontHalf = front;
+    g.userData.gridTex = gridTex;
     return g;
   }
 
@@ -898,121 +997,122 @@
 
     try {
       const item = await resolvePortalSource(sourceQuery);
+      const RX = PORTAL_RX, RY = PORTAL_RY;
 
-      const RX = 0.58, RY = 0.92;
       const portalGroup = new THREE.Group();
       portalGroup.name = 'NXR_Smoky_Portal_' + (S.portals.length + 1);
       portalGroup.position.copy(worldPos);
-
-      // Face the user cleanly upright (yaw only)
       const fwd = (yawForwardVec || headFwdFlat()).clone();
       fwd.y = 0; if (fwd.lengthSq() < 1e-5) fwd.set(0, 0, -1); fwd.normalize();
       const targetLook = worldPos.clone().sub(fwd);
-      portalGroup.lookAt(targetLook.x, worldPos.y, targetLook.z);
+      portalGroup.lookAt(targetLook.x, worldPos.y, targetLook.z); // local +Z faces the user, local -Z is INTO the world
       portalGroup.updateMatrixWorld(true);
 
-      // Dedicated isolated offscreen scene + RenderTarget (NOTHING renders outside portal!)
-      const rtSize = /Quest|Android|Mobile/i.test(navigator.userAgent || '') ? 640 : 896;
-      const portalRT = new THREE.WebGLRenderTarget(rtSize, rtSize, {
-        minFilter: THREE.LinearFilter,
-        magFilter: THREE.LinearFilter,
-        format: THREE.RGBAFormat,
-        depthBuffer: true,
-        stencilBuffer: false
-      });
-      portalRT.texture.colorSpace = THREE.SRGBColorSpace;
-      portalRT.texture.generateMipmaps = false;
+      // plane / rotation data used by the clip logic (outside view only)
+      const nW = new V3(0, 0, 1).applyQuaternion(portalGroup.quaternion).normalize();
+      const clipPlane = new THREE.Vector4(nW.x, nW.y, nW.z, -nW.dot(worldPos));
+      const invRot = new THREE.Matrix3().setFromMatrix4(new THREE.Matrix4().makeRotationFromQuaternion(portalGroup.quaternion.clone().invert()));
 
-      const portalScene = new THREE.Scene();
-      portalScene.background = new THREE.Color(0x040914);
-      portalScene.add(new THREE.HemisphereLight(0xe0f2fe, 0x0f172a, 1.1));
-      const pDir = new THREE.DirectionalLight(0xffffff, 1.35);
-      pDir.position.set(3, 6, 4);
-      portalScene.add(pDir);
+      // Everything of the other world lives in `content` (local: -Z = into the world, y = -RY is the floor)
+      const content = new THREE.Group();
+      content.name = 'portal_world';
+      content.visible = false;
+      portalGroup.add(content);
 
-      const portalCam = new THREE.PerspectiveCamera(72, 1.0, 0.05, 90);
-      let skySphere = null;
-      let splatObj = null;
-      let fallbackSpin = null;
+      const follow = [];     // objects that stay centred on the viewer once inside (sky / dome)
+      const clipMats = [];   // sky shader materials (uClip)
+      let skyTex = null, splatObj = null, fallbackSpin = null, stage = null;
       let sceneLabel = item ? item.name : 'Ether Void';
+
+      const addDome = () => {
+        const dome = new THREE.Mesh(new THREE.SphereGeometry(40, 32, 20), makeDomeMat(invRot));
+        dome.frustumCulled = false;
+        content.add(dome); follow.push(dome); clipMats.push(dome.material);
+      };
+      const addFallback = () => {
+        addDome();
+        stage = createCharacterStage(-2.5);
+        stage.position.set(0, -RY, 0);
+        content.add(stage);
+        const knot = new THREE.Mesh(new THREE.TorusKnotGeometry(0.45, 0.13, 96, 16), new THREE.MeshNormalMaterial());
+        knot.position.set(0, 0.2, -2.5);
+        content.add(knot);
+        fallbackSpin = knot;
+      };
 
       if (item && item.type === '360') {
         const loader = new THREE.TextureLoader();
         loader.setCrossOrigin('anonymous');
-        const tex = await loader.loadAsync(item.url);
-        tex.colorSpace = THREE.SRGBColorSpace;
-        skySphere = new THREE.Mesh(
-          new THREE.SphereGeometry(32, 48, 32),
-          new THREE.MeshBasicMaterial({ map: tex, side: THREE.BackSide, toneMapped: false })
-        );
-        skySphere.scale.x = -1; // un-mirror interior panorama
-        // Orient panorama relative to portal orientation
-        skySphere.quaternion.copy(portalGroup.quaternion);
-        portalScene.add(skySphere);
+        skyTex = await loader.loadAsync(item.url);
+        skyTex.colorSpace = THREE.SRGBColorSpace;
+        const sky = new THREE.Mesh(new THREE.SphereGeometry(30, 64, 40), makeSkyMat(skyTex, invRot));
+        sky.scale.x = -1;             // un-mirror the interior panorama
+        sky.rotation.y = -Math.PI / 2; // photo centre looks INTO the doorway
+        sky.frustumCulled = false;
+        content.add(sky); follow.push(sky); clipMats.push(sky.material);
       } else if (item && item.type === 'splat_scene') {
         try {
           const loaded = await loadSplatAssetFromUrl(item.url, true, { idleSway: true });
           splatObj = loaded.obj;
-          const intoPortal = new V3(0, 0, -1).applyQuaternion(portalGroup.quaternion).normalize();
-          const sceneAnchor = new THREE.Group();
-          // Characters stand ~1.4 m behind the doorway, feet on the doorway's bottom edge, facing the viewer
-          const depthBehind = loaded.isCharacter ? 1.4 : 1.9;
-          sceneAnchor.position.copy(worldPos).addScaledVector(intoPortal, depthBehind);
-          sceneAnchor.position.y = worldPos.y - RY;
-          sceneAnchor.quaternion.copy(portalGroup.quaternion);
-          sceneAnchor.add(splatObj);
-          portalScene.add(sceneAnchor);
+          const anchor = new THREE.Group();
           if (loaded.isCharacter) {
-            const stage = createCharacterStage();
-            stage.position.copy(sceneAnchor.position);
-            stage.quaternion.copy(portalGroup.quaternion);
-            portalScene.add(stage);
+            // a character stands 1.6 m behind the doorway facing you, inside its own studio you can walk into
+            addDome();
+            anchor.position.set(0, -RY, -1.6);
+            stage = createCharacterStage(-1.6);
+            stage.position.set(0, -RY, 0);
+            content.add(stage);
+          } else {
+            // a bone-less .vsplat is a world: centre it on the doorway, floor at the bottom of the doorway
+            const bmn = splatObj.userData.bmin || [0, 0, 0], bmx = splatObj.userData.bmax || [0, 0, 0];
+            const sc = splatObj.scale.x || 1;
+            anchor.position.set(-((bmn[0] + bmx[0]) / 2) * sc, -RY - bmn[1] * sc, -((bmn[2] + bmx[2]) / 2) * sc);
           }
+          anchor.add(splatObj);
+          content.add(anchor);
         } catch (err) {
           console.warn('[inst1] Portal splat scene load failed, using fallback:', err);
-          toast('Splat portal load warning: ' + (err?.message || err), 3000);
-          const fb = createFallbackProceduralPortalRoom();
-          fb.grp.position.copy(worldPos);
-          fb.grp.quaternion.copy(portalGroup.quaternion);
-          portalScene.add(fb.grp);
-          fallbackSpin = fb.animObj;
+          toast('Splat portal load warning: ' + (err?.message || err), 3500);
+          splatObj = null;
+          addFallback();
           sceneLabel = 'Ether Void';
         }
       } else {
-        const fb = createFallbackProceduralPortalRoom();
-        fb.grp.position.copy(worldPos);
-        fb.grp.quaternion.copy(portalGroup.quaternion);
-        portalScene.add(fb.grp);
-        fallbackSpin = fb.animObj;
+        addFallback();
         toast('No files found in assets/360 or assets/splat/scenes — opened Ether Portal', 2800);
       }
 
-      // Portal Window Disc (clips strictly to doorway)
-      const winGeo = createOvalPortalGeo(RX, RY, 72);
-      const winMat = makePortalWindowMaterial(portalRT);
-      const winMesh = new THREE.Mesh(winGeo, winMat);
-      winMesh.renderOrder = 2;
-      portalGroup.add(winMesh);
+      // Depth-only wall (with oval hole) and exit disc
+      const wall = new THREE.Mesh(makeHoleWallGeo(), depthOnlyMat(THREE.FrontSide));
+      wall.renderOrder = -100; wall.frustumCulled = false; wall.scale.set(RX * 0.03, RY * 0.03, 1);
+      portalGroup.add(wall);
+      const exitDisc = new THREE.Mesh(new THREE.CircleGeometry(1, 64), depthOnlyMat(THREE.DoubleSide));
+      exitDisc.renderOrder = -100; exitDisc.visible = false; exitDisc.scale.set(RX, RY, 1);
+      portalGroup.add(exitDisc);
 
-      // Dancy Smoky Edge Wisps around the oval perimeter
+      // Smoky glowing rim
+      const rimMat = makeRimMat();
+      const rim = new THREE.Mesh(makeOvalRimGeo(RX, RY, 0.2), rimMat);
+      rim.renderOrder = 3; rim.frustumCulled = false;
+      portalGroup.add(rim);
+
+      // Dancy smoke wisps around the doorway
       const smokeGroup = new THREE.Group();
       const smokeWisps = [];
       const wispCount = 26;
       const wispGeo = new THREE.PlaneGeometry(0.42, 0.42);
       for (let i = 0; i < wispCount; i++) {
         const a = (i / wispCount) * Math.PI * 2;
-        const bx = Math.cos(a) * RX * 0.98;
-        const by = Math.sin(a) * RY * 0.98;
         const mat = makeDancySmokeWispMat(i / wispCount, i % 2 === 0 ? 0x00f0b4 : 0x38bdf8, i % 3 === 0 ? 0xa855f7 : 0x5eead4);
         const w = new THREE.Mesh(wispGeo, mat);
-        w.position.set(bx, by, (i % 2 === 0 ? 1 : -1) * 0.015);
+        w.position.set(Math.cos(a) * RX * 0.98, Math.sin(a) * RY * 0.98, (i % 2 === 0 ? 1 : -1) * 0.015);
         w.renderOrder = 4;
         smokeGroup.add(w);
         smokeWisps.push({ mesh: w, mat, baseA: a, phase: i * 0.61 });
       }
       portalGroup.add(smokeGroup);
 
-      // Dancing Edge Sparks Orbiting Perimeter
+      // Sparks orbiting the doorway
       const spCount = 90;
       const spPos = new Float32Array(spCount * 3);
       const spPhase = new Float32Array(spCount);
@@ -1041,19 +1141,18 @@
       APP.scene.add(portalGroup);
 
       const rec = {
-        group: portalGroup,
-        rx: RX, ry: RY,
-        portalRT, portalScene, portalCam,
-        winMesh, winMat,
-        skySphere, splatObj, fallbackSpin,
+        group: portalGroup, rx: RX, ry: RY,
+        content, follow, clipMats, clipPlane, stage,
+        wall, exitDisc, rim, rimMat,
+        splatObj, fallbackSpin, skyTex,
         smokeWisps, wispGeo, sparkPts, spMat,
-        age: 0, closing: false,
-        sceneLabel
+        inside: false, prevLocal: null,
+        age: 0, closing: false, sceneLabel
       };
       S.portals.push(rec);
 
-      setStatus(`Portal opened: ${sceneLabel}`);
-      toast(`🌀 Portal opened (${sceneLabel})`, 2200);
+      setStatus(`Portal opened: ${sceneLabel} — walk through it`);
+      toast(`🌀 Portal opened (${sceneLabel}) — walk into it!`, 2600);
       return rec;
     } catch (e) {
       console.error('[inst1] Portal spawn error:', e);
@@ -1070,8 +1169,8 @@
     const idx = S.portals.indexOf(rec);
     if (idx !== -1) S.portals.splice(idx, 1);
     if (rec.group?.parent) rec.group.parent.remove(rec.group);
-    try { rec.portalRT?.dispose(); } catch (_) {}
-    try { disposeObjectTree(rec.portalScene); } catch (_) {}
+    try { rec.skyTex?.dispose(); } catch (_) {}
+    try { rec.stage?.userData?.gridTex?.dispose(); } catch (_) {}
     try { disposeObjectTree(rec.group); } catch (_) {}
   }
 
@@ -1081,10 +1180,8 @@
     toast('Closed all portals', 1500);
   }
 
+  // Per-frame: open animation, inside/outside state (walking through the doorway), clip + VFX.
   function renderPortalsAndStepVFX(dt, elapsed) {
-    const renderer = APP.renderer;
-    if (!renderer) return;
-
     const hp = headPos();
 
     for (let i = S.portals.length - 1; i >= 0; i--) {
@@ -1093,21 +1190,55 @@
       const openK = clamp(p.age / 0.65, 0, 1);
       const openEase = 1 - Math.pow(1 - openK, 3);
 
-      // Update inside-portal animations
-      if (p.splatObj && typeof p.splatObj.update === 'function') {
-        try { p.splatObj.update(dt); } catch (_) {}
-      }
-      if (p.fallbackSpin) {
-        p.fallbackSpin.rotation.y = elapsed * 0.8;
-        p.fallbackSpin.rotation.x = elapsed * 0.45;
-      }
+      if (p.splatObj && typeof p.splatObj.update === 'function') { try { p.splatObj.update(dt); } catch (_) {} }
+      if (p.fallbackSpin) { p.fallbackSpin.rotation.y = elapsed * 0.8; p.fallbackSpin.rotation.x = elapsed * 0.45; }
 
-      // Dance the smoky edge wisps & sparks
-      p.winMat.uniforms.uTime.value = elapsed;
-      p.winMat.uniforms.uOpen.value = openEase;
+      // viewer position in portal-local space (+Z = in front of the doorway, -Z = inside the world)
+      p.group.updateMatrixWorld();
+      const local = p.group.worldToLocal(hp.clone());
+
+      // crossing the doorway plane THROUGH the oval toggles inside/outside (generous: head + body)
+      if (p.prevLocal && openK >= 0.9) {
+        const pz = p.prevLocal.z, z = local.z;
+        if ((pz > 0 && z <= 0) || (pz <= 0 && z > 0)) {
+          const t = pz / (pz - z);
+          const cx = p.prevLocal.x + (local.x - p.prevLocal.x) * t;
+          const cy = p.prevLocal.y + (local.y - p.prevLocal.y) * t;
+          const e = (cx / (p.rx * 1.3)) ** 2 + (cy / (p.ry * 1.45)) ** 2;
+          if (e <= 1) {
+            const nowInside = z <= 0;
+            if (nowInside !== p.inside) {
+              p.inside = nowInside;
+              toast(nowInside ? '🌍 You entered the portal world' : '↩️ Back in the real world', 1800);
+            }
+          }
+        }
+      }
+      p.prevLocal = local.clone();
+
+      const outsideFront = !p.inside && local.z > 0;
+      const showWorld = openK > 0.1 && (p.inside || outsideFront);
+      p.content.visible = showWorld;
+      p.wall.visible = outsideFront && openK > 0.05;
+      p.exitDisc.visible = p.inside;
+      const e = Math.max(0.03, openEase);
+      p.wall.scale.set(p.rx * e, p.ry * e, 1);
+      p.exitDisc.scale.set(p.rx * e, p.ry * e, 1);
+      if (p.stage?.userData?.frontHalf) p.stage.userData.frontHalf.visible = p.inside;
+
+      // while inside, the sky/dome follows the viewer (endless world); outside it sits in the doorway
+      for (const o of p.follow) { if (p.inside) o.position.copy(local); else o.position.set(0, 0, 0); }
+      // outside = clip everything that would poke out in front of the doorway; inside = show everything
+      const clipOn = p.inside ? 0 : 1;
+      for (const m of p.clipMats) m.uniforms.uClip.value = clipOn;
+      if (p.splatObj && typeof p.splatObj.setClip === 'function') p.splatObj.setClip(clipOn, p.clipPlane);
+
+      // VFX
+      p.rim.scale.setScalar(e);
+      p.rimMat.uniforms.uTime.value = elapsed;
+      p.rimMat.uniforms.uOpen.value = openEase;
       p.spMat.uniforms.uTime.value = elapsed;
       p.spMat.uniforms.uOpen.value = openEase;
-
       for (const w of p.smokeWisps) {
         w.mat.uniforms.uTime.value = elapsed;
         w.mat.uniforms.uOpen.value = openEase;
@@ -1115,48 +1246,6 @@
         const radialBreath = (0.98 + Math.sin(elapsed * 2.9 + w.phase * 1.7) * 0.06) * openEase;
         w.mesh.position.x = Math.cos(a) * p.rx * radialBreath;
         w.mesh.position.y = Math.sin(a) * p.ry * radialBreath;
-      }
-
-      // Aim offscreen portal camera from user's real head position through portal center for true 3D parallax
-      const dist = Math.max(0.18, hp.distanceTo(p.group.position));
-      const halfAng = Math.atan2(Math.max(p.rx, p.ry) * 1.48, dist);
-      p.portalCam.fov = clamp(THREE.MathUtils.radToDeg(halfAng * 2), 46, 132);
-      p.portalCam.aspect = 1.0;
-      p.portalCam.near = 0.05;
-      p.portalCam.far = 90;
-      p.portalCam.position.copy(hp);
-      p.portalCam.lookAt(p.group.position);
-      p.portalCam.updateMatrixWorld(true);
-      p.portalCam.updateProjectionMatrix();
-
-      if (p.skySphere) p.skySphere.position.copy(hp);
-
-      p.winMat.uniforms.uPortalVP.value.multiplyMatrices(p.portalCam.projectionMatrix, p.portalCam.matrixWorldInverse);
-
-      // Render isolated portalScene -> portalRT (WebXR safe: temporarily disable xr & restore render target)
-      const prevXR = renderer.xr.enabled;
-      const prevTarget = renderer.getRenderTarget();
-      const prevTM = renderer.toneMapping;
-      const prevAutoClear = renderer.autoClear;
-      const prevClearCol = renderer.getClearColor(new THREE.Color());
-      const prevClearAlpha = renderer.getClearAlpha();
-
-      try {
-        renderer.xr.enabled = false;
-        renderer.toneMapping = THREE.NoToneMapping;
-        renderer.autoClear = true;
-        renderer.setRenderTarget(p.portalRT);
-        renderer.setClearColor(0x040914, 1);
-        renderer.clear();
-        renderer.render(p.portalScene, p.portalCam);
-      } catch (err) {
-        console.warn('[inst1] portal render warning:', err);
-      } finally {
-        renderer.setRenderTarget(prevTarget);
-        renderer.setClearColor(prevClearCol, prevClearAlpha);
-        renderer.autoClear = prevAutoClear;
-        renderer.toneMapping = prevTM;
-        renderer.xr.enabled = prevXR;
       }
     }
   }
@@ -1198,6 +1287,11 @@
       const grp = new THREE.Group();
       grp.name = 'NXR_Vsplat_World_' + item.cleanName;
       grp.add(loaded.obj);
+      if (!loaded.isCharacter && loaded.obj.userData.bmin) {
+        // centre the world on the user's spot, floor at the bottom of the splat
+        const bmn = loaded.obj.userData.bmin, bmx = loaded.obj.userData.bmax;
+        loaded.obj.position.set(-(bmn[0] + bmx[0]) / 2, -bmn[1], -(bmn[2] + bmx[2]) / 2);
+      }
 
       const hp = headPos();
       if (loaded.isCharacter) {
