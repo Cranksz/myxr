@@ -1,5 +1,6 @@
 # ======================================================================
-# editing_brush.txt — GLB-First Visual Model Editor (v6)
+# editing_brush.txt — GLB-First Visual Model Editor (v7)
+#   - Full Compressed GLB Support: Draco + Meshopt + KTX2 + Quantized/Interleaved
 #   - Strictly spawns closest logical GLB (narrow semantic families:
 #     helmet->cap OK, backpack->wings NEVER!)
 #   - Immune to fake/collider/transparent/T-pose/detached-skin geometry
@@ -11,7 +12,7 @@
 
 @ability: sculpt_editing_brush_core
 @autorun
-@desc: GLB-first Editing Brush with vfx.txt morphing, APP.registerEntity independent parts, visual pre-verification, and Textured ON/OFF state.
+@desc: GLB-first Editing Brush with compressed GLB buffer promotion, vfx.txt morphing, APP.registerEntity independent parts, visual pre-verification, and Textured ON/OFF state.
 @match: editing brush core | glb editing brush
 @code:
 (function () {
@@ -139,12 +140,25 @@
 
   function computeLocalBoundsSafe(root) {
     root.updateMatrixWorld(true);
-    const invRoot = root.matrixWorld.clone().invert(), box = new THREE.Box3(), vTmp = new V3();
+    const invRoot = root.matrixWorld.clone().invert(), box = new THREE.Box3(), vTmp = new V3(), instM = new THREE.Matrix4();
     root.traverse((m) => {
       if (!isRealVisibleMesh(m, root)) return;
       if (m.isSkinnedMesh) { try { m.skeleton?.update?.(); } catch (_) {} }
       const pos = m.geometry.attributes.position, count = pos.count || 0;
       if (count <= 0) return;
+      if (m.isInstancedMesh && m.count > 0) {
+        const instStep = Math.max(1, Math.floor(m.count / 16));
+        const vStep = Math.max(1, Math.floor(count / 30));
+        for (let ii = 0; ii < m.count; ii += instStep) {
+          m.getMatrixAt(ii, instM);
+          const worldInst = m.matrixWorld.clone().multiply(instM);
+          for (let i = 0; i < count; i += vStep) {
+            vTmp.fromBufferAttribute(pos, i).applyMatrix4(worldInst).applyMatrix4(invRoot);
+            if (Number.isFinite(vTmp.x) && Number.isFinite(vTmp.y) && Number.isFinite(vTmp.z)) box.expandByPoint(vTmp);
+          }
+        }
+        return;
+      }
       const step = Math.max(1, Math.floor(count / 240));
       for (let i = 0; i < count; i += step) {
         safeReadWorldVert(m, pos, i, vTmp).applyMatrix4(invRoot);
@@ -592,7 +606,8 @@
   }
 
   function makeLuminanceTintedTexture(oldMap, tintColorOrWhite) {
-    if (!oldMap || !oldMap.image || typeof document === 'undefined') return null;
+    // Skip KTX2 / CompressedTexture images (not drawable onto 2D canvas)
+    if (!oldMap || oldMap.isCompressedTexture || !oldMap.image || typeof document === 'undefined') return null;
     try {
       const img = oldMap.image, w = Math.min(256, img.width || img.videoWidth || 128), h = Math.min(256, img.height || img.videoHeight || 128);
       if (w <= 0 || h <= 0) return null;
@@ -863,17 +878,51 @@
     return ent;
   }
 
-  // ------------------------------------------------------------------ 8. Direct GLB & Improvised Edit Execution
+  // ------------------------------------------------------------------ 8. Compressed-Safe Geometry & Edit Execution
+  function ensureFloatGeometryForDeform(mesh) {
+    const g = mesh.geometry;
+    if (!g?.attributes?.position) return null;
+    const pos = g.attributes.position;
+    if (pos.isInterleavedBufferAttribute || !(pos.array instanceof Float32Array) || pos.normalized) {
+      const count = pos.count, arr = new Float32Array(count * 3);
+      for (let i = 0; i < count; i++) {
+        arr[i * 3] = pos.getX(i);
+        arr[i * 3 + 1] = pos.getY(i);
+        arr[i * 3 + 2] = pos.getZ(i);
+      }
+      g.setAttribute('position', new THREE.BufferAttribute(arr, 3));
+    }
+    const norm = g.attributes.normal;
+    if (norm && (norm.isInterleavedBufferAttribute || !(norm.array instanceof Float32Array) || norm.normalized)) {
+      const count = norm.count, nArr = new Float32Array(count * 3);
+      for (let i = 0; i < count; i++) {
+        nArr[i * 3] = norm.getX(i);
+        nArr[i * 3 + 1] = norm.getY(i);
+        nArr[i * 3 + 2] = norm.getZ(i);
+      }
+      g.setAttribute('normal', new THREE.BufferAttribute(nArr, 3));
+    }
+    return g.attributes.position;
+  }
+
   function ensureEditableGeometry(mesh, backupsMap) {
     if (!backupsMap.has(mesh)) {
-      if (!mesh.userData._editClonedGeo) { mesh.geometry = mesh.geometry.clone(); mesh.userData._editClonedGeo = true; }
-      backupsMap.set(mesh, new Float32Array(mesh.geometry.attributes.position.array));
+      if (!mesh.userData._editClonedGeo) {
+        mesh.geometry = mesh.geometry.clone();
+        mesh.userData._editClonedGeo = true;
+      }
+      const floatPos = ensureFloatGeometryForDeform(mesh);
+      backupsMap.set(mesh, new Float32Array(floatPos.array));
     }
   }
 
   async function executeAddPart({ target, parts, plan, snap, strokes, colorProf, rec, alive, onStatus, refreshPhysics, registerPartEntity }) {
     const aiMod = APP.sculptAIMode;
     let builtObj = null, fromAsset = false, usedName = plan.partName, animations = [], hasRig = false;
+
+    if (APP.generatingBrush?.ensureCompressedGLBDecoders) {
+      await APP.generatingBrush.ensureCompressedGLBDecoders();
+    }
 
     onStatus && onStatus(`Finding closest GLB for "${plan.partName}"…`, 'busy');
     const hit = await resolveClosestAssetForEdit(plan, colorProf);
@@ -997,7 +1046,6 @@
     await verifyAndRefinePlacementVisually(target, partHolder, reg, plan, usedName, alive, onStatus);
     if (!alive()) { if (partHolder.parent) partHolder.parent.remove(partHolder); disposeObj(partHolder); return null; }
 
-    // Detach to independent scene-level entity BEFORE morphing
     const newEntity = detachToIndependentEntity(partHolder, target, usedName, registerPartEntity, refreshPhysics);
     const burstWorldPos = new V3(); partHolder.getWorldPosition(burstWorldPos);
 
@@ -1047,7 +1095,7 @@
     const invRoot = target.root.matrixWorld.clone().invert(), vWorld = new V3(), vRoot = new V3(), dir = new V3();
     let touched = 0;
     target.root.traverse((m) => {
-      if (!isRealVisibleMesh(m, target.root)) return;
+      if (!isRealVisibleMesh(m, target.root) || m.isInstancedMesh) return;
       const pos = m.geometry.attributes.position, invMesh = m.matrixWorld.clone().invert();
       const centerMesh = centerLocalInRoot.clone().applyMatrix4(target.root.matrixWorld).applyMatrix4(invMesh);
       let hasHit = false;
@@ -1065,7 +1113,7 @@
         const dist = vRoot.distanceTo(centerLocalInRoot); if (dist >= radiusLocal) continue;
         const w = smoothstep(radiusLocal, 0.0, dist), vx = pAttr.getX(i), vy = pAttr.getY(i), vz = pAttr.getZ(i);
         dir.set(vx - centerMesh.x, vy - centerMesh.y, vz - centerMesh.z);
-        if (dir.lengthSq() < 1e-8 && nAttr) dir.set(nAttr.getX(i), nAttr.getY(i), nAttr.getZ(i));
+        if (dir.lengthSq() < 1e-8 && nAttr) dir.set(nAttr.getX(i), nAttr.getY(i), nAttr.getZ(i)).multiplyScalar(0.05);
         pAttr.setXYZ(i, vx + dir.x * amt * w, vy + dir.y * amt * w, vz + dir.z * amt * w);
         touched++;
       }
@@ -1078,7 +1126,7 @@
     const invRoot = target.root.matrixWorld.clone().invert(), vWorld = new V3(), vRoot = new V3(), dDir = dirLocalInRoot.clone().normalize();
     let touched = 0;
     target.root.traverse((m) => {
-      if (!isRealVisibleMesh(m, target.root)) return;
+      if (!isRealVisibleMesh(m, target.root) || m.isInstancedMesh) return;
       const pos = m.geometry.attributes.position, dirMesh = dDir.clone().transformDirection(target.root.matrixWorld).transformDirection(m.matrixWorld.clone().invert()).normalize();
       let hasHit = false;
       for (let i = 0; i < pos.count; i++) {
@@ -1106,7 +1154,7 @@
     srcMesh.updateMatrixWorld(true);
     const g = srcMesh.geometry, pos = g.attributes.position, idx = g.index;
     const va = new V3(), vb = new V3(), vc = new V3(), outPos = [], outNorm = [], outUv = [];
-    const normAttr = g.attributes.normal, uvAttr = g.attributes.uv, triCount = idx ? idx.count / 3 : pos.count / 3;
+    const normAttr = g.attributes.normal, uvAttr = g.attributes.uv, triCount = Math.floor((idx ? idx.count : pos.count) / 3);
     const readV = (vi, out) => safeReadWorldVert(srcMesh, pos, vi, out);
     for (let t = 0; t < triCount; t++) {
       const ia = idx ? idx.getX(t * 3) : t * 3, ib = idx ? idx.getX(t * 3 + 1) : t * 3 + 1, ic = idx ? idx.getX(t * 3 + 2) : t * 3 + 2;

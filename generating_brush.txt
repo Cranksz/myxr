@@ -1,14 +1,15 @@
 # ======================================================================
-# generating_brush.txt — Fast Rational GLB Catalog & Spawn Brush (v7)
+# generating_brush.txt — Fast Rational GLB Catalog & Spawn Brush (v8)
+#   - Full Compressed GLB Support: Draco + Meshopt + KTX2/BasisU + Quantized
 #   - Scans ALL folders inside assets/glb/* + assets/ + APP.importedGLBs
 #   - Rational Zone Filtering + Closest-Alternative Asset Resolver
 #   - 360° yawQ-Synced Point-Cloud + PCA Alignment (never upside-down!)
-#   - Crash-safe SkinnedMesh cloning & rig detection (bones stay hidden)
+#   - Crash-safe SkinnedMesh cloning (works even when names are stripped)
 # ======================================================================
 
 @ability: sculpt_generating_brush_core
 @autorun
-@desc: Generating Brush: fast rational drawing-to-GLB matching across assets/glb/* with 360-degree upright point-cloud PCA alignment and rig detection.
+@desc: Generating Brush: fast rational drawing-to-GLB matching across assets/glb/* with full Draco/Meshopt/KTX2 compressed GLB support, 360-degree upright PCA alignment, and rig detection.
 @match: generating brush core | glb generating brush
 @code:
 (function () {
@@ -32,6 +33,87 @@
 
   let glbEntries = [], glbIndexPromise = null, lastScanAt = 0, lastRepoSig = '';
   const glbCache = new Map(), createdBlobUrls = [];
+
+  // ------------------------------------------------------------------
+  // Compressed GLB Decoders (Draco + Meshopt + KTX2/BasisU + SkeletonUtils)
+  // ------------------------------------------------------------------
+  let decodersReadyPromise = null;
+  let ktx2LoaderInstance = null;
+
+  async function importAddonWithFallback(addonRelPath) {
+    const urls = [
+      `three/addons/${addonRelPath}`,
+      `https://cdn.jsdelivr.net/npm/three@0.173.0/examples/jsm/${addonRelPath}`
+    ];
+    for (const u of urls) {
+      try { return await import(u); } catch (_) {}
+    }
+    return null;
+  }
+
+  async function ensureCompressedGLBDecoders() {
+    if (decodersReadyPromise) return decodersReadyPromise;
+    decodersReadyPromise = (async () => {
+      const loader = APP.gltfLoader;
+      if (!loader) return false;
+
+      // 1. Ensure DRACOLoader
+      if (!loader.dracoLoader && typeof loader.setDRACOLoader === 'function') {
+        try {
+          const dMod = await importAddonWithFallback('loaders/DRACOLoader.js');
+          if (dMod?.DRACOLoader) {
+            const draco = new dMod.DRACOLoader();
+            draco.setDecoderPath('https://cdn.jsdelivr.net/npm/three@0.173.0/examples/jsm/libs/draco/gltf/');
+            loader.setDRACOLoader(draco);
+          }
+        } catch (e) { console.warn('[generating_brush] Draco setup warning:', e); }
+      }
+
+      // 2. Ensure MeshoptDecoder (EXT_meshopt_compression)
+      if (!loader._nxrMeshoptReady && typeof loader.setMeshoptDecoder === 'function') {
+        try {
+          const mMod = await importAddonWithFallback('libs/meshopt_decoder.module.js');
+          const decoder = mMod?.MeshoptDecoder || mMod?.default;
+          if (decoder) {
+            if (decoder.ready) await decoder.ready;
+            loader.setMeshoptDecoder(decoder);
+            loader._nxrMeshoptReady = true;
+          }
+        } catch (e) { console.warn('[generating_brush] Meshopt setup warning:', e); }
+      }
+
+      // 3. Ensure KTX2Loader (KHR_texture_basisu)
+      if (!loader._nxrKtx2Ready && typeof loader.setKTX2Loader === 'function' && APP.renderer) {
+        try {
+          const kMod = await importAddonWithFallback('loaders/KTX2Loader.js');
+          if (kMod?.KTX2Loader) {
+            ktx2LoaderInstance = new kMod.KTX2Loader();
+            ktx2LoaderInstance.setTranscoderPath('https://cdn.jsdelivr.net/npm/three@0.173.0/examples/jsm/libs/basis/');
+            ktx2LoaderInstance.detectSupport(APP.renderer);
+            loader.setKTX2Loader(ktx2LoaderInstance);
+            loader._nxrKtx2Ready = true;
+          }
+        } catch (e) { console.warn('[generating_brush] KTX2 setup warning:', e); }
+      }
+
+      // 4. Ensure SkeletonUtils for safe rigged GLB cloning (even when names are stripped)
+      if (!APP.SkeletonUtils) {
+        try {
+          const sMod = await importAddonWithFallback('utils/SkeletonUtils.js');
+          if (sMod?.clone) APP.SkeletonUtils = sMod;
+        } catch (_) {}
+      }
+
+      return true;
+    })().catch((err) => {
+      decodersReadyPromise = null;
+      console.warn('[generating_brush] Decoder init error:', err);
+      return false;
+    });
+    return decodersReadyPromise;
+  }
+
+  ensureCompressedGLBDecoders();
 
   function isRealVisibleMesh(m, stopAt = null) {
     if (!m || !m.isMesh || !m.geometry?.attributes?.position || m.geometry.attributes.position.count < 3) return false;
@@ -263,15 +345,33 @@
   function cloneGLBScene(src) {
     if (THREE.SkeletonUtils?.clone) { try { return THREE.SkeletonUtils.clone(src); } catch (_) {} }
     if (APP.SkeletonUtils?.clone) { try { return APP.SkeletonUtils.clone(src); } catch (_) {} }
-    let hasSkinned = false; src.traverse((n) => { if (n.isSkinnedMesh) hasSkinned = true; });
+
+    let hasSkinned = false;
+    src.traverse((n) => { if (n.isSkinnedMesh) hasSkinned = true; });
     if (!hasSkinned) return src.clone(true);
-    const clone = src.clone(true), dstBones = new Map();
-    clone.traverse((n) => { if (n.isBone) dstBones.set(n.name + ':' + (n.parent?.name || ''), n); });
+
+    // 1-to-1 parallel tree-walk mapping: works even if gltfpack/compression stripped all node names!
+    const clone = src.clone(true);
+    const srcNodes = [], dstNodes = [];
+    src.traverse((n) => srcNodes.push(n));
+    clone.traverse((n) => dstNodes.push(n));
+    const nodeMap = new Map();
+    if (srcNodes.length === dstNodes.length) {
+      for (let i = 0; i < srcNodes.length; i++) nodeMap.set(srcNodes[i], dstNodes[i]);
+    } else {
+      clone.traverse((n) => { if (n.isBone) nodeMap.set(n.name + ':' + (n.parent?.name || ''), n); });
+    }
+
     clone.traverse((n) => {
       if (n.isSkinnedMesh && n.skeleton) {
         try {
-          const bones = n.skeleton.bones.map((b) => (b ? (dstBones.get(b.name + ':' + (b.parent?.name || '')) || b) : null)).filter(Boolean);
-          if (bones.length === n.skeleton.bones.length) n.bind(new THREE.Skeleton(bones, n.skeleton.boneInverses.map((m) => m.clone())), n.bindMatrix.clone());
+          const bones = n.skeleton.bones.map((b) => {
+            if (!b) return null;
+            return nodeMap.get(b) || nodeMap.get(b.name + ':' + (b.parent?.name || '')) || b;
+          }).filter(Boolean);
+          if (bones.length === n.skeleton.bones.length) {
+            n.bind(new THREE.Skeleton(bones, n.skeleton.boneInverses.map((m) => m.clone())), n.bindMatrix.clone());
+          }
         } catch (_) {}
       }
     });
@@ -284,13 +384,44 @@
     return found;
   }
 
-  function loadViaGLTFLoader(url) {
-    return new Promise((res, rej) => {
-      APP.gltfLoader.load(url, (g) => { const scene = g?.scene || g?.scenes?.[0]; if (!scene) rej(new Error('Empty GLTF')); else res({ scene, animations: g.animations || [] }); }, undefined, (err) => rej(err instanceof Error ? err : new Error(String(err?.message || err || 'GLTFLoader failed'))));
+  async function loadViaGLTFLoader(url) {
+    await ensureCompressedGLBDecoders();
+    return await new Promise((res, rej) => {
+      APP.gltfLoader.load(
+        url,
+        (g) => {
+          const scene = g?.scene || g?.scenes?.[0];
+          if (!scene) rej(new Error('Empty GLTF'));
+          else res({ scene, animations: g.animations || [] });
+        },
+        undefined,
+        async (err) => {
+          // Fallback: fetch ArrayBuffer and call parse() directly
+          try {
+            const r = await fetch(url);
+            if (!r.ok) throw new Error(`HTTP ${r.status}`);
+            const buf = await r.arrayBuffer();
+            const basePath = url.includes('/') ? url.slice(0, url.lastIndexOf('/') + 1) : '';
+            APP.gltfLoader.parse(
+              buf,
+              basePath,
+              (g) => {
+                const scene = g?.scene || g?.scenes?.[0];
+                if (!scene) rej(new Error('Empty GLTF'));
+                else res({ scene, animations: g.animations || [] });
+              },
+              (pErr) => rej(pErr instanceof Error ? pErr : new Error(String(pErr?.message || pErr || 'GLTF parse failed')))
+            );
+          } catch (_) {
+            rej(err instanceof Error ? err : new Error(String(err?.message || err || 'GLTFLoader failed')));
+          }
+        }
+      );
     });
   }
 
   async function loadGLB(entryOrUrl) {
+    await ensureCompressedGLBDecoders();
     const entry = typeof entryOrUrl === 'string' ? { url: entryOrUrl } : entryOrUrl, key = entry.path || entry.url;
     if (!glbCache.has(key)) {
       glbCache.set(key, (async () => {
@@ -358,7 +489,6 @@
     return pts;
   }
 
-  // Transform world-space strokes into base's yawQ-local space so strokes & base.pca share the exact same frame!
   function sampleStrokePointsLocal(strokes, yawQ, drawCenterLocal, maxTotal = 160) {
     if (!Array.isArray(strokes) || !strokes.length) return [];
     const all = [];
@@ -499,7 +629,6 @@
               const candRot = new THREE.Matrix4().multiplyMatrices(tgtM, mMt);
 
               const modelUpWorld = UP.clone().applyMatrix4(candRot);
-              // Hard upright guard: never flip characters/upright models upside-down / head-down!
               if (mustStayUpright && modelUpWorld.y < -0.10) continue;
 
               for (let k = 0; k < modSub.length; k++) tmpRotPts[k].copy(modSub[k]).applyMatrix4(candRot);
@@ -552,7 +681,6 @@
                 bendScore = modPCA.bend.dir.clone().applyMatrix4(candRot).normalize().dot(drawBendDir) * 3.4;
               }
 
-              // In yawQ-local space, +Z faces the viewer/camera! Prefer +Z front facing user when upright
               const modFront = new V3(0, 0, 1).applyMatrix4(candRot).setY(0);
               const frontScore = modFront.lengthSq() > 1e-5 ? modFront.normalize().z * 0.45 : 0;
 
@@ -645,7 +773,7 @@
   }
 
   APP.generatingBrush = {
-    collectGLBs, getCatalogSummary, findGLB, loadGLB, cloneGLBScene, hasRig,
+    collectGLBs, getCatalogSummary, findGLB, loadGLB, cloneGLBScene, hasRig, ensureCompressedGLBDecoders,
     computeTightMeshBounds, computeMeshPCA, conformAndFitToDrawing, manifestFromDrawing,
     getCount: () => glbEntries.length, getEntries: () => glbEntries
   };
@@ -655,6 +783,7 @@
     try { unsubAssets && unsubAssets(); } catch (_) {}
     glbCache.clear();
     createdBlobUrls.forEach((u) => { try { URL.revokeObjectURL(u); } catch (_) {} });
+    try { ktx2LoaderInstance?.dispose?.(); } catch (_) {}
     APP.generatingBrush = null;
   };
 })();
