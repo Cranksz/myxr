@@ -23,7 +23,294 @@
   const clamp = (x, a, b) => Math.max(a, Math.min(b, x));
 
   // ------------------------------------------------------------------
-  // 1. VIGGLE @viggle/splat-engine-three LOADER (Single THREE Instance)
+  // 1. NATIVE .vsplat (VIGGCHAR) LOADER + GAUSSIAN SPLAT RENDERER
+  //    No CDN / no import-map needed. Uses APP.THREE directly.
+  //
+  //    File layout (all little-endian):
+  //      0   char[8]  "VIGGCHAR"
+  //      8   u32      version
+  //      12  u32      total file size
+  //      16  u32      JSON header length (H)
+  //      20  JSON     { numSplats, blocks:{ name:{offset,length,dtype,components,count,min,max} } }
+  //      20+H         binary blocks. EVERY block is PLANAR (all X, then all Y, then all Z ...)
+  //        position  u16x3  -> min + q/65535*(max-min)       (metres, +Y up, character faces +X)
+  //        scale     u8x3   -> exp(min + q/255*(max-min))
+  //        rotation  u8x3   -> quaternion xyz = q/255*2-1, w = sqrt(1-|xyz|^2)
+  //        color     u8x3   -> sRGB 0..255
+  //        opacity   u8     -> sigmoid(min + q/255*(max-min))
+  //        boneIndex/boneWeight/joints -> skeleton data (not needed for rest-pose display)
+  // ------------------------------------------------------------------
+  const VSPLAT_TW = 2048; // data-texture width in texels (4 texels / splat)
+
+  function parseVsplatBuffer(buf) {
+    const u8 = new Uint8Array(buf);
+    let magic = '';
+    for (let i = 0; i < 8 && i < u8.length; i++) magic += String.fromCharCode(u8[i]);
+    if (magic !== 'VIGGCHAR') throw new Error('not a VIGGCHAR file');
+    const dv = new DataView(buf);
+    const hdrLen = dv.getUint32(16, true);
+    const header = JSON.parse(new TextDecoder().decode(u8.subarray(20, 20 + hdrLen)));
+    const base = 20 + hdrLen;
+    const N = header.numSplats | 0;
+    const B = header.blocks;
+    if (!N || !B || !B.position) throw new Error('bad .vsplat header');
+
+    // slice() copies -> guarantees typed-array alignment whatever the header length is
+    const plane = (name, Ctor) => {
+      const b = B[name];
+      if (!b) return null;
+      return new Ctor(buf.slice(base + b.offset, base + b.offset + b.length));
+    };
+
+    const pq = plane('position', Uint16Array);
+    const sq = plane('scale', Uint8Array);
+    const rq = plane('rotation', Uint8Array);
+    const cq = plane('color', Uint8Array);
+    const oq = plane('opacity', Uint8Array);
+    const pmn = B.position.min, pmx = B.position.max;
+    const smn = B.scale.min, smx = B.scale.max;
+    const omn = B.opacity.min[0], omx = B.opacity.max[0];
+
+    const srgb2lin = (c) => (c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4));
+    const lut = new Float32Array(256);
+    for (let i = 0; i < 256; i++) lut[i] = srgb2lin(i / 255);
+
+    // keep only splats that actually contribute
+    const keep = [];
+    const alpha = new Float32Array(N);
+    for (let i = 0; i < N; i++) {
+      const logit = omn + (oq[i] / 255) * (omx - omn);
+      const a = 1 / (1 + Math.exp(-logit));
+      alpha[i] = a;
+      if (a >= 0.012) keep.push(i);
+    }
+    const n = keep.length;
+
+    const texH = Math.ceil((n * 4) / VSPLAT_TW);
+    const data = new Float32Array(VSPLAT_TW * texH * 4);
+    const pos = new Float32Array(n * 3);
+    const bmin = [Infinity, Infinity, Infinity], bmax = [-Infinity, -Infinity, -Infinity];
+
+    for (let k = 0; k < n; k++) {
+      const i = keep[k];
+      const x = pmn[0] + (pq[i] / 65535) * (pmx[0] - pmn[0]);
+      const y = pmn[1] + (pq[N + i] / 65535) * (pmx[1] - pmn[1]);
+      const z = pmn[2] + (pq[2 * N + i] / 65535) * (pmx[2] - pmn[2]);
+      pos[k * 3] = x; pos[k * 3 + 1] = y; pos[k * 3 + 2] = z;
+      if (x < bmin[0]) bmin[0] = x; if (x > bmax[0]) bmax[0] = x;
+      if (y < bmin[1]) bmin[1] = y; if (y > bmax[1]) bmax[1] = y;
+      if (z < bmin[2]) bmin[2] = z; if (z > bmax[2]) bmax[2] = z;
+
+      const sx = Math.exp(smn[0] + (sq[i] / 255) * (smx[0] - smn[0]));
+      const sy = Math.exp(smn[1] + (sq[N + i] / 255) * (smx[1] - smn[1]));
+      const sz = Math.exp(smn[2] + (sq[2 * N + i] / 255) * (smx[2] - smn[2]));
+
+      let qx = (rq[i] / 255) * 2 - 1, qy = (rq[N + i] / 255) * 2 - 1, qz = (rq[2 * N + i] / 255) * 2 - 1;
+      let qw = Math.sqrt(Math.max(0, 1 - (qx * qx + qy * qy + qz * qz)));
+      const ql = Math.hypot(qx, qy, qz, qw) || 1;
+      qx /= ql; qy /= ql; qz /= ql; qw /= ql;
+
+      const o = k * 16;
+      data[o] = x;  data[o + 1] = y;  data[o + 2] = z;  data[o + 3] = alpha[i];
+      data[o + 4] = sx; data[o + 5] = sy; data[o + 6] = sz; data[o + 7] = 0;
+      data[o + 8] = qx; data[o + 9] = qy; data[o + 10] = qz; data[o + 11] = qw;
+      data[o + 12] = lut[cq[i]]; data[o + 13] = lut[cq[N + i]]; data[o + 14] = lut[cq[2 * N + i]]; data[o + 15] = 1;
+    }
+    return { n, total: N, pos, data, texH, bmin, bmax, header };
+  }
+
+  // Back-to-front counting sort (ascending view-space z => farthest first)
+  function sortSplatIndices(pos, n, zx, zy, zz, out, depth, keys, counts) {
+    let mn = Infinity, mx = -Infinity;
+    for (let i = 0; i < n; i++) {
+      const d = pos[i * 3] * zx + pos[i * 3 + 1] * zy + pos[i * 3 + 2] * zz;
+      depth[i] = d;
+      if (d < mn) mn = d;
+      if (d > mx) mx = d;
+    }
+    const sc = 65535 / (mx - mn || 1);
+    counts.fill(0);
+    for (let i = 0; i < n; i++) {
+      const k = ((depth[i] - mn) * sc) | 0;
+      keys[i] = k;
+      counts[k]++;
+    }
+    let acc = 0;
+    for (let k = 0; k < 65536; k++) { const c = counts[k]; counts[k] = acc; acc += c; }
+    for (let i = 0; i < n; i++) out[counts[keys[i]]++] = i;
+  }
+
+  const VSPLAT_VERT = [
+    'uniform sampler2D uData;',
+    'uniform vec2 uViewport;',
+    'uniform float uSplatScale;',
+    'attribute float aIdx;',
+    'varying vec4 vColor;',
+    'varying vec2 vPos;',
+    'const int TW = ' + VSPLAT_TW + ';',
+    'mat3 quatToMat(vec4 q){',
+    '  float x=q.x, y=q.y, z=q.z, w=q.w;',
+    '  return mat3(',
+    '    1.0-2.0*(y*y+z*z), 2.0*(x*y+w*z),     2.0*(x*z-w*y),',
+    '    2.0*(x*y-w*z),     1.0-2.0*(x*x+z*z), 2.0*(y*z+w*x),',
+    '    2.0*(x*z+w*y),     2.0*(y*z-w*x),     1.0-2.0*(x*x+y*y));',
+    '}',
+    'void main(){',
+    '  int i = int(aIdx + 0.5);',
+    '  int b = i * 4;',
+    '  int row = b / TW;',
+    '  int col = b - row * TW;',
+    '  vec4 t0 = texelFetch(uData, ivec2(col,     row), 0);',
+    '  vec4 t1 = texelFetch(uData, ivec2(col + 1, row), 0);',
+    '  vec4 t2 = texelFetch(uData, ivec2(col + 2, row), 0);',
+    '  vec4 t3 = texelFetch(uData, ivec2(col + 3, row), 0);',
+    '  vec3 center = t0.xyz; float opacity = t0.w;',
+    '  vec3 sc = t1.xyz * uSplatScale;',
+    '  vec4 cam = modelViewMatrix * vec4(center, 1.0);',
+    '  vec4 clip = projectionMatrix * cam;',
+    '  float cw = clip.w;',
+    '  if (cam.z > -0.03 || abs(clip.x) > cw * 1.4 || abs(clip.y) > cw * 1.4) {',
+    '    gl_Position = vec4(0.0, 0.0, 2.0, 1.0); vColor = vec4(0.0); vPos = vec2(0.0); return;',
+    '  }',
+    '  vec2 focal = vec2(projectionMatrix[0][0] * uViewport.x * 0.5, projectionMatrix[1][1] * uViewport.y * 0.5);',
+    '  mat3 R = quatToMat(t2);',
+    '  mat3 M = R * mat3(sc.x, 0.0, 0.0, 0.0, sc.y, 0.0, 0.0, 0.0, sc.z);',
+    '  mat3 Sigma = M * transpose(M);',
+    '  mat3 W = mat3(modelViewMatrix);',
+    '  float Z = cam.z;',
+    '  mat3 J = mat3(-focal.x / Z, 0.0, 0.0,',
+    '                0.0, -focal.y / Z, 0.0,',
+    '                focal.x * cam.x / (Z * Z), focal.y * cam.y / (Z * Z), 0.0);',
+    '  mat3 T = J * W;',
+    '  mat3 C = T * Sigma * transpose(T);',
+    '  float a = C[0][0] + 0.3;',
+    '  float bb = C[0][1];',
+    '  float c = C[1][1] + 0.3;',
+    '  float mid = 0.5 * (a + c);',
+    '  float rad = length(vec2(0.5 * (a - c), bb));',
+    '  float l1 = mid + rad;',
+    '  float l2 = max(mid - rad, 0.01);',
+    '  vec2 ev = vec2(bb, l1 - a);',
+    '  float el = length(ev);',
+    '  ev = el < 1e-7 ? vec2(1.0, 0.0) : ev / el;',
+    '  float s1 = min(sqrt(l1), 180.0);',
+    '  float s2 = min(sqrt(l2), 180.0);',
+    '  vPos = position.xy * 3.0;',
+    '  vec2 offPx = vPos.x * s1 * ev + vPos.y * s2 * vec2(ev.y, -ev.x);',
+    '  vec2 ndc = clip.xy / cw + offPx * 2.0 / uViewport;',
+    '  gl_Position = vec4(ndc, clip.z / cw, 1.0);',
+    '  vColor = vec4(t3.rgb, opacity);',
+    '}'
+  ].join('\n');
+
+  const VSPLAT_FRAG = [
+    'varying vec4 vColor;',
+    'varying vec2 vPos;',
+    'void main(){',
+    '  float r2 = dot(vPos, vPos);',
+    '  if (r2 > 9.0) discard;',
+    '  float a = vColor.a * exp(-0.5 * r2);',
+    '  if (a < 0.004) discard;',
+    '  gl_FragColor = vec4(vColor.rgb, a);',
+    '  #include <colorspace_fragment>',
+    '}'
+  ].join('\n');
+
+  function buildVsplatObject(parsed, opts = {}) {
+    const { n, pos, data, texH } = parsed;
+
+    const tex = new THREE.DataTexture(data, VSPLAT_TW, texH, THREE.RGBAFormat, THREE.FloatType);
+    tex.minFilter = THREE.NearestFilter;
+    tex.magFilter = THREE.NearestFilter;
+    tex.generateMipmaps = false;
+    tex.needsUpdate = true;
+
+    const geo = new THREE.InstancedBufferGeometry();
+    geo.setAttribute('position', new THREE.BufferAttribute(new Float32Array([-1, -1, 0, 1, -1, 0, 1, 1, 0, -1, 1, 0]), 3));
+    geo.setIndex([0, 1, 2, 0, 2, 3]);
+    const idxArr = new Float32Array(n);
+    for (let i = 0; i < n; i++) idxArr[i] = i;
+    const idxAttr = new THREE.InstancedBufferAttribute(idxArr, 1);
+    idxAttr.setUsage(THREE.DynamicDrawUsage);
+    geo.setAttribute('aIdx', idxAttr);
+    geo.instanceCount = n;
+
+    const mat = new THREE.ShaderMaterial({
+      uniforms: {
+        uData: { value: tex },
+        uViewport: { value: new THREE.Vector2(1024, 1024) },
+        uSplatScale: { value: 1.0 }
+      },
+      vertexShader: VSPLAT_VERT,
+      fragmentShader: VSPLAT_FRAG,
+      transparent: true,
+      depthWrite: false,
+      depthTest: true,
+      side: THREE.DoubleSide
+    });
+
+    const mesh = new THREE.Mesh(geo, mat);
+    mesh.frustumCulled = false;
+    mesh.name = 'vsplat_gaussians';
+
+    // sort state
+    const sortOut = new Uint32Array(n), depth = new Float32Array(n), keys = new Uint32Array(n), counts = new Uint32Array(65536);
+    const last = [1e9, 1e9, 1e9, 1e9]; // forces a sort on the very first draw
+    let lastSortT = 0;
+    const mv = new THREE.Matrix4();
+    const tmp2 = new THREE.Vector2();
+
+    mesh.onBeforeRender = function (renderer, scene, camera) {
+      // viewport in real pixels (per-eye in XR, render-target size in portals, canvas otherwise)
+      let vw, vh;
+      if (renderer.xr && renderer.xr.enabled && renderer.xr.isPresenting && camera.viewport) {
+        vw = camera.viewport.z; vh = camera.viewport.w;
+      } else {
+        const rt = renderer.getRenderTarget();
+        if (rt) { vw = rt.width; vh = rt.height; }
+        else { renderer.getDrawingBufferSize(tmp2); vw = tmp2.x; vh = tmp2.y; }
+      }
+      mat.uniforms.uViewport.value.set(vw || 1024, vh || 1024);
+
+      mv.multiplyMatrices(camera.matrixWorldInverse, mesh.matrixWorld);
+      const e = mv.elements;
+      const now = performance.now();
+      const changed = Math.abs(e[2] - last[0]) > 4e-4 || Math.abs(e[6] - last[1]) > 4e-4 ||
+                      Math.abs(e[10] - last[2]) > 4e-4 || Math.abs(e[14] - last[3]) > 0.03;
+      if (changed && (now - lastSortT > 24 || lastSortT === 0)) {
+        sortSplatIndices(pos, n, e[2], e[6], e[10], sortOut, depth, keys, counts);
+        const a = idxAttr.array;
+        for (let i = 0; i < n; i++) a[i] = sortOut[i];
+        idxAttr.needsUpdate = true;
+        last[0] = e[2]; last[1] = e[6]; last[2] = e[10]; last[3] = e[14];
+        lastSortT = now;
+      }
+    };
+
+    // The file's character faces +X. Rotate so the character faces +Z (Object3D.lookAt convention).
+    mesh.rotation.y = -Math.PI / 2;
+
+    const root = new THREE.Group();
+    root.name = 'vsplat_character';
+    root.add(mesh);
+    root.userData.isVsplat = true;
+    root.userData.heightM = parsed.bmax[1] - parsed.bmin[1];
+    root.userData.splatCount = n;
+    let t = 0;
+    root.update = function (dt) {
+      t += dt || 0.016;
+      if (opts.idleSway) mesh.rotation.y = -Math.PI / 2 + Math.sin(t * 0.7) * 0.28;
+    };
+    root.dispose = function () {
+      try { geo.dispose(); } catch (_) {}
+      try { mat.dispose(); } catch (_) {}
+      try { tex.dispose(); } catch (_) {}
+    };
+    return root;
+  }
+
+  // ------------------------------------------------------------------
+  // 1b. OPTIONAL: @viggle/splat-engine-three (only used for .spz/.ply/.sog etc.)
   // ------------------------------------------------------------------
   let splatLibPromise = null;
   async function getViggleSplatLib() {
@@ -37,15 +324,12 @@
       for (const url of cdns) {
         try {
           const mod = await import(url);
-          if (mod && (mod.VSplatLoader || mod.SplatPLYLoader || mod.SplatSPZLoader)) {
-            return mod;
-          }
-        } catch (e) {
-          lastErr = e;
-        }
+          if (mod && (mod.VSplatLoader || mod.SplatPLYLoader || mod.SplatSPZLoader)) return mod;
+        } catch (e) { lastErr = e; }
       }
       throw new Error('Could not load @viggle/splat-engine-three: ' + (lastErr?.message || lastErr));
     })();
+    splatLibPromise.catch(() => { splatLibPromise = null; });
     return splatLibPromise;
   }
 
@@ -80,46 +364,63 @@
     });
   }
 
-  async function loadSplatAssetFromUrl(url, isScene = false) {
+  // Loads ANY splat asset. Detects the format from the file's first bytes (not the extension),
+  // so blob: URLs and renamed files work too.
+  async function loadSplatAssetFromUrl(url, isScene = false, opts = {}) {
+    const candidates = [url, ...(ALT_URLS.get(url) || [])];
+    let buf = null; const tried = [];
+    for (const c of candidates) {
+      const cu = typeof c === 'string' ? c : c.url;
+      try {
+        const r = await fetch(cu, { cache: 'no-store', headers: (typeof c === 'string') ? undefined : c.headers });
+        if (!r.ok) { tried.push(`${cu} -> HTTP ${r.status}`); continue; }
+        const ab = await r.arrayBuffer();
+        const h8 = new Uint8Array(ab, 0, Math.min(8, ab.byteLength));
+        if (h8[0] === 0x3c) { tried.push(`${cu} -> got an HTML page, not a splat`); continue; } // '<' = 404 page / SPA fallback
+        buf = ab; break;
+      } catch (e) { tried.push(`${cu} -> ${e?.message || e}`); }
+    }
+    if (!buf) {
+      console.warn('[inst1] could not download splat. Tried:\n' + tried.join('\n'));
+      throw new Error('download failed (' + (tried[0] || url) + ')');
+    }
+    const head = new Uint8Array(buf, 0, Math.min(8, buf.byteLength));
+    let magic = '';
+    for (let i = 0; i < head.length; i++) magic += String.fromCharCode(head[i]);
+
+    if (magic === 'VIGGCHAR') {
+      const parsed = parseVsplatBuffer(buf);
+      const obj = buildVsplatObject(parsed, opts);
+      markSkipRealism(obj);
+      console.log('[inst1] .vsplat loaded:', parsed.n, '/', parsed.total, 'splats, height', obj.userData.heightM.toFixed(2), 'm');
+      return { obj, kind: 'vsplat', isCharacter: true };
+    }
+
+    // Anything else -> Viggle library (needs CDN + import map)
     const lib = await getViggleSplatLib();
     const low = String(url || '').split('?')[0].toLowerCase();
-
-    if (low.endsWith('.vsplat')) {
-      if (!lib.VSplatLoader) throw new Error('VSplatLoader missing in @viggle/splat-engine-three');
-      const character = await new lib.VSplatLoader().loadAsync(url);
-      markSkipRealism(character);
-      return { obj: character, kind: 'vsplat', isCharacter: true };
-    }
-    if (low.endsWith('.spz')) {
-      if (lib.SplatSPZLoader) {
-        const mesh = await new lib.SplatSPZLoader().loadAsync(url);
+    const blobUrl = URL.createObjectURL(new Blob([buf]));
+    try {
+      if (low.endsWith('.spz') && lib.SplatSPZLoader) {
+        const mesh = await new lib.SplatSPZLoader().loadAsync(blobUrl);
         if (isScene) mesh.renderOrder = -1;
         markSkipRealism(mesh);
         return { obj: mesh, kind: 'spz', isCharacter: false };
       }
-    }
-    if (low.endsWith('.sog') || low.endsWith('meta.json')) {
-      if (lib.SplatSOGLoader) {
-        const mesh = await new lib.SplatSOGLoader().loadAsync(url);
+      if ((low.endsWith('.sog') || low.endsWith('meta.json')) && lib.SplatSOGLoader) {
+        const mesh = await new lib.SplatSOGLoader().loadAsync(blobUrl);
         if (isScene) mesh.renderOrder = -1;
         markSkipRealism(mesh);
         return { obj: mesh, kind: 'sog', isCharacter: false };
       }
-    }
-    if (low.endsWith('.ply') || low.endsWith('.splat') || low.endsWith('.ksplat')) {
       if (lib.SplatPLYLoader) {
-        const mesh = await new lib.SplatPLYLoader().loadAsync(url);
+        const mesh = await new lib.SplatPLYLoader().loadAsync(blobUrl);
         if (isScene) mesh.renderOrder = -1;
         markSkipRealism(mesh);
         return { obj: mesh, kind: 'ply', isCharacter: false };
       }
-    }
-
-    // Fallback: try VSplatLoader first, then SplatSPZLoader
-    if (lib.VSplatLoader) {
-      const ch = await new lib.VSplatLoader().loadAsync(url);
-      markSkipRealism(ch);
-      return { obj: ch, kind: 'vsplat', isCharacter: true };
+    } finally {
+      setTimeout(() => URL.revokeObjectURL(blobUrl), 4000);
     }
     throw new Error('Unsupported splat file: ' + url);
   }
@@ -145,6 +446,28 @@
     }
   }
 
+  const KNOWN_SPLAT_FILES = {
+    'assets/splat/models': ['Young_Girl_high.vsplat', 'Bedroom_Interior_high.vsplat'],
+    'assets/splat/scenes': ['Young_Girl_high.vsplat', 'Bedroom_Interior_high.vsplat']
+  };
+  // Alternate download locations per asset (page-relative URL fails when the app is not served from the repo)
+  const ALT_URLS = new Map(); // relUrl -> [urls / {url, headers}]
+  function repoAlts(folder, name) {
+    const r = APP.repo;
+    if (!r?.owner || !r?.name) return [];
+    const br = r.branch || 'main';
+    const enc = encodeURIComponent(name);
+    const alts = [`https://raw.githubusercontent.com/${r.owner}/${r.name}/${br}/${folder}/${enc}`];
+    if (r.pat) {
+      alts.unshift({
+        url: `https://api.github.com/repos/${r.owner}/${r.name}/contents/${folder}/${enc}?ref=${encodeURIComponent(br)}`,
+        headers: { Authorization: `Bearer ${r.pat}`, Accept: 'application/vnd.github.raw' }
+      });
+    }
+    return alts;
+  }
+  const localSplats = []; // files picked from the device with the HUD "Import" button
+
   async function listFolderFiles(relFolder, extRegex) {
     const found = [];
     const cleanFolder = relFolder.replace(/^\/+|\/+$/g, '');
@@ -161,14 +484,20 @@
           if (Array.isArray(items)) {
             for (const it of items) {
               if (it?.type === 'file' && extRegex.test(it.name)) {
+                const relUrl = `./${cleanFolder}/${encodeURIComponent(it.name)}`;
+                const alts = repoAlts(cleanFolder, it.name);
+                if (it.download_url && !APP.repo.pat) alts.unshift(it.download_url);
+                ALT_URLS.set(relUrl, alts);
                 found.push({
                   name: it.name,
                   cleanName: it.name.replace(/\.[^.]+$/, '').toLowerCase().trim(),
-                  url: `./${cleanFolder}/${encodeURIComponent(it.name)}`
+                  url: relUrl
                 });
               }
             }
           }
+        } else {
+          console.warn('[inst1] GitHub listing failed for', cleanFolder, 'HTTP', res.status);
         }
       } catch (_) {}
     }
@@ -219,6 +548,23 @@
       } catch (_) {}
     }
 
+    // 4. Last resort: probe well-known file names directly (static hosts without directory listing)
+    if (!found.length && KNOWN_SPLAT_FILES[cleanFolder]) {
+      for (const nm of KNOWN_SPLAT_FILES[cleanFolder]) {
+        const url = `./${cleanFolder}/${encodeURIComponent(nm)}`;
+        const alts = repoAlts(cleanFolder, nm);
+        let ok = false;
+        try { ok = (await fetch(url, { method: 'HEAD' })).ok; } catch (_) {}
+        if (!ok) {
+          try { const r = await fetch(url, { headers: { Range: 'bytes=0-7' } }); ok = r.ok || r.status === 206; } catch (_) {}
+        }
+        // not reachable relative to the page? accept it anyway if a repo is configured; the loader will try the repo URLs
+        if (!ok && alts.length) ok = true;
+        if (ok) ALT_URLS.set(url, alts);
+        if (ok) found.push({ name: nm, cleanName: nm.replace(/\.[^.]+$/, '').toLowerCase().trim(), url });
+      }
+    }
+
     return found;
   }
 
@@ -265,6 +611,7 @@
         addUniqueItem(catalog.img360, { name: rec.name, cleanName: rec.cleanName, url: rec.url, type: '360' });
       }
     }
+    localSplats.forEach((x) => addUniqueItem(catalog.splatModels, { ...x, type: 'splat_model' }));
     if (APP.importedSplats) {
       for (const rec of APP.importedSplats.values()) {
         addUniqueItem(catalog.splatModels, { name: rec.name, cleanName: rec.cleanName, url: rec.url, type: 'splat_model' });
@@ -276,10 +623,17 @@
   }
 
   function getAllPortalOptions() {
-    return [
+    const out = [
       ...catalog.img360.map((x) => ({ ...x, label: `360° · ${x.name}` })),
-      ...catalog.splatScenes.map((x) => ({ ...x, label: `Splat · ${x.name}` }))
+      ...catalog.splatScenes.map((x) => ({ ...x, type: 'splat_scene', label: `Splat · ${x.name}` }))
     ];
+    // .vsplat files are characters: allow them inside portals even if they live in assets/splat/models
+    for (const m of catalog.splatModels) {
+      if (!out.some((o) => o.type === 'splat_scene' && o.cleanName === m.cleanName)) {
+        out.push({ ...m, type: 'splat_scene', label: `Splat · ${m.name}` });
+      }
+    }
+    return out;
   }
 
   function pickMatchingItem(list, query) {
@@ -517,6 +871,26 @@
     return { grp, animObj: knot };
   }
 
+  // Soft studio floor + glow for characters shown inside a portal (a .vsplat has no room around it)
+  function createCharacterStage() {
+    const g = new THREE.Group();
+    const grid = new THREE.GridHelper(14, 28, 0x00f0b4, 0x164e63);
+    grid.material.transparent = true; grid.material.opacity = 0.55;
+    g.add(grid);
+    const cv = document.createElement('canvas'); cv.width = cv.height = 128;
+    const c = cv.getContext('2d');
+    const gr = c.createRadialGradient(64, 64, 4, 64, 64, 62);
+    gr.addColorStop(0, 'rgba(0,240,180,0.55)'); gr.addColorStop(0.5, 'rgba(56,189,248,0.18)'); gr.addColorStop(1, 'rgba(0,0,0,0)');
+    c.fillStyle = gr; c.fillRect(0, 0, 128, 128);
+    const glow = new THREE.Mesh(
+      new THREE.PlaneGeometry(2.4, 2.4),
+      new THREE.MeshBasicMaterial({ map: new THREE.CanvasTexture(cv), transparent: true, depthWrite: false, blending: THREE.AdditiveBlending })
+    );
+    glow.rotation.x = -Math.PI / 2; glow.position.y = 0.01;
+    g.add(glow);
+    return g;
+  }
+
   async function spawnPortalAt(worldPos, yawForwardVec, sourceQuery = null) {
     if (S.busy) return null;
     S.busy = true;
@@ -577,16 +951,23 @@
         portalScene.add(skySphere);
       } else if (item && item.type === 'splat_scene') {
         try {
-          const loaded = await loadSplatAssetFromUrl(item.url, true);
+          const loaded = await loadSplatAssetFromUrl(item.url, true, { idleSway: true });
           splatObj = loaded.obj;
-          // Place splat scene just behind the portal doorway so it never protrudes in front of portalCam
           const intoPortal = new V3(0, 0, -1).applyQuaternion(portalGroup.quaternion).normalize();
           const sceneAnchor = new THREE.Group();
-          sceneAnchor.position.copy(worldPos).addScaledVector(intoPortal, 1.9);
-          sceneAnchor.position.y = worldPos.y - RY; // align floor of splat scene to portal bottom
+          // Characters stand ~1.4 m behind the doorway, feet on the doorway's bottom edge, facing the viewer
+          const depthBehind = loaded.isCharacter ? 1.4 : 1.9;
+          sceneAnchor.position.copy(worldPos).addScaledVector(intoPortal, depthBehind);
+          sceneAnchor.position.y = worldPos.y - RY;
           sceneAnchor.quaternion.copy(portalGroup.quaternion);
           sceneAnchor.add(splatObj);
           portalScene.add(sceneAnchor);
+          if (loaded.isCharacter) {
+            const stage = createCharacterStage();
+            stage.position.copy(sceneAnchor.position);
+            stage.quaternion.copy(portalGroup.quaternion);
+            portalScene.add(stage);
+          }
         } catch (err) {
           console.warn('[inst1] Portal splat scene load failed, using fallback:', err);
           toast('Splat portal load warning: ' + (err?.message || err), 3000);
@@ -819,8 +1200,18 @@
       grp.add(loaded.obj);
 
       const hp = headPos();
-      const fy = getFloorYAt(hp.x, hp.z);
-      grp.position.set(hp.x, fy, hp.z);
+      if (loaded.isCharacter) {
+        // A .vsplat is a character, not a room: stand it 1.6 m in front of the user, facing them
+        // (placing it AT the head would put the camera inside the body and show nothing)
+        const wf = headFwdFlat();
+        const wp = hp.clone().addScaledVector(wf, 1.6);
+        wp.y = getFloorYAt(wp.x, wp.z);
+        grp.position.copy(wp);
+        grp.lookAt(hp.x, wp.y, hp.z);
+      } else {
+        const fy = getFloorYAt(hp.x, hp.z);
+        grp.position.set(hp.x, fy, hp.z);
+      }
       markSkipRealism(grp);
       APP.scene.add(grp);
 
@@ -1121,6 +1512,8 @@
     '    <select id="i1-model-sel" style="flex:1;font-size:11px;padding:4px 6px;border-radius:8px;background:#09131d;color:#e0f2fe;border:1px solid #26465c;"></select>',
     '    <button id="i1-model-btn" style="padding:5px 9px;border-radius:8px;border:1px solid #00f0b4;background:rgba(0,240,180,0.18);color:#a7f3d0;cursor:pointer;font-weight:700;font-size:11px;">Spawn</button>',
     '  </div>',
+    '  <button id="i1-import-btn" style="margin-top:7px;width:100%;padding:6px;border-radius:9px;border:1px dashed #38bdf8;background:rgba(56,189,248,0.10);color:#bae6fd;cursor:pointer;font-weight:700;font-size:11px;">📂 Import .vsplat from device</button>',
+    '  <input id="i1-import-file" type="file" multiple accept=".vsplat,.spz,.ply,.splat,.ksplat,.sog" style="display:none">',
     '  <div id="i1-status" style="margin-top:6px;font-size:10.5px;color:#7dd3fc;">Ready</div>',
     '</div>'
   ].join('');
@@ -1155,6 +1548,23 @@
     loadSplatWorldScene(item ? item.cleanName : null);
   };
   hud.querySelector('#i1-scene-clr').onclick = () => clearSplatWorld();
+  const elImportFile = hud.querySelector('#i1-import-file');
+  hud.querySelector('#i1-import-btn').onclick = () => elImportFile.click();
+  elImportFile.onchange = async (e) => {
+    const files = Array.from(e.target.files || []);
+    for (const f of files) {
+      const url = URL.createObjectURL(f);
+      const nm = f.name;
+      localSplats.push({ name: nm, cleanName: nm.replace(/\.[^.]+$/, '').toLowerCase().trim(), url });
+    }
+    e.target.value = '';
+    await scanAllAssets();
+    if (files.length) {
+      S.selectedModelIdx = Math.max(0, catalog.splatModels.length - 1);
+      refreshHUD();
+      toast(`Imported ${files.length} splat file(s) — press Spawn`, 2400);
+    }
+  };
   hud.querySelector('#i1-model-btn').onclick = () => {
     const item = catalog.splatModels[S.selectedModelIdx];
     spawnVsplatModel(item ? item.cleanName : null);
