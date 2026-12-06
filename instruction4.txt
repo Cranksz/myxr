@@ -1,13 +1,16 @@
+
+
 # ======================================================================
-# instruction4.txt — AI-First 3D Spatial Sculpt-to-Realistic-Mesh v15.1
+# instruction4.txt — AI-First 3D Spatial Sculpt-to-Realistic-Mesh v15.2
 #   - Zero object-to-object pushing (exact placement preserved)
 #   - True Invisible-Bone Rig Posing when Rig: ON (Desktop + VR)
-#   - Fine-Line Brush, Working Erase, Morph VFX, Two-Trigger Scene Scale
+#   - Fine-Line Brush, Working Erase, Morph VFX
+#   - Two-Trigger Block Scene Scale+Rotate OR Grabbed Single-Model Scale+Rotate
 # ======================================================================
 
 @ability: sculpt_manifest_core
 @autorun
-@desc: Core 3D spatial drawing & brush hub with zero object-pushing, interactive invisible-bone rig posing, fine-line brush, Erase Brush, VFX, and Two-Trigger scaling.
+@desc: Core 3D spatial drawing & brush hub with zero object-pushing, interactive invisible-bone rig posing, fine-line brush, Erase Brush, VFX, and Two-Trigger scaling & rotation.
 @match: sculpt manifest | spatial drawing | draw in the air | 3d drawing
 @code:
 (async function () {
@@ -50,7 +53,9 @@
     sculptOn: false, mode: 'A', brushRadius: 0.010, colorIdx: 0, customColorPicked: false,
     gravityOn: false, micOn: false, glbAnimOn: true, awarenessFillOn: true, aiEraseOn: true,
     texturedOn: initTextured, riggingOn: false,
-    sceneScale: 1.0, scalingActive: false, scalePrevDist: 0, scaleWaitRelease: false,
+    sceneScale: 1.0, scalingActive: false, scalePrevDist: 0, scalePrevVec: null,
+    scalePrevMid: null, scalePrevQuatL: null, scalePrevQuatR: null, scaleTarget: null,
+    scaleWaitRelease: false,
     state: 0, strokes: [], erasePts: [], cur: new Map(), rawGroup: null,
     undo: [], active: null, busy: false, jobId: 0,
     keyG: false, mouse: { down: false, x: 0, y: 0, depth: 0.7 },
@@ -115,7 +120,7 @@
       if (!res.ok) return null;
       const j = await res.json();
       if (j && j.content && j.encoding === 'base64') return decodeURIComponent(escape(atob(j.content.replace(/\n/g, ''))));
-      if (j && j.download_url) { const rawRes = await fetch(j.download_url); if (rawRes.ok) return await res.text(); }
+      if (j && j.download_url) { const rawRes = await fetch(j.download_url); if (rawRes.ok) return await rawRes.text(); }
     } catch (_) {}
     return null;
   }
@@ -450,35 +455,120 @@
     return changed;
   }
 
-  // ------------------------------------------------------------------ Two-Trigger Scene Scaling
+  // ------------------------------------------------------------------ Two-Trigger Scene / Single-Model Scale & Rotate
   function collectScalableRoots() {
-    const out = [], seen = new Set();
-    const add = (r) => { if (r && r.parent && !seen.has(r)) { seen.add(r); out.push(r); } };
+    const rawSet = new Set();
+    const add = (r) => { if (r && r.parent) rawSet.add(r); };
+
     for (const r of S.undo) if (r && !r.cancelled && r.root?.parent) add(r.root);
     for (const e of APP.entities || []) {
-      if (!e || !e.group?.parent || e.isPen) continue;
-      if (e.category === 'sculpted' || String(e.group.name || '').startsWith('sculpt_')) add(e.group);
+      if (!e || !e.group?.parent || e.isPen || e.isUI || e.isPlayer || e.isAvatar) continue;
+      if (e.userData?.noScale || e.group.userData?.noScale) continue;
+      if (e.category === 'sculpted' || e.grabbable || e._origGrabbable || String(e.group.name || '').startsWith('sculpt_')) {
+        add(e.group);
+      }
     }
     if (workFloor && workFloor.visible) add(workFloor);
+
+    // Deduplicate hierarchies: never transform a child separately if an ancestor is already in the block
+    const out = [];
+    for (const r of rawSet) {
+      let hasAnc = false;
+      for (let p = r.parent; p; p = p.parent) {
+        if (rawSet.has(p)) { hasAnc = true; break; }
+      }
+      if (!hasAnc) out.push(r);
+    }
     return out;
   }
 
-  function applySceneScaleStep(ds, pivot) {
+  function findGrabbedSingleEntity() {
+    const grabbed = [], seen = new Set();
+    const add = (e) => { if (e && e.group?.parent && !e.isPen && !seen.has(e)) { seen.add(e); grabbed.push(e); } };
+    if (APP.hands?.left?.heldEntity) add(APP.hands.left.heldEntity);
+    if (APP.hands?.right?.heldEntity) add(APP.hands.right.heldEntity);
+    if (handGrabs.L.ent) add(handGrabs.L.ent);
+    if (handGrabs.R.ent) add(handGrabs.R.ent);
+    for (const e of APP.entities || []) {
+      if (e && (e.isHeld || e.rb?.handGrabbed)) add(e);
+    }
+    return grabbed.length === 1 ? grabbed[0] : null;
+  }
+
+  function twistAroundAxis(prevQ, curQ, axis) {
+    if (!prevQ || !curQ) return 0;
+    const dq = curQ.clone().multiply(prevQ.clone().invert()).normalize();
+    if (dq.w < 0) { dq.x = -dq.x; dq.y = -dq.y; dq.z = -dq.z; dq.w = -dq.w; }
+    const sinHalf = Math.hypot(dq.x, dq.y, dq.z);
+    if (sinHalf < 1e-5) return 0;
+    const angle = 2 * Math.atan2(sinHalf, dq.w);
+    const rotAxis = new V3(dq.x / sinHalf, dq.y / sinHalf, dq.z / sinHalf);
+    return clamp(angle * rotAxis.dot(axis), -0.4, 0.4);
+  }
+
+  function transformRootAroundWorldPivot(r, pivot, dq, ds, dPivot) {
+    if (!r || !r.parent) return;
+    if (r.parent === APP.scene) {
+      r.position.sub(pivot).applyQuaternion(dq).multiplyScalar(ds).add(pivot);
+      if (dPivot) r.position.add(dPivot);
+      r.quaternion.premultiply(dq).normalize();
+      r.scale.multiplyScalar(ds);
+      r.updateMatrixWorld(true);
+    } else {
+      r.parent.updateMatrixWorld(true);
+      const invP = r.parent.matrixWorld.clone().invert();
+      const pScale = new V3().setFromMatrixScale(r.parent.matrixWorld);
+      const pQuat = new THREE.Quaternion();
+      r.parent.getWorldQuaternion(pQuat);
+      const invPQuat = pQuat.clone().invert();
+
+      const localPivot = pivot.clone().applyMatrix4(invP);
+      const localDq = invPQuat.clone().multiply(dq).multiply(pQuat).normalize();
+      r.position.sub(localPivot).applyQuaternion(localDq).multiplyScalar(ds).add(localPivot);
+      if (dPivot) {
+        const localDPivot = dPivot.clone().applyQuaternion(invPQuat);
+        localDPivot.set(localDPivot.x / (pScale.x || 1), localDPivot.y / (pScale.y || 1), localDPivot.z / (pScale.z || 1));
+        r.position.add(localDPivot);
+      }
+      r.quaternion.premultiply(localDq).normalize();
+      r.scale.multiplyScalar(ds);
+      r.updateMatrixWorld(true);
+    }
+  }
+
+  function applyTwoHandTransformStep(ds, dq, pivot, dPivot) {
+    // Mode 1: Single grabbed model only
+    if (S.scaleTarget) {
+      const target = S.scaleTarget;
+      if (!target.group?.parent) return;
+      const r = target.group;
+      const curS = Math.max(Math.abs(r.scale.x), Math.abs(r.scale.y), Math.abs(r.scale.z), 1e-5);
+      const nextS = clamp(curS * ds, 0.04, 15.0);
+      const actualDs = nextS / curS;
+
+      transformRootAroundWorldPivot(r, pivot, dq, actualDs, dPivot);
+      if (target.rb) {
+        target.rb.lastPos.copy(r.position);
+        target.rb.radius *= actualDs;
+        target.rb.sleeping = false;
+      }
+      S.dirty = true;
+      return;
+    }
+
+    // Mode 2: Whole scene as one unified block
     const nextTotal = clamp(S.sceneScale * ds, 0.14, 7.5);
     const actualDs = nextTotal / Math.max(S.sceneScale, 1e-4);
-    if (Math.abs(actualDs - 1.0) < 1e-5) return;
     S.sceneScale = nextTotal;
 
     const roots = collectScalableRoots();
     for (const r of roots) {
-      r.position.sub(pivot).multiplyScalar(actualDs).add(pivot);
-      r.scale.multiplyScalar(actualDs);
-      r.updateMatrixWorld(true);
+      transformRootAroundWorldPivot(r, pivot, dq, actualDs, null);
     }
 
     for (const s of S.strokes) {
       for (let i = 0; i < s.pts.length; i++) {
-        s.pts[i].sub(pivot).multiplyScalar(actualDs).add(pivot);
+        s.pts[i].sub(pivot).applyQuaternion(dq).multiplyScalar(actualDs).add(pivot);
         s.radii[i] = clamp(s.radii[i] * actualDs, 0.0005, 0.25);
       }
       if (s.pts.length >= 2) strokeMesh(s);
@@ -493,12 +583,37 @@
     S.dirty = true;
   }
 
-  function finishSceneScale() {
-    for (const ent of rigidBodies) {
-      if (ent?.group?.parent) initRigidBody(ent, ent.group, ent.rb?.pinnedToParent);
+  function finishTwoHandScale() {
+    if (S.scaleTarget) {
+      const target = S.scaleTarget;
+      if (target._preScaleGrabbable !== undefined) {
+        target.grabbable = target._preScaleGrabbable;
+        delete target._preScaleGrabbable;
+      }
+      if (target.group?.parent) {
+        initRigidBody(target, target.group, target.rb?.pinnedToParent);
+        if (target.rb) { target.rb.vel.set(0, 0, 0); target.rb.angVel.set(0, 0, 0); target.rb.sleeping = false; }
+      }
+      const lbl = target.name || 'Model';
+      const sc = target.group ? target.group.scale.x.toFixed(2) : '1.00';
+      toast(`${lbl} Scale: ${sc}x`, 1400);
+      setStatus(`${lbl} Scale: ${sc}x`, 'ok');
+    } else {
+      for (const ent of rigidBodies) {
+        if (ent?.group?.parent) {
+          initRigidBody(ent, ent.group, ent.rb?.pinnedToParent);
+          if (ent.rb) { ent.rb.vel.set(0, 0, 0); ent.rb.angVel.set(0, 0, 0); ent.rb.sleeping = false; }
+        }
+      }
+      toast(`Scene Scale: ${S.sceneScale.toFixed(2)}x`, 1400);
+      setStatus(`Scene Scale: ${S.sceneScale.toFixed(2)}x`, 'ok');
     }
-    toast(`Scene Scale: ${S.sceneScale.toFixed(2)}x`, 1400);
-    setStatus(`Scene Scale: ${S.sceneScale.toFixed(2)}x`, 'ok');
+
+    S.scaleTarget = null;
+    S.scalePrevVec = null;
+    S.scalePrevMid = null;
+    S.scalePrevQuatL = null;
+    S.scalePrevQuatR = null;
   }
 
   // ------------------------------------------------------------------ Interactive Invisible-Bone Rig Posing (Bones NEVER Visible)
@@ -826,10 +941,14 @@
     const invRoot = root.matrixWorld.clone().invert(), localBox = new THREE.Box3(), subBoxes = [];
     root.traverse((m) => { if (m.isMesh && m.geometry) { m.geometry.computeBoundingBox(); if (m.geometry.boundingBox) { const b = m.geometry.boundingBox.clone().applyMatrix4(invRoot.clone().multiply(m.matrixWorld)); localBox.union(b); if (subBoxes.length < 22) subBoxes.push(b); } } });
     if (localBox.isEmpty()) localBox.set(new V3(-0.1, -0.1, -0.1), new V3(0.1, 0.1, 0.1)); if (!subBoxes.length) subBoxes.push(localBox.clone());
-    const sz = localBox.getSize(new V3()), lx0 = localBox.min.x, lx1 = localBox.max.x, ly0 = localBox.min.y, ly1 = localBox.max.y, lz0 = localBox.min.z, lz1 = localBox.max.z, lcx = (lx0 + lx1) * 0.5, lcy = (ly0 + ly1) * 0.5, lcz = (lz0 + lz1) * 0.5;
+    const wScale = new V3().setFromMatrixScale(root.matrixWorld);
+    const sz = localBox.getSize(new V3()).multiply(wScale);
+    const lx0 = localBox.min.x, lx1 = localBox.max.x, ly0 = localBox.min.y, ly1 = localBox.max.y, lz0 = localBox.min.z, lz1 = localBox.max.z, lcx = (lx0 + lx1) * 0.5, lcy = (ly0 + ly1) * 0.5, lcz = (lz0 + lz1) * 0.5;
     const supportPts = [new V3(lx0, ly0, lz0), new V3(lx1, ly0, lz0), new V3(lx0, ly1, lz0), new V3(lx1, ly1, lz0), new V3(lx0, ly0, lz1), new V3(lx1, ly0, lz1), new V3(lx0, ly1, lz1), new V3(lx1, ly1, lz1), new V3(lcx, ly0, lcz), new V3(lcx, ly1, lcz), new V3(lx0, lcy, lcz), new V3(lx1, lcy, lcz), new V3(lcx, lcy, lz0), new V3(lcx, lcy, lz1)];
+    let initMinY = Infinity;
+    for (let k = 0; k < supportPts.length; k++) { tmpSupportPt.copy(supportPts[k]).applyMatrix4(root.matrixWorld); if (tmpSupportPt.y < initMinY) initMinY = tmpSupportPt.y; }
     const mass = clamp(Math.max(0.001, sz.x * sz.y * sz.z) * 38.0, 0.4, 10.0), radius = Math.max(0.05, sz.length() * 0.44), inertia = Math.max(0.020, mass * radius * radius * 0.55);
-    ent.rb = { localBox, subBoxes, supportPts, radius, mass, invMass: 1 / mass, invInertia: 1 / inertia, vel: new V3(), angVel: new V3(), bounce: 0.28, friction: 0.65, handGrabbed: false, sleeping: false, sleepTimer: 0, pinnedToParent: !!pinnedToParent, prevMinY: root.position.y + ly0, lastPos: root.position.clone(), lastSyncedVel: new V3(), density: /stone|metal|iron|sword|hammer|axe|car|robot/i.test(ent.name || '') ? 1.45 : 0.55 };
+    ent.rb = { localBox, subBoxes, supportPts, radius, mass, invMass: 1 / mass, invInertia: 1 / inertia, vel: new V3(), angVel: new V3(), bounce: 0.28, friction: 0.65, handGrabbed: false, sleeping: false, sleepTimer: 0, pinnedToParent: !!pinnedToParent, prevMinY: Number.isFinite(initMinY) ? initMinY : root.position.y + ly0, lastPos: root.position.clone(), lastSyncedVel: new V3(), density: /stone|metal|iron|sword|hammer|axe|car|robot/i.test(ent.name || '') ? 1.45 : 0.55 };
     if (!rigidBodies.includes(ent)) rigidBodies.push(ent);
   }
   const tmpInvM = new THREE.Matrix4(), tmpLocalPt = new V3(), tmpBoxClamped = new V3(), tmpWorldClamped = new V3();
@@ -1240,6 +1359,7 @@
       S.jobId++; pend.forEach((p) => { try { p.rej(new Error('cleared')); } catch (_) {} }); pend.clear();
       try { endAllStrokes(); } catch (_) {} S.cur.clear(); if (S.active) { S.active.cancelled = true; S.active = null; }
       S.busy = false; S.state = 0; S.keyG = false; S.mouse.down = false; S.paintSessionActive = false; S.erasePts = [];
+      S.scalingActive = false; S.scaleTarget = null; S.scalePrevVec = null; S.scalePrevMid = null; S.scalePrevQuatL = null; S.scalePrevQuatR = null;
       releaseRigPose('L'); releaseRigPose('R'); releaseRigPose('M');
       releaseProceduralHandGrab('L'); releaseProceduralHandGrab('R');
       while (S.undo.length) {
@@ -1405,7 +1525,7 @@
   attachBotIntegration();
   const unsubMods = APP.on?.('modules:loaded', attachBotIntegration);
 
-  // ------------------------------------------------------------------ Hand / Controller Input & Two-Trigger Scene Scale
+  // ------------------------------------------------------------------ Hand / Controller Input & Two-Trigger Scene / Model Scale+Rotate
   function vecOf(o) { if (!o) return null; if (o.isVector3) return o; if (o.position && o.position.isVector3) return o.position; if (o.getWorldPosition) { const v = new V3(); o.getWorldPosition(v); return v; } if (typeof o.x === 'number') return new V3(o.x, o.y, o.z); return null; }
   function readHand(h, side) {
     const flt = S.handFilter[side];
@@ -1455,12 +1575,13 @@
     if (!S.rawGroup || !S.rawGroup.parent) newRawGroup();
     if (!S.rawGroup.visible && !S.busy) S.rawGroup.visible = true;
     const lh = readHand(APP.hands?.left, 'L'), rh = readHand(APP.hands?.right, 'R'), ins = [lh, rh].filter(Boolean);
-    if (!S.sculptOn || S.busy) {
-      if (S.scalingActive) { S.scalingActive = false; finishSceneScale(); }
-      endAllStrokes(); S.cursors.forEach((c) => (c.visible = false)); if (!S.busy) S.state = 0; return;
+
+    if (S.busy) {
+      if (S.scalingActive) { S.scalingActive = false; finishTwoHandScale(); }
+      endAllStrokes(); S.cursors.forEach((c) => (c.visible = false)); return;
     }
 
-    const bothTriggersOn = !!(lh && rh && lh.rawTrig && rh.rawTrig && lh.tip && rh.tip && !uiHoveredSides.has('L') && !uiHoveredSides.has('R'));
+    const bothTriggersOn = !!(APP.xrMode !== 'none' && lh && rh && lh.rawTrig && rh.rawTrig && lh.tip && rh.tip && !uiHoveredSides.has('L') && !uiHoveredSides.has('R'));
     if (bothTriggersOn) {
       for (const [id, st] of Array.from(S.cur.entries())) {
         if (st.pts.length <= 4) {
@@ -1472,28 +1593,88 @@
       }
       S.state = 0; S.scaleWaitRelease = true;
       S.cursors.forEach((c) => (c.visible = false));
+      if (rigPoses.L) releaseRigPose('L');
+      if (rigPoses.R) releaseRigPose('R');
 
-      const dist = lh.tip.distanceTo(rh.tip);
-      const mid = new V3().lerpVectors(lh.tip, rh.tip, 0.5);
+      const curL = lh.tip, curR = rh.tip;
+      const dist = Math.max(0.03, curL.distanceTo(curR));
+      const mid = new V3().lerpVectors(curL, curR, 0.5);
+      const curVec = new V3().subVectors(curR, curL);
+      const qL = lh.h.quat || null, qR = rh.h.quat || null;
+
       if (!S.scalingActive) {
         S.scalingActive = true;
-        S.scalePrevDist = Math.max(0.03, dist);
-        setStatus(`Scaling Scene: ${S.sceneScale.toFixed(2)}x`, 'busy');
+        S.scaleTarget = findGrabbedSingleEntity();
+        if (S.scaleTarget) {
+          if (S.scaleTarget._preScaleGrabbable === undefined) S.scaleTarget._preScaleGrabbable = S.scaleTarget.grabbable;
+          S.scaleTarget.grabbable = false;
+          if (APP.hands?.left?.heldEntity === S.scaleTarget) { try { APP.releaseEntity?.(APP.hands.left); } catch (_) {} }
+          if (APP.hands?.right?.heldEntity === S.scaleTarget) { try { APP.releaseEntity?.(APP.hands.right); } catch (_) {} }
+          if (handGrabs.L.ent === S.scaleTarget) releaseProceduralHandGrab('L');
+          if (handGrabs.R.ent === S.scaleTarget) releaseProceduralHandGrab('R');
+        }
+        S.scalePrevDist = dist;
+        S.scalePrevMid = mid.clone();
+        S.scalePrevVec = curVec.clone();
+        S.scalePrevQuatL = qL ? qL.clone() : null;
+        S.scalePrevQuatR = qR ? qR.clone() : null;
       } else {
+        if (S.scaleTarget) {
+          if (APP.hands?.left?.heldEntity === S.scaleTarget) { try { APP.releaseEntity?.(APP.hands.left); } catch (_) {} }
+          if (APP.hands?.right?.heldEntity === S.scaleTarget) { try { APP.releaseEntity?.(APP.hands.right); } catch (_) {} }
+        }
+
         const ds = clamp(dist / Math.max(0.03, S.scalePrevDist), 0.80, 1.25);
-        S.scalePrevDist = Math.max(0.03, dist);
-        applySceneScaleStep(ds, mid);
-        setStatus(`Scaling Scene: ${S.sceneScale.toFixed(2)}x`, 'busy');
+        const dq = new THREE.Quaternion();
+
+        if (curVec.length() >= 0.03 && S.scalePrevVec && S.scalePrevVec.length() >= 0.03) {
+          const v0 = S.scalePrevVec.clone().normalize();
+          const v1 = curVec.clone().normalize();
+          const dot = clamp(v0.dot(v1), -1, 1);
+          const qVec = new THREE.Quaternion();
+          if (dot > -0.999 && dot < 0.999999) qVec.setFromUnitVectors(v0, v1);
+
+          let twist = 0, twCnt = 0;
+          if (qL && S.scalePrevQuatL) { twist += twistAroundAxis(S.scalePrevQuatL, qL, v1); twCnt++; }
+          if (qR && S.scalePrevQuatR) { twist += twistAroundAxis(S.scalePrevQuatR, qR, v1); twCnt++; }
+          if (twCnt > 0) twist /= twCnt;
+          if (lh.isHand || rh.isHand) twist = Math.abs(twist) < 0.004 ? 0 : twist * 0.65;
+
+          const qTwist = new THREE.Quaternion().setFromAxisAngle(v1, twist);
+          dq.copy(qTwist).multiply(qVec).normalize();
+        }
+
+        const prevMid = S.scalePrevMid || mid;
+        const dPivot = S.scaleTarget ? mid.clone().sub(prevMid) : null;
+        applyTwoHandTransformStep(ds, dq, prevMid, dPivot);
+
+        S.scalePrevDist = dist;
+        S.scalePrevMid = mid.clone();
+        if (curVec.length() >= 0.03) S.scalePrevVec = curVec.clone();
+        if (qL) S.scalePrevQuatL = qL.clone();
+        if (qR) S.scalePrevQuatR = qR.clone();
       }
-      cursorAt('SCALE_L', lh.tip, true, 0.014);
-      cursorAt('SCALE_R', rh.tip, true, 0.014);
+
+      if (S.scaleTarget) {
+        const sc = S.scaleTarget.group ? S.scaleTarget.group.scale.x.toFixed(2) : '1.00';
+        setStatus(`Scale & Rotate ${(S.scaleTarget.name || 'Model').slice(0, 18)}: ${sc}x`, 'busy');
+      } else {
+        setStatus(`Scale & Rotate Scene: ${S.sceneScale.toFixed(2)}x`, 'busy');
+      }
+
+      cursorAt('SCALE_L', curL, true, 0.014);
+      cursorAt('SCALE_R', curR, true, 0.014);
       return;
     }
 
-    if (S.scalingActive) { S.scalingActive = false; finishSceneScale(); }
+    if (S.scalingActive) { S.scalingActive = false; finishTwoHandScale(); }
     if (S.scaleWaitRelease) {
       if ((lh && lh.rawTrig) || (rh && rh.rawTrig)) { S.cursors.forEach((c) => (c.visible = false)); return; }
       S.scaleWaitRelease = false;
+    }
+
+    if (!S.sculptOn) {
+      endAllStrokes(); S.cursors.forEach((c) => (c.visible = false)); S.state = 0; return;
     }
 
     const usingHandTracking = ins.some((i) => i.isHand);
@@ -1580,7 +1761,7 @@
   function faceHead() { const h = headPos(); P.root.rotation.set(0, Math.atan2(h.x - P.root.position.x, h.z - P.root.position.z), 0); }
   function toggleSculpt(force) {
     S.sculptOn = typeof force === 'boolean' ? force : !S.sculptOn; S.dirty = true;
-    if (!S.sculptOn) { endAllStrokes(); S.state = 0; S.scalingActive = false; }
+    if (!S.sculptOn) { endAllStrokes(); S.state = 0; }
     if (S.sculptOn && APP.xrMode !== 'none' && !S.panelMoved) placePanel();
     setStatus(S.sculptOn ? `Sculpt ON (${MODES.find((m) => m.id === S.mode)?.name})` : 'Sculpt OFF', 'ok');
     toast(S.sculptOn ? 'Sculpt ON: Select Brush & draw!' : 'Sculpt OFF');
@@ -1688,7 +1869,7 @@
 
     const glbCnt = APP.generatingBrush?.getCount?.() || 0, memCnt = APP.sculptAIMode?.getStats?.()?.sigs || 0;
     c.font = 'bold 23px sans-serif'; c.fillStyle = '#7dd3fc';
-    c.fillText(`State: ${S.scalingActive ? 'Scaling' : ['Idle', 'Brushing', 'Processing…'][S.state]}  ·  GLBs: ${glbCnt}  ·  Scale: ${S.sceneScale.toFixed(2)}x  ·  Mem: ${memCnt}`, 46, 548);
+    c.fillText(`State: ${S.scalingActive ? (S.scaleTarget ? 'Scale Model' : 'Scaling') : ['Idle', 'Brushing', 'Processing…'][S.state]}  ·  GLBs: ${glbCnt}  ·  Scale: ${S.sceneScale.toFixed(2)}x  ·  Mem: ${memCnt}`, 46, 548);
     c.fillStyle = S.busy ? '#fde047' : '#4ade80'; c.fillText(S.status.slice(0, 62), 46, 600);
     c.fillStyle = '#94a3b8'; c.font = '20px sans-serif';
     c.fillText(S.riggingOn
@@ -1702,7 +1883,7 @@
           C: 'Dynamic Mode: Physics-reactive animated creations'
         }[S.mode] || ''), 46, 654);
     c.fillStyle = '#64748b';
-    c.fillText('Both Triggers/Pinches: Move apart/together to Scale Scene · Rig ON: Pose Bones', 46, 700);
+    c.fillText('Both Triggers/Pinches: Scale & Rotate Scene (or Grabbed Model) · Rig ON: Pose Bones', 46, 700);
     P.tex.needsUpdate = true;
   }
 
@@ -1757,7 +1938,7 @@
   const hudHdr = document.createElement('div');
   hudHdr.style.cssText = 'display:flex;align-items:center;justify-content:space-between;margin-bottom:6px;padding-bottom:6px;border-bottom:1px solid rgba(56,189,248,0.18);';
   const hudTitle = document.createElement('span');
-  hudTitle.innerHTML = '<b style="color:#67e8f9;letter-spacing:0.6px;">✦ SCULPT STUDIO</b> <span style="opacity:.65;font-size:10.5px;">v15.1</span>';
+  hudTitle.innerHTML = '<b style="color:#67e8f9;letter-spacing:0.6px;">✦ SCULPT STUDIO</b> <span style="opacity:.65;font-size:10.5px;">v15.2</span>';
   const hudColBtn = document.createElement('button');
   hudColBtn.textContent = '—';
   hudColBtn.style.cssText = 'padding:2px 9px;border-radius:8px;border:1px solid #2b4c63;background:#102232;color:#93c5fd;cursor:pointer;font-weight:700;';
@@ -1807,7 +1988,7 @@
   voiceRow.appendChild(hudIn); hudBody.appendChild(voiceRow);
 
   const hudStatus = document.createElement('div'); hudStatus.style.cssText = 'margin-top:6px;color:#7dd3fc;font-size:11px;font-weight:600;'; hudBody.appendChild(hudStatus);
-  const hudHint = document.createElement('div'); hudHint.style.cssText = 'color:#64748b;font-size:10.5px;margin-top:2px;'; hudHint.textContent = 'Hold G+drag: Draw/Edit · Rig ON: drag limbs to pose · VR: 2 triggers scale'; hudBody.appendChild(hudHint);
+  const hudHint = document.createElement('div'); hudHint.style.cssText = 'color:#64748b;font-size:10.5px;margin-top:2px;'; hudHint.textContent = 'Hold G+drag: Draw/Edit · Rig ON: drag limbs to pose · VR: 2 triggers scale+rotate'; hudBody.appendChild(hudHint);
   document.body.appendChild(hud);
 
   function refreshHud() {
@@ -1918,6 +2099,11 @@
     if (origClearAllEntities) APP.clearAllEntities = origClearAllEntities; if (origClearAllAlias) APP.clearAll = origClearAllAlias;
     if (APP.bot && origBotHandle) { APP.bot.handleCommand = origBotHandle; APP.bot._inst4WrappedHandle = false; }
     if (APP.bot && origSendLiveText) { APP.bot.sendLiveText = origSendLiveText; APP.bot._inst4WrappedLive = false; }
+    if (S.scaleTarget && S.scaleTarget._preScaleGrabbable !== undefined) {
+      S.scaleTarget.grabbable = S.scaleTarget._preScaleGrabbable;
+      delete S.scaleTarget._preScaleGrabbable;
+    }
+    S.scaleTarget = null;
     releaseRigPose('L'); releaseRigPose('R'); releaseRigPose('M');
     releaseProceduralHandGrab('L'); releaseProceduralHandGrab('R');
     listeners.forEach((fn) => { try { fn(); } catch (_) {} });
@@ -1933,7 +2119,7 @@
     try { APP.renderer.localClippingEnabled = !!S.prevLocal; } catch (_) {}
     if (APP._inst4 && APP._inst4.state === S) APP._inst4 = null;
   };
-  toast('Sculpt v15.1 ready — Zero-Push Placement & Rig Posing!', 3000);
+  toast('Sculpt v15.2 ready — Block Scene & Single-Model Scale/Rotate!', 3000);
 })();
 @end
 
