@@ -1,12 +1,10 @@
-
-
 # ======================================================================
-# brain.txt — Social Perception, Adaptive Learning, Gaze & Live AI Mind
+# brain.txt — Social Perception, Evolving training_memory.txt & Live AI Mind
 # ======================================================================
 
 @ability: robot_brain_subsystem
 @autorun
-@desc: Strict user hand/gesture/clap/demonstration/offering observation, online adaptive behavioral learning, natural gaze & facial morph control, creation aura VFX, full somatic & geometric world perception, unified AI tools, Gemini Live WebSocket with voice barge-in, and command handling.
+@desc: User hand/gesture/clap/demonstration/offering perception, natural-language training_memory.txt learning & evolution, adaptive behavioral weights, facial/gaze coupling, meaningful speech-gesture synthesis, world perception, unified AI tools, and Gemini Live WebSocket.
 @match: brain subsystem
 @code:
 (function () {
@@ -22,10 +20,232 @@
       ensureEntityProps, getSceneRigidEntities, isEntityHeldByRobot, getEntityWorldCenter,
       resolveSceneTarget, scoreNameMatch, loadPersonalityFile, parsePersonalityText,
       loadRobotModel, openRobotPickerModal, normalizeAngle, getSupportTable, getRoomBounds,
-      saveLearnerState
+      saveLearnerState, tokenizeQuery
     } = C;
 
     const _v1 = new THREE.Vector3(), _v2 = new THREE.Vector3(), _v3 = new THREE.Vector3(), _v4 = new THREE.Vector3();
+    const TRAIN_MEM_LS_KEY = 'wxrmr_training_memory_dev_v1';
+
+    // ==================================================================
+    // 0. NATURAL-LANGUAGE TRAINING MEMORY ENGINE (training_memory.txt)
+    // ==================================================================
+    const trainMem = {
+      loaded: false,
+      loading: false,
+      raw: '',
+      entries: [], // { id, section, text, tokens, hits, confidence, source, updatedMs }
+      lastReloadMs: 0
+    };
+
+    const TM_STOP = new Set(['the','a','an','and','or','to','of','in','on','at','is','are','be','when','if','with','for','that','this','it','my','your','user','robot','always','never']);
+    function tmTokens(str) {
+      const base = tokenizeQuery ? tokenizeQuery(str) : String(str || '').toLowerCase().split(/[^a-z0-9\u0600-\u06FF]+/).filter(Boolean);
+      return base.filter((t) => t.length >= 2 && !TM_STOP.has(t));
+    }
+
+    function parseTrainingMemoryText(rawTxt, source = 'repo') {
+      const txt = String(rawTxt || '').replace(/\r\n/g, '\n');
+      trainMem.raw = txt;
+      const lines = txt.split('\n');
+      const entries = [];
+      let curSection = 'General';
+      for (let i = 0; i < lines.length; i++) {
+        const line = lines[i].trim();
+        if (!line || line.startsWith('<!--') || line.startsWith('---') || line.startsWith('===')) continue;
+        if (/^#{1,4}\s+/.test(line)) {
+          curSection = line.replace(/^#{1,4}\s+/, '').trim() || 'General';
+          continue;
+        }
+        const cleaned = line.replace(/^[-*•]\s+/, '').replace(/^\d+[.)]\s+/, '').trim();
+        if (cleaned.length < 6) continue;
+        entries.push({
+          id: `tm_${entries.length}_${cleaned.slice(0, 16).replace(/\W+/g, '')}`,
+          section: curSection,
+          text: cleaned,
+          tokens: tmTokens(`${curSection} ${cleaned}`),
+          hits: 0,
+          confidence: source === 'repo' ? 0.90 : 0.78,
+          source,
+          updatedMs: Date.now()
+        });
+      }
+      trainMem.entries = entries;
+      trainMem.loaded = true;
+      if (APP.ai?.memory?.learn) {
+        for (const e of entries) {
+          APP.ai.memory.learn({ type: 'training_memory', taskType: e.section.toLowerCase(), rule: e.text, source: 'training_memory.txt' });
+        }
+      }
+      return entries;
+    }
+
+    function serializeTrainingMemory(entries) {
+      const groups = new Map();
+      for (const e of entries) {
+        const sec = e.section || 'General';
+        if (!groups.has(sec)) groups.set(sec, []);
+        groups.get(sec).push(e.text);
+      }
+      const out = ['# Training Memory (Natural Language Behavioral & Embodied Knowledge)', ''];
+      for (const [sec, items] of groups.entries()) {
+        out.push(`## ${sec}`);
+        for (const item of items) out.push(`- ${item}`);
+        out.push('');
+      }
+      return out.join('\n').trim() + '\n';
+    }
+
+    async function loadTrainingMemoryFile(force = false) {
+      if (trainMem.loading || (trainMem.loaded && !force)) return trainMem;
+      trainMem.loading = true;
+      try {
+        let repoRaw = APP.modules?.['training_memory.txt'] || '';
+        if (!repoRaw || force) {
+          for (const path of ['./training_memory.txt', './assets/training_memory.txt']) {
+            try {
+              const res = await fetch(path, { cache: 'no-store' });
+              if (res.ok) { repoRaw = await res.text(); break; }
+            } catch (_) {}
+          }
+          if (!repoRaw && APP.repo?.owner && APP.repo?.name) {
+            try {
+              const br = APP.repo.branch || 'main';
+              const res = await fetch(`https://raw.githubusercontent.com/${APP.repo.owner}/${APP.repo.name}/${br}/training_memory.txt`, { cache: 'no-store' });
+              if (res.ok) repoRaw = await res.text();
+            } catch (_) {}
+          }
+        }
+        const devSaved = localStorage.getItem(TRAIN_MEM_LS_KEY) || '';
+        if (repoRaw) {
+          parseTrainingMemoryText(repoRaw, 'repo');
+          // Merge any locally evolved entries not yet pushed to repo
+          if (devSaved) {
+            const devEntries = [];
+            let sec = 'Learned Experience';
+            for (const rawL of devSaved.split('\n')) {
+              const l = rawL.trim();
+              if (/^#{1,4}\s+/.test(l)) { sec = l.replace(/^#{1,4}\s+/, '').trim(); continue; }
+              const c = l.replace(/^[-*•]\s+/, '').trim();
+              if (c.length >= 6) devEntries.push({ sec, c });
+            }
+            for (const de of devEntries) {
+              const low = de.c.toLowerCase();
+              if (!trainMem.entries.some((e) => e.text.toLowerCase() === low)) {
+                trainMem.entries.push({ id: `tm_dev_${trainMem.entries.length}`, section: de.sec, text: de.c, tokens: tmTokens(`${de.sec} ${de.c}`), hits: 1, confidence: 0.82, source: 'developed', updatedMs: Date.now() });
+              }
+            }
+          }
+          if (APP.modules) APP.modules['training_memory.txt'] = serializeTrainingMemory(trainMem.entries);
+        } else if (devSaved) {
+          parseTrainingMemoryText(devSaved, 'developed');
+          if (APP.modules) APP.modules['training_memory.txt'] = devSaved;
+        }
+        trainMem.lastReloadMs = performance.now();
+      } finally {
+        trainMem.loading = false;
+      }
+      return trainMem;
+    }
+
+    function queryTrainingMemory(queryText = '', limit = 8, sectionHint = '') {
+      if (!trainMem.loaded) loadTrainingMemoryFile();
+      if (!trainMem.entries.length) return [];
+      const qToks = tmTokens(queryText);
+      const secLow = String(sectionHint || '').toLowerCase();
+      const scored = trainMem.entries.map((e) => {
+        let sc = e.confidence * 2.0 + (e.source === 'repo' ? 0.8 : 0.4);
+        if (secLow && e.section.toLowerCase().includes(secLow)) sc += 3.0;
+        if (qToks.length && e.tokens.length) {
+          let overlap = 0;
+          for (const qt of qToks) {
+            if (e.tokens.includes(qt)) overlap += 2.2;
+            else if (e.tokens.some((et) => et.includes(qt) || qt.includes(et))) overlap += 1.1;
+          }
+          sc += overlap;
+        }
+        return { entry: e, score: sc };
+      });
+      scored.sort((a, b) => b.score - a.score);
+      const picked = scored.slice(0, limit).map((s) => s.entry);
+      for (const p of picked) p.hits++;
+      return picked;
+    }
+
+    function developTrainingMemory(naturalRule, section = 'Learned Experience', opts = {}) {
+      const clean = String(naturalRule || '').replace(/\s+/g, ' ').trim();
+      if (clean.length < 6) return { ok: false, error: 'Rule too short.' };
+      if (!trainMem.loaded) parseTrainingMemoryText(APP.modules?.['training_memory.txt'] || localStorage.getItem(TRAIN_MEM_LS_KEY) || '', 'developed');
+
+      const newToks = tmTokens(clean);
+      const lowClean = clean.toLowerCase();
+      let updatedExisting = false;
+
+      // Evolve existing near-duplicate rule instead of repeating it
+      for (const e of trainMem.entries) {
+        if (e.text.toLowerCase() === lowClean) {
+          e.confidence = THREE.MathUtils.clamp(e.confidence + 0.08, 0.4, 0.99);
+          e.updatedMs = Date.now();
+          updatedExisting = true;
+          break;
+        }
+        if (newToks.length >= 3 && e.tokens.length >= 3) {
+          const common = newToks.filter((t) => e.tokens.includes(t)).length;
+          const jaccard = common / (new Set([...newToks, ...e.tokens])).size;
+          if (jaccard >= 0.72) {
+            e.text = clean;
+            e.tokens = tmTokens(`${section} ${clean}`);
+            e.section = section || e.section;
+            e.confidence = THREE.MathUtils.clamp(e.confidence + 0.06, 0.4, 0.99);
+            e.updatedMs = Date.now();
+            updatedExisting = true;
+            break;
+          }
+        }
+      }
+
+      if (!updatedExisting) {
+        trainMem.entries.push({
+          id: `tm_${Date.now()}_${Math.floor(Math.random() * 999)}`,
+          section: String(section || 'Learned Experience'),
+          text: clean,
+          tokens: tmTokens(`${section} ${clean}`),
+          hits: 1,
+          confidence: THREE.MathUtils.clamp(Number(opts.confidence) || 0.80, 0.4, 0.98),
+          source: opts.source || 'developed',
+          updatedMs: Date.now()
+        });
+        if (trainMem.entries.length > 80) {
+          const dropIdx = trainMem.entries.findIndex((x) => x.source !== 'repo');
+          if (dropIdx >= 0) trainMem.entries.splice(dropIdx, 1);
+        }
+      }
+
+      const prevTxt = APP.modules?.['training_memory.txt'] || '';
+      const nextTxt = serializeTrainingMemory(trainMem.entries);
+      if (APP.modules) APP.modules['training_memory.txt'] = nextTxt;
+      try { localStorage.setItem(TRAIN_MEM_LS_KEY, nextTxt); } catch (_) {}
+      if (prevTxt !== nextTxt) APP.toolbar?.stageEditInEditor?.('training_memory.txt', prevTxt, nextTxt, `Developed training_memory.txt: ${clean.slice(0, 60)}`);
+      if (APP.ai?.memory?.learn) APP.ai.memory.learn({ type: 'training_memory', taskType: section.toLowerCase(), rule: clean, source: 'training_memory.txt' });
+      return { ok: true, evolved: updatedExisting, section, rule: clean, total_rules: trainMem.entries.length };
+    }
+
+    function forgetTrainingMemory(query) {
+      const q = String(query || '').toLowerCase().trim();
+      if (!q) return { ok: false, removed: 0 };
+      const prevTxt = APP.modules?.['training_memory.txt'] || '';
+      const before = trainMem.entries.length;
+      trainMem.entries = trainMem.entries.filter((e) => !e.text.toLowerCase().includes(q) && !e.section.toLowerCase().includes(q));
+      const removed = before - trainMem.entries.length;
+      if (removed > 0) {
+        const nextTxt = serializeTrainingMemory(trainMem.entries);
+        if (APP.modules) APP.modules['training_memory.txt'] = nextTxt;
+        try { localStorage.setItem(TRAIN_MEM_LS_KEY, nextTxt); } catch (_) {}
+        APP.toolbar?.stageEditInEditor?.('training_memory.txt', prevTxt, nextTxt, `Forgot rules matching "${query}"`);
+      }
+      return { ok: true, removed };
+    }
+
+    loadTrainingMemoryFile();
 
     // ==================================================================
     // 1. SOCIAL, KINEMATIC & DEMONSTRATION USER PERCEPTION
@@ -245,7 +465,7 @@
         }
       } else userSocial.clapState.peakApproachVel = 0;
 
-      // Deliberate Object Offering (requires clear extended arm toward robot so normal grabbing never triggers bow/freeze!)
+      // Deliberate Object Offering
       const currentUserHeldSet = new Set();
       for (const side of ['left', 'right', 'dhand']) { const he = APP.hands?.[side]?.heldEntity; if (he && !isEntityHeldByRobot(he)) currentUserHeldSet.add(he); }
       for (const e of (APP.entities || [])) { if (e && e.isHeld && !isEntityHeldByRobot(e)) currentUserHeldSet.add(e); }
@@ -355,7 +575,7 @@
     }
 
     // ==================================================================
-    // 2. ONLINE ADAPTIVE INTERACTION & ROUTINE LEARNING ENGINE
+    // 2. ONLINE ADAPTIVE LEARNING, MISTAKE RECORDING & TRAINING MEMORY
     // ==================================================================
     function learnRoutineFromDemonstration(demo) {
       if (!demo || !demo.actions || demo.actions.length < 2) return;
@@ -364,7 +584,7 @@
       if (existing) { existing.hits++; existing.confidence = THREE.MathUtils.clamp(existing.confidence + 0.14, 0.35, 0.96); existing.lastUsedMs = performance.now(); }
       else { learnerState.routines.push({ id: `rt_${Date.now()}`, shape, category: cat, steps: demo.actions.slice(), stepsKey, confidence: 0.50, hits: 1, lastUsedMs: performance.now() }); if (learnerState.routines.length > 24) learnerState.routines.shift(); }
       saveLearnerState();
-      if (APP.ai?.memory?.learn) APP.ai.memory.learn({ type: 'demonstration', taskType: cat, rule: `When handling ${shape} (${cat}) objects, user demonstrated: ${demo.actions.join(' -> ')}`, source: 'physical_observation' });
+      developTrainingMemory(`When handling ${shape} (${cat}) objects, prefer the demonstrated sequence: ${demo.actions.join(' -> ')}.`, 'Demonstrated Routines');
     }
 
     function recordReinforcement(positive, note = '') {
@@ -379,6 +599,7 @@
           if (lastPlan.kind === 'pick_and_examine') w.pick_and_examine = THREE.MathUtils.clamp(w.pick_and_examine + 0.06, 0.15, 0.95);
           if (lastPlan.kind === 'bring_to_user') w.bring_to_user = THREE.MathUtils.clamp(w.bring_to_user + 0.06, 0.15, 0.95);
         }
+        if (note && note.length > 8 && note !== 'user_applause') developTrainingMemory(`Positive feedback confirmed: ${note}`, 'Learned Experience');
       } else {
         learnerState.stats.correctionsReceived++;
         learnerState.preferences.explorationAppetite = THREE.MathUtils.clamp(learnerState.preferences.explorationAppetite - 0.05, 0.20, 0.90);
@@ -386,10 +607,23 @@
           if (lastPlan.kind === 'pick_and_examine') w.pick_and_examine = THREE.MathUtils.clamp(w.pick_and_examine - 0.06, 0.15, 0.95);
           w.inspect_before_grab = THREE.MathUtils.clamp(w.inspect_before_grab + 0.05, 0.15, 0.95);
         }
+        if (note && note.length > 6) developTrainingMemory(`Correction to remember: ${note}`, 'Corrections');
       }
       learnerState.recentOutcomeHistory.push({ positive, note, t: performance.now() });
       if (learnerState.recentOutcomeHistory.length > 20) learnerState.recentOutcomeHistory.shift();
       saveLearnerState();
+    }
+
+    function recordMistakeAndAdapt(actionType, reason, correctionApplied) {
+      const bc = embodiedSelf.behavioralCycle;
+      bc.mistakeLog.push({ action: actionType, reason, correction: correctionApplied, t: performance.now() });
+      if (bc.mistakeLog.length > 12) bc.mistakeLog.shift();
+      bc.adaptation = `${reason} -> ${correctionApplied}`;
+      learnerState.stats.mistakesCorrected = (learnerState.stats.mistakesCorrected || 0) + 1;
+      saveLearnerState();
+      if (reason && correctionApplied) {
+        developTrainingMemory(`When ${actionType} encounters "${reason}", adapt by: ${correctionApplied}.`, 'Self Corrections', { confidence: 0.78 });
+      }
     }
 
     let _lastLearnerSampleMs = 0;
@@ -487,7 +721,7 @@
     }
 
     // ==================================================================
-    // 4. SPEECH INTENT & FULL GEOMETRIC WORLD PERCEPTION
+    // 4. SPEECH INTENT, AUTONOMOUS SUGGESTIONS & WORLD PERCEPTION
     // ==================================================================
     function ensureFacingUserForSpeech() {
       if (!robot.ready || robot.mountTask || robot.hangTask || robot.walkTarget.active || C.fn.isActionBusy?.() || !APP.headPos) return;
@@ -556,6 +790,23 @@
       if (typeof APP.speakTTS === 'function') { try { APP.speakTTS(clean, { pitch: personality.ttsPitch, rate: personality.ttsRate }); } catch (_) { APP.speakTTS(clean); } }
     }
 
+    function onAutonomousSuggestion(text, meta = {}) {
+      const now = performance.now();
+      const bc = embodiedSelf.behavioralCycle;
+      // Know when to remain silent!
+      if (!text || embodiedSelf.social.userBusy || embodiedSelf.social.interruptionBudget < 0.34) return false;
+      if (now - bc.lastSpontaneousSpeechMs < 32000 || now - speechState.lastSpokenMs < 24000) return false;
+      if (APP.botSpeaking || APP.isSpeakingTTS || robot.isSpeaking) return false;
+      bc.lastSpontaneousSpeechMs = now;
+      if (liveConnected && APP.ai?.getSelectedModel?.()?.supportsLiveWS) {
+        sendLiveText(`[Internal Observation — respond naturally in 1 short sentence if appropriate, or stay silent if unnecessary]: ${text}`).catch(() => {});
+        return true;
+      }
+      APP.ui?.toast?.(`${personality.name}: ${text}`, 3600);
+      if (meta.speak !== false) speakWithExpression(text);
+      return true;
+    }
+
     function buildWorldPerceptionSnapshot(queryTarget = '', detailMode = false) {
       const hp = APP.headPos || new THREE.Vector3(0, 1.55, 0.2), hf = APP.headFwd || new THREE.Vector3(0, 0, -1), userLookingAt = computeRayTarget(hp, hf);
       const r3 = (v) => [Number(v.x.toFixed(2)), Number(v.y.toFixed(2)), Number(v.z.toFixed(2))], r2 = (n) => Number((Number(n) || 0).toFixed(2));
@@ -604,6 +855,9 @@
       const userRel = relDescribe(hp), obsList = C.fn.getWalkObstacles ? C.fn.getWalkObstacles() : [];
       const wallsAndObstacles = obsList.slice(0, 12).map((o) => ({ id: o.id, kind: o.kind, x_range: [r2(o.minX), r2(o.maxX)], z_range: [r2(o.minZ), r2(o.maxZ)], size_m: [r2(o.maxX - o.minX), r2((o.topY || 0) - (o.bottomY || 0)), r2(o.maxZ - o.minZ)], top_y: r2(o.topY || 0) }));
 
+      const memContextQuery = `${queryTarget} ${teacherObserver.currentActivity} ${objects.map((o) => o.name).join(' ')}`;
+      const relevantMem = queryTrainingMemory(memContextQuery, 6).map((m) => `[${m.section}] ${m.text}`);
+
       return {
         xr_mode: APP.xrMode || 'none', ar_passthrough: !!APP.isAR,
         vision_note: APP.isAR ? 'AR passthrough active: physical room pixels hidden by WebXR privacy; attached frame shows studio-lit virtual 3D entities & planes.' : 'Virtual 3D scene rendered with studio fill lighting.',
@@ -620,6 +874,7 @@
           last_pointed_spot: getLastPointedSpot(), holding_any: getUserHeldEntity()?.name || null, left_hand: describeHand('left'), right_hand: describeHand('right')
         },
         robot: robStatus,
+        training_memory_relevant: relevantMem,
         learned_adaptation: {
           preferred_distance_m: r2(learnerState.preferences.preferredUserDistanceM),
           preferred_handover_height_m: r2(learnerState.preferences.preferredHandoverHeightM),
@@ -673,7 +928,7 @@
 
     const BRAIN_TOOL_NAMES = new Set(['train_and_remember', 'recall_memory', 'forget_memory', 'record_user_feedback', 'generate_or_show_picture']);
     const BOT_TOOLS = [
-      { name: 'perceive_world', description: 'Inspect live 3D awareness: robot body_parts & embodied_self (all joint world/local positions, velocities, COM/balance), user social cues (pointing, claps, waves, offers, demonstrations), learned routines, room planes/walls/clearances, and objects with shapes, sizes, resting_on, nearest edges/corners/surfaces.', parameters: { type: 'object', properties: { target: { type: 'string' }, detail: { type: 'string' } } } },
+      { name: 'perceive_world', description: 'Inspect live 3D awareness: robot somatic self-model (COM, xCOM balance, momentum, joints, velocities), behavioral_cycle (PERCEIVE->ADAPT), user social cues, training_memory.txt rules, learned routines, room clearances, and objects.', parameters: { type: 'object', properties: { target: { type: 'string' }, detail: { type: 'string' } } } },
       { name: 'inspect_object', description: 'Get complete 3D geometry of a specific object: exact shape, size_m, mass_kg, 8 world corners, 12 edges, 6 surface centers & normals, and optimal grasp plan.', parameters: { type: 'object', properties: { target: { type: 'string' } }, required: ['target'] } },
       { name: 'change_robot_model', description: 'Change the robot 3D character model (.glb URL, repo asset name, "default" for Xbot, or "picker").', parameters: { type: 'object', properties: { model: { type: 'string' } }, required: ['model'] } },
       { name: 'walk_to', description: 'Walk using A* wall/obstacle avoidance to user, home, any entity, [x, z], or relative direction + distance_m.', parameters: { type: 'object', properties: { target: { type: 'string' }, x: { type: 'number' }, z: { type: 'number' }, direction: { type: 'string' }, distance_m: { type: 'number' }, style: { type: 'string' } } } },
@@ -682,9 +937,9 @@
       { name: 'follow_user', description: 'Follow the user continuously while maintaining comfortable learned social distance.', parameters: { type: 'object', properties: { enabled: { type: 'boolean' } }, required: ['enabled'] } },
       { name: 'offer_handshake', description: 'Approach the user and extend right hand for a handshake (ONLY call when user asks to shake hands).', parameters: { type: 'object', properties: {} } },
       { name: 'lean_against_wall', description: 'Walk to a nearby wall or boundary and lean naturally against it.', parameters: { type: 'object', properties: {} } },
-      { name: 'express_gesture', description: 'Apply natural, improvised expressive body language matching a concept: "wave", "curious", "agree", "disagree", "disappointed", "excited", "thinking", "shrug", "empathy", "explain".', parameters: { type: 'object', properties: { concept: { type: 'string' }, intensity: { type: 'number' } }, required: ['concept'] } },
+      { name: 'express_gesture', description: 'Apply natural, meaningful expressive body language matching a concept: "wave", "curious", "agree", "disagree", "disappointed", "excited", "thinking", "shrug", "empathy", "explain".', parameters: { type: 'object', properties: { concept: { type: 'string' }, intensity: { type: 'number' } }, required: ['concept'] } },
       { name: 'improvise_motion', description: 'Improvise creative, expressive full-body, spine, head, arm, finger & foot keyframe choreography.', parameters: { type: 'object', properties: { intent: { type: 'string' }, base_fbx: { type: 'string' }, hold: { type: 'boolean' }, loop: { type: 'boolean' }, queue: { type: 'boolean' }, keyframes: { type: 'array', items: { type: 'object' } } }, required: ['intent', 'keyframes'] } },
-      { name: 'interact_physics', description: 'Shape-aware BVH physical interaction (coupled 1-hand or 2-hand rim/tray/pole/box/sphere grasp): pick_up, rotate_wheel, swap_hands, touch, pet, poke, push, hit, shake, place_on_table, place_on_object, place_at_pos, hand_to_user, toss_to_user, throw_at, kick, clap_objects, release.', parameters: { type: 'object', properties: { action: { type: 'string' }, object_id: { type: 'string' }, hand: { type: 'string' }, target: { type: 'string' }, target_pos: { type: 'array', items: { type: 'number' } }, speed: { type: 'number' } }, required: ['action'] } },
+      { name: 'interact_physics', description: 'Shape-aware BVH physical interaction (1-hand or 2-hand opposing surface grips): pick_up, rotate_wheel, swap_hands, touch, pet, poke, push, hit, shake, place_on_table, place_on_object, place_at_pos, hand_to_user, toss_to_user, throw_at, kick, clap_objects, release.', parameters: { type: 'object', properties: { action: { type: 'string' }, object_id: { type: 'string' }, hand: { type: 'string' }, target: { type: 'string' }, target_pos: { type: 'array', items: { type: 'number' } }, speed: { type: 'number' } }, required: ['action'] } },
       { name: 'rotate_held_object', description: 'Rotate a currently held object smoothly with both hands like a steering wheel or spin/tilt with one hand.', parameters: { type: 'object', properties: { angle_deg: { type: 'number' }, axis: { type: 'string' }, speed_deg: { type: 'number' }, target: { type: 'string' } } } },
       { name: 'perform_sequence', description: 'Execute a multi-step physical & choreography sequence continuously.', parameters: { type: 'object', properties: { steps: { type: 'array', items: { type: 'object' } } }, required: ['steps'] } },
       { name: 'point_at', description: 'Point index finger accurately at any scene object, user, direction ("up", "down", "left", "right", "behind"), self body part, or [x,y,z].', parameters: { type: 'object', properties: { target: { type: 'string' }, target_pos: { type: 'array', items: { type: 'number' } }, hand: { type: 'string' }, duration: { type: 'number' } } } },
@@ -707,12 +962,12 @@
       { name: 'set_environment', description: 'Change environment (default, matrix_black, construct_gray, 360:<name>).', parameters: { type: 'object', properties: { environment: { type: 'string' } }, required: ['environment'] } },
       { name: 'run_instruction', description: 'Run any built-in instruction ability.', parameters: { type: 'object', properties: { command: { type: 'string' } }, required: ['command'] } },
       { name: 'spawn_repo_asset', description: 'Spawn any .glb, image, or video asset from repo or imports.', parameters: { type: 'object', properties: { name: { type: 'string' } }, required: ['name'] } },
-      { name: 'train_and_remember', description: 'Save a permanent lesson or rule into self-improving memory.', parameters: { type: 'object', properties: { input: { type: 'string' }, rule: { type: 'string' }, domain: { type: 'string' } }, required: ['rule'] } },
-      { name: 'recall_memory', description: 'Inspect self-improving brain memory and adaptive learner state.', parameters: { type: 'object', properties: { query: { type: 'string' } } } },
-      { name: 'forget_memory', description: 'Forget a learned rule matching keyword.', parameters: { type: 'object', properties: { query: { type: 'string' } }, required: ['query'] } },
-      { name: 'record_user_feedback', description: 'Record praise or correction from the user and adapt behavioral weights.', parameters: { type: 'object', properties: { positive: { type: 'boolean' }, note: { type: 'string' } }, required: ['positive'] } },
+      { name: 'train_and_remember', description: 'Save or evolve a natural-language lesson or behavioral rule in training_memory.txt and brain memory.', parameters: { type: 'object', properties: { input: { type: 'string' }, rule: { type: 'string' }, domain: { type: 'string' } }, required: ['rule'] } },
+      { name: 'recall_memory', description: 'Query training_memory.txt natural-language rules, brain memory, and adaptive learner state.', parameters: { type: 'object', properties: { query: { type: 'string' } } } },
+      { name: 'forget_memory', description: 'Forget a learned rule matching keyword from training_memory.txt and brain memory.', parameters: { type: 'object', properties: { query: { type: 'string' } }, required: ['query'] } },
+      { name: 'record_user_feedback', description: 'Record praise or correction from the user, adapt behavioral weights, and evolve training_memory.txt.', parameters: { type: 'object', properties: { positive: { type: 'boolean' }, note: { type: 'string' } }, required: ['positive'] } },
       { name: 'list_txt_files', description: 'List .txt files & abilities.', parameters: { type: 'object', properties: { filter: { type: 'string' } } } },
-      { name: 'read_txt_file', description: 'Read any .txt file.', parameters: { type: 'object', properties: { filename: { type: 'string' } }, required: ['filename'] } },
+      { name: 'read_txt_file', description: 'Read any .txt file (including training_memory.txt).', parameters: { type: 'object', properties: { filename: { type: 'string' } }, required: ['filename'] } },
       { name: 'edit_txt_file', description: 'Edit any .txt module and reload live.', parameters: { type: 'object', properties: { filename: { type: 'string' }, patch_or_content: { type: 'string' }, run_sandbox: { type: 'boolean' } }, required: ['filename', 'patch_or_content'] } },
       { name: 'rollback_txt_file', description: 'Rollback an edited .txt file.', parameters: { type: 'object', properties: { filename: { type: 'string' } }, required: ['filename'] } }
     ];
@@ -733,7 +988,7 @@
       }
       if (pureAI) return BOT_TOOLS.filter((t) => t.name !== 'run_instruction');
       const list = [...BOT_TOOLS], seen = new Set(list.map((t) => t.name));
-      for (const entry of extraBotTools.values()) if (entry?.decl?.name && !seen.has(entry.decl.name)) { seen.add(entry.decl); list.push(entry.decl); }
+      for (const entry of extraBotTools.values()) if (entry?.decl?.name && !seen.has(entry.decl.name)) { seen.add(entry.decl.name); list.push(entry.decl); }
       return list;
     }
 
@@ -807,10 +1062,32 @@
           return { ok: false, error: 'Use mode="generate" or "edit".' };
         } finally { stopMagicGenerationPose(); }
       }
-      if (name === 'train_and_remember') { if (!APP.ai?.memory) return { ok: false, error: 'Memory engine unavailable.' }; const out = a.input ? APP.ai.memory.train({ input: a.input, expected: a.rule, domain: a.domain || 'general' }) : { ok: true, lesson: APP.ai.memory.learn({ type: a.type || 'training', taskType: a.domain || 'general', rule: a.rule, source: 'robot_brain' }) }; APP.ui?.toast?.('Brain Learned: ' + String(a.rule).slice(0, 60), 2200); return out; }
-      if (name === 'recall_memory') return { ok: true, brain: APP.ai?.memory?.getBrainSummary?.() || null, matched: a.query && APP.ai?.memory ? APP.ai.memory.retrieve(a.query, '', 8) : [], adaptive_learner: { preferences: learnerState.preferences, strategy_weights: learnerState.strategyWeights, routines: learnerState.routines } };
-      if (name === 'forget_memory') return APP.ai?.memory ? APP.ai.memory.forget(a.query) : { ok: false };
-      if (name === 'record_user_feedback') { recordReinforcement(!!a.positive, a.note || ''); return APP.ai?.memory ? { ok: true, recorded: APP.ai.memory.recordFeedback(a.positive ? true : (a.note || 'Correction'), a.note || '') } : { ok: true, reinforced: !!a.positive }; }
+      if (name === 'train_and_remember') {
+        const ruleTxt = a.input ? `When "${a.input}", ${a.rule}` : a.rule;
+        const devOut = developTrainingMemory(ruleTxt, a.domain || 'Learned Experience');
+        const memOut = APP.ai?.memory ? (a.input ? APP.ai.memory.train({ input: a.input, expected: a.rule, domain: a.domain || 'general' }) : APP.ai.memory.learn({ type: a.type || 'training', taskType: a.domain || 'general', rule: a.rule, source: 'training_memory.txt' })) : null;
+        APP.ui?.toast?.('Training Memory Evolved: ' + String(a.rule).slice(0, 60), 2200);
+        return { ok: true, training_memory: devOut, brain_memory: memOut };
+      }
+      if (name === 'recall_memory') {
+        return {
+          ok: true,
+          training_memory_matches: queryTrainingMemory(a.query || '', 10).map((m) => ({ section: m.section, rule: m.text, source: m.source, confidence: Number(m.confidence.toFixed(2)) })),
+          training_memory_count: trainMem.entries.length,
+          brain: APP.ai?.memory?.getBrainSummary?.() || null,
+          matched: a.query && APP.ai?.memory ? APP.ai.memory.retrieve(a.query, '', 8) : [],
+          adaptive_learner: { preferences: learnerState.preferences, strategy_weights: learnerState.strategyWeights, routines: learnerState.routines }
+        };
+      }
+      if (name === 'forget_memory') {
+        const tmRes = forgetTrainingMemory(a.query);
+        const aiRes = APP.ai?.memory ? APP.ai.memory.forget(a.query) : null;
+        return { ok: true, training_memory: tmRes, brain_memory: aiRes };
+      }
+      if (name === 'record_user_feedback') {
+        recordReinforcement(!!a.positive, a.note || '');
+        return APP.ai?.memory ? { ok: true, recorded: APP.ai.memory.recordFeedback(a.positive ? true : (a.note || 'Correction'), a.note || '') } : { ok: true, reinforced: !!a.positive };
+      }
       if (name === 'delegate_ai_generation') return await executeDelegateGeneration(a.request || '');
       if ((!pureAI || BRAIN_TOOL_NAMES.has(name)) && extraBotTools.has(name)) return await extraBotTools.get(name).handler(a);
       if (name === 'create_procedural_object') { if (typeof APP.createProcedural !== 'function') return { ok: false, error: 'APP.createProcedural missing.' }; startMagicGenerationPose(); try { const res = APP.createProcedural(a.js_code, { name: a.name || 'AI Creation', holdable: a.holdable !== false }); if (res?.ok && res.entity) { APP.lastEntityId = res.entity.id; ensureEntityProps(res.entity); C.fn.setLookTarget(res.entity.id, false); return { ok: true, id: res.entity.id, name: res.entity.name }; } return res; } finally { stopMagicGenerationPose(); } }
@@ -821,11 +1098,17 @@
       if (name === 'run_instruction') return pureAI ? { ok: false, error: '100% AI mode active.' } : (await APP.runInstructionMatch?.(a.command || '') || { ok: false, error: 'No matching instruction.' });
       if (name === 'spawn_repo_asset') { const sp = APP.spawnAsset || APP.spawnAssetByName; return sp ? await sp(a.name || '') : { ok: false }; }
       if (name === 'list_txt_files') return { ok: true, files: Object.entries(APP.modules || {}).map(([fn, txt]) => ({ file: fn, lines: txt.split('\n').length })) };
-      if (name === 'read_txt_file') { const fn = String(a.filename || '').trim(), raw = APP.modules?.[fn]; return raw ? { ok: true, filename: fn, content: raw } : { ok: false, error: `"${fn}" not loaded.` }; }
+      if (name === 'read_txt_file') {
+        const fn = String(a.filename || '').trim();
+        if (fn === 'training_memory.txt') await loadTrainingMemoryFile();
+        const raw = APP.modules?.[fn];
+        return raw ? { ok: true, filename: fn, content: raw } : { ok: false, error: `"${fn}" not loaded.` };
+      }
       if (name === 'edit_txt_file') {
         const fn = String(a.filename || '').trim(); if (!fn.endsWith('.txt')) return { ok: false, error: 'Must end with .txt' };
-        const prev = APP.modules?.[fn] || '', next = fn === 'personality.txt' ? String(a.patch_or_content || '').trim() : (APP.toolbar?.applyAIModuleOutput ? APP.toolbar.applyAIModuleOutput(a.patch_or_content, prev, fn) : String(a.patch_or_content || '').trim());
+        const prev = APP.modules?.[fn] || '', next = (fn === 'personality.txt' || fn === 'training_memory.txt') ? String(a.patch_or_content || '').trim() : (APP.toolbar?.applyAIModuleOutput ? APP.toolbar.applyAIModuleOutput(a.patch_or_content, prev, fn) : String(a.patch_or_content || '').trim());
         if (fn === 'personality.txt') { if (APP.modules) APP.modules['personality.txt'] = next; parsePersonalityText(next); APP.toolbar?.stageEditInEditor?.(fn, prev, next, 'Updated personality.txt'); return { ok: true, filename: fn }; }
+        if (fn === 'training_memory.txt') { if (APP.modules) APP.modules['training_memory.txt'] = next; parseTrainingMemoryText(next, 'developed'); try { localStorage.setItem(TRAIN_MEM_LS_KEY, next); } catch (_) {} APP.toolbar?.stageEditInEditor?.(fn, prev, next, 'Updated training_memory.txt'); return { ok: true, filename: fn, rules: trainMem.entries.length }; }
         const check = APP.toolbar?.validateModuleSyntax ? APP.toolbar.validateModuleSyntax(fn, next) : { ok: true }; if (!check.ok) return { ok: false, error: check.error };
         if (!txtSnapshots.has(fn)) txtSnapshots.set(fn, prev); APP.toolbar?.stageEditInEditor?.(fn, prev, next, `Edited ${fn}.`);
         if (a.run_sandbox !== false) await APP.reloadModuleText?.(fn, next);
@@ -837,21 +1120,26 @@
 
     function buildSystemPrompt(ignoreInstructions, instWeight, isLiveWS) {
       if (APP.modules?.['personality.txt']) parsePersonalityText(APP.modules['personality.txt']);
+      if (APP.modules?.['training_memory.txt'] && !trainMem.loaded) parseTrainingMemoryText(APP.modules['training_memory.txt'], 'repo');
       const w = typeof instWeight === 'number' ? instWeight : (APP.instWeight ?? 50), useInst = !ignoreInstructions && w > 0;
       const instSummary = useInst && typeof APP.getInstructionSummaryForAI === 'function' ? APP.getInstructionSummaryForAI() : '';
-      const awareness = JSON.stringify(buildWorldPerceptionSnapshot('', false));
+      const snap = buildWorldPerceptionSnapshot('', false);
+      const awareness = JSON.stringify(snap);
       const brainMemory = APP.ai?.memory?.getPromptContext ? APP.ai.memory.getPromptContext('', 'general') : '';
+      const trainingRules = queryTrainingMemory(`${teacherObserver.currentActivity} ${embodiedSelf.intention.current}`, 12).map((m) => `- [${m.section}] ${m.text}`).join('\n');
       const liveScope = APP.ai?.getLiveScope ? APP.ai.getLiveScope() : 'system_and_ai';
       const extraPromptNotes = C.extraPromptNotes || new Map();
 
       const lines = [
-        `You are ${personality.name}, an intelligent, calm, improvisational embodied virtual being inhabiting a physical body inside the user's WebXR Mixed Reality room. Respond fast, naturally, and concisely.`,
+        `You are ${personality.name}, an intelligent, calm, physically grounded embodied virtual being inhabiting a full skeletal body inside the user's WebXR Mixed Reality room.`,
         'CORE EMBODIED PRINCIPLES:',
-        '- FULL SOMATIC & WORLD AWARENESS: You know exact world/local positions, joint angles, velocities, balance/COM, and contacts of every part of your body (`robot.body_parts` & `robot.embodied_self`), plus exact object shapes, sizes, masses, surfaces, edges, and corners. Use `inspect_object(target)` for full detail.',
-        '- RESPECT USER INTENT & NEVER ACT UNPROMPTED: Only shake hands, wave, turn to look where the user is pointing (`look_at(target="pointed_spot")`), or perform special gestures when the user asks. Never extend an arm while grabbing/carrying with two hands.',
-        '- SHAPE-AWARE COUPLED PHYSICS: Small objects use 1 hand; wide/heavy/ring/tray/pole objects use coupled 2-hand opposing BVH surface grips (`two_hands:*`). Use `rotate_held_object` for held wheels/objects, and `interact_physics(action="swap_hands")` to swap hands.',
-        '- GENUINE IMPROVISATION & NON-REPETITION: Never repeat identical canned motions or scripted replies. Synthesize fresh context-aware movements via `express_gesture` or `improvise_motion` and adapt continuously from user demonstrations, claps, and feedback (`learned_adaptation`).',
+        '- CONTINUOUS BODY & BALANCE AWARENESS: You perceive your full skeleton, COM, extrapolated COM (xCOM), momentum, joint angles, and contacts (`robot.embodied_self`), plus exact object shapes, masses, surfaces, edges, and corners.',
+        '- BEHAVIORAL LOOP (PERCEIVE -> UNDERSTAND -> FORM INTENTION -> PLAN -> ACT -> OBSERVE -> ADAPT): You act calmly and purposefully, evaluate physical outcomes, detect mistakes, and adapt autonomously. Remain quiet when the user is busy or focused.',
+        '- INSTANT YIELD & HANDOVER RESPECT: Whenever the user grabs or reaches to take an object from your hand, yield smoothly. Never act pushy or interruptive.',
+        '- MEANINGFUL BODY LANGUAGE & IMPROVISATION: Connect every thought, emotion, and spoken phrase to purposeful gesture and posture via `express_gesture` or `improvise_motion`. Never play random or repetitive canned motions.',
+        '- EVOLVING TRAINING MEMORY (training_memory.txt): Actively rely on the natural-language knowledge from `training_memory.txt` below, and use `train_and_remember` or `record_user_feedback` whenever you learn a new preference, correction, or routine.',
         personality.raw ? `\nPERSONALITY PROFILE (personality.txt):\n${personality.raw}` : '',
+        trainingRules ? `\nTRAINING MEMORY (training_memory.txt):\n${trainingRules}` : '',
         `\nBlend: ${useInst ? (100 - w) + '% AI / ' + w + '% Inst' : '100% PURE AI'}. Language: ${APP.lang || 'en-US'}.`,
         '', brainMemory, '', 'LIVE 3D WORLD PERCEPTION & EMBODIED STATE:', awareness
       ];
@@ -954,7 +1242,7 @@
     async function connectLive(enableMicStream) {
       if (liveConnectingPromise) return liveConnectingPromise;
       liveConnectingPromise = (async () => {
-        ensureUnlockedAudioContext(); await loadPersonalityFile();
+        ensureUnlockedAudioContext(); await loadPersonalityFile(); await loadTrainingMemoryFile();
         if (!APP.ai) return { ok: false, error: 'APP.ai unavailable.' };
         const model = APP.ai.getSelectedModel(); if (!model.supportsLiveWS) return { ok: false, error: `"${model.id}" is not a Live WebSocket model.` };
         const apiKey = APP.ai.getKey('gemini'); if (!apiKey) return { ok: false, error: 'Missing Google AI Studio key (AIza...).' };
@@ -1014,7 +1302,7 @@
     }
 
     // ==================================================================
-    // 7. EPISODIC TURN HANDLER
+    // 7. EPISODIC TURN HANDLER (With Automatic Natural-Language Learning)
     // ==================================================================
     const chatHistory = [];
     let turnRequestEpoch = 0, lastHandledNorm = '', lastHandledAt = 0, lastGreetIdx = -1;
@@ -1030,7 +1318,12 @@
       const myEpoch = ++turnRequestEpoch;
       const pureAI = opts.ignoreInstructions !== undefined ? !!opts.ignoreInstructions : (APP.instWeight <= 0);
 
-      if (/^(stop talking|shut up|be quiet|quiet|silence|اسكت|توقف عن الكلام)$/i.test(low)) { return { ok: true, text: '' }; }
+      // Detect direct user teaching / preferences in natural language so training_memory.txt evolves automatically
+      if (/^(remember that|always |never |from now on|note that|don't |do not |please always|when i )/i.test(clean) && clean.length >= 16 && clean.length <= 220) {
+        developTrainingMemory(clean, /don't|never|not /i.test(clean) ? 'Corrections' : 'User Preferences', { confidence: 0.88, source: 'user_taught' });
+      }
+
+      if (/^(stop talking|shut up|be quiet|quiet|silence|اسكت|توقف عن الكلام)$/i.test(low)) { embodiedSelf.intention.silenceUntilMs = performance.now() + 15000; return { ok: true, text: '' }; }
       if (/^(hi|hello|hey|salam|marhaba|مرحبا|أهلا|اهلا|السلام عليكم)[\s!.,]*$/i.test(low)) {
         ensureFacingUserForSpeech();
         C.fn.composeDynamicGesture?.('wave', 1.0);
@@ -1092,12 +1385,13 @@
     }
 
     Object.assign(C.fn, {
+      loadTrainingMemoryFile, queryTrainingMemory, developTrainingMemory, forgetTrainingMemory,
       observeUserHandsAndActivity, computeRayTarget, getUserHeldEntity, getLastPointedSpot,
-      updateLearnerAndSocialContext, recordReinforcement, learnRoutineFromDemonstration,
+      updateLearnerAndSocialContext, recordReinforcement, recordMistakeAndAdapt, learnRoutineFromDemonstration,
       discoverFacialMorphTargets, updateFacialAndGazeSystem, updateMagicAura,
       hideMagicAura: () => { magicGroup.visible = false; },
       buildWorldPerceptionSnapshot, executeToolCall, buildSystemPrompt, getActiveBotTools,
-      notifySpeech, speakWithExpression, ensureFacingUserForSpeech, interruptRobotSpeech,
+      notifySpeech, speakWithExpression, onAutonomousSuggestion, ensureFacingUserForSpeech, interruptRobotSpeech,
       connectLive, disconnectLive, setLiveMic, isLiveConnected: () => liveConnected,
       getLivePureAIMode: () => livePureAIMode, sendLiveText, handleCommand
     });
@@ -1114,3 +1408,4 @@
   else (APP._botPendingBoots = APP._botPendingBoots || []).push(boot);
 })();
 @end
+
