@@ -1,0 +1,926 @@
+# ======================================================================
+# brain.txt — User Perception, Facial/Gaze VFX, AI Tools & Live Voice
+# ======================================================================
+
+@ability: robot_brain_subsystem
+@autorun
+@desc: User hand/gesture/pointing/handshake observation, facial morph & gaze control, creation aura VFX, full geometric world perception, unified AI tools, Gemini Live WebSocket with voice barge-in, and command handling.
+@match: brain subsystem
+@code:
+(function () {
+  const APP = window.APP || (window.APP = {});
+
+  function boot(C) {
+    const {
+      THREE, scene, DEFAULT_XBOT_URL, ROBOT_URL_LS_KEY,
+      personality, embodiedSelf, robot, obsHandState, teacherObserver, facialState, speechState, pointerState
+    } = C;
+    const {
+      ensureEntityProps, getSceneRigidEntities, isEntityHeldByRobot, getEntityWorldCenter,
+      resolveSceneTarget, scoreNameMatch, loadPersonalityFile, parsePersonalityText,
+      loadRobotModel, openRobotPickerModal, normalizeAngle, getSupportTable, getRoomBounds
+    } = C;
+
+    const _v1 = new THREE.Vector3(), _v2 = new THREE.Vector3(), _v3 = new THREE.Vector3(), _v4 = new THREE.Vector3();
+
+    // ==================================================================
+    // 1. USER BODY-LANGUAGE OBSERVER (Pointing, Gestures & Handshake)
+    // ==================================================================
+    const FINGER_CHAINS_XR = [['thumb-metacarpal','thumb-phalanx-proximal','thumb-phalanx-distal','thumb-tip'],['index-finger-metacarpal','index-finger-phalanx-proximal','index-finger-phalanx-intermediate','index-finger-tip'],['middle-finger-metacarpal','middle-finger-phalanx-proximal','middle-finger-phalanx-intermediate','middle-finger-tip'],['ring-finger-metacarpal','ring-finger-phalanx-proximal','ring-finger-phalanx-intermediate','ring-finger-tip'],['pinky-finger-metacarpal','pinky-finger-phalanx-proximal','pinky-finger-phalanx-intermediate','pinky-finger-tip']];
+    const _obsCurls = [0, 0, 0, 0, 0], _obsRay = new THREE.Ray(), _obsHitPt = new THREE.Vector3();
+    let _prevUserHeldSet = new Set();
+
+    function classifyFingerShape(curls, isPinching = false) {
+      if (isPinching && curls[2] < 0.72 && curls[3] < 0.72) return 'ok';
+      if (curls[1] < 0.45 && curls[2] - curls[1] > 0.20 && curls[3] - curls[1] > 0.20) return 'point';
+      if (isPinching) return 'pinch';
+      if (curls[1] < 0.38 && curls[2] < 0.38 && curls[3] > 0.52 && curls[4] > 0.52) return 'peace';
+      if (curls[0] < 0.24 && curls[1] > 0.78 && curls[2] > 0.78 && curls[3] > 0.78) return 'thumbs_up';
+      if (curls[1] > 0.75 && curls[2] > 0.75 && curls[3] > 0.75) return 'fist';
+      if (curls[0] < 0.45 && curls[1] < 0.38 && curls[2] < 0.38 && curls[3] < 0.38) return 'open';
+      return 'relaxed';
+    }
+
+    function computeRayTarget(origin, dir) {
+      _obsRay.origin.copy(origin); _obsRay.direction.copy(dir).normalize();
+      const r3 = (v) => [Number(v.x.toFixed(2)), Number(v.y.toFixed(2)), Number(v.z.toFixed(2))];
+      let bestScore = Infinity, bestT = 10.0, hitTarget = null, hitEntityId = null, hitSurface = null, robotPart = null; const bestPos = new THREE.Vector3();
+      for (const ent of getSceneRigidEntities()) {
+        const b = APP.bvh?.getEntityBoundsWorld?.(ent); if (!b) continue;
+        _obsHitPt.set(b.center[0], b.center[1], b.center[2]);
+        const proj = _v1.subVectors(_obsHitPt, _obsRay.origin).dot(_obsRay.direction);
+        const coneTol = Math.max(0.14, b.radius + Math.max(0, proj) * 0.085);
+        const perp = _obsRay.distanceToPoint(_obsHitPt);
+        if (proj >= 0.06 && proj < 10.0 && perp < coneTol) {
+          const sc = perp + proj * 0.04;
+          if (sc < bestScore) { bestScore = sc; bestT = proj; hitTarget = ent.name || ent.id; hitEntityId = ent.id; hitSurface = 'object'; bestPos.copy(_obsHitPt); }
+        }
+      }
+      const parts = APP.ik?.getBodyPartsWorld?.();
+      if (parts) {
+        for (const [pName, pArr] of Object.entries(parts)) {
+          if (!Array.isArray(pArr) || pArr.length < 3) continue;
+          _v2.set(pArr[0], pArr[1], pArr[2]);
+          const proj = _v1.subVectors(_v2, _obsRay.origin).dot(_obsRay.direction);
+          const perp = _obsRay.distanceToPoint(_v2);
+          if (proj >= 0.08 && proj < 10.0 && perp < 0.18 + proj * 0.05) {
+            const sc = perp + proj * 0.04;
+            if (sc < bestScore) { bestScore = sc; bestT = proj; hitTarget = `robot_${pName}`; hitSurface = 'robot'; robotPart = pName; bestPos.copy(_v2); }
+          }
+        }
+      }
+      if (!hitTarget && _obsRay.direction.y < -0.02) {
+        const tFloor = (0 - _obsRay.origin.y) / _obsRay.direction.y;
+        if (tFloor > 0.08 && tFloor < 9.5) { _obsHitPt.copy(_obsRay.origin).addScaledVector(_obsRay.direction, tFloor); bestT = tFloor; hitTarget = 'floor_spot'; hitSurface = 'floor'; bestPos.copy(_obsHitPt); }
+      }
+      return hitTarget ? { target: hitTarget, entity_id: hitEntityId, surface: hitSurface, robot_part: robotPart, hit_pos: r3(bestPos), dist_m: Number(bestT.toFixed(2)) } : null;
+    }
+
+    function getUserHeldEntity() {
+      for (const side of ['left', 'right', 'dhand']) {
+        const slot = APP.hands?.[side];
+        if (slot?.heldEntity && !isEntityHeldByRobot(slot.heldEntity)) return slot.heldEntity;
+      }
+      for (const e of (APP.entities || [])) {
+        if (e && e.isHeld && !isEntityHeldByRobot(e)) return e;
+      }
+      return null;
+    }
+
+    function observeUserHandsAndActivity(dt, nowMs) {
+      const extGet = APP.getHandStateBySide && !APP._botProvidedHandObserver ? APP.getHandStateBySide : null;
+      for (const side of ['left', 'right']) {
+        const slot = APP.hands?.[side], st = obsHandState[side], ext = extGet ? extGet(side) : null;
+        st.xrHand = slot?.xrHand || null; st.hand = slot?.xrHand || null;
+        if (ext && ext.isTracked) {
+          st.isTracked = true; st.isPinching = !!ext.isPinching;
+          st.activePinchPos.copy(ext.activePinchPos || slot.pos); st.pinchTipPos.copy(ext.pinchTipPos || slot.pos);
+          st.smoothVel.copy(ext.smoothVel || _v1.set(0, 0, 0)); st.handPoseLabel = ext.handPoseLabel || 'relaxed';
+          st.isWaving = !!ext.isWaving; st.isBeckoning = !!ext.isBeckoning; st.pointingInfo = ext.pointingInfo || null; st.pointingAt = ext.pointingAt || null;
+          if (st.pointingInfo?.hit_pos) { if (!pointerState.lastWorldPos) pointerState.lastWorldPos = new THREE.Vector3(); pointerState.lastWorldPos.set(...st.pointingInfo.hit_pos); pointerState.lastTimeMs = nowMs; if (st.pointingInfo.entity_id) pointerState.lastEntityId = st.pointingInfo.entity_id; }
+        } else {
+          if (!slot?.active) { st.isTracked = false; st.isPinching = false; st.isWaving = false; st.isBeckoning = false; st.isOfferingHandshake = false; st.pointingAt = null; st.pointingInfo = null; continue; }
+          st.isTracked = true; st.isPinching = !!(slot.pinching || slot.trigger);
+          st.pinchTipPos.copy(slot.isHand ? (slot.fingerTips?.index || slot.pos) : slot.pos);
+          const jMcp = slot.xrHand?.joints?.['middle-finger-metacarpal'], jWrist = slot.xrHand?.joints?.['wrist'];
+          if (jMcp?.visible && jWrist?.visible) st.activePinchPos.lerpVectors(jWrist.position, jMcp.position, 0.58); else st.activePinchPos.copy(slot.pos);
+          if (dt > 1e-4) { _v3.subVectors(st.activePinchPos, st.prevPinchPos).divideScalar(dt); st.smoothVel.lerp(_v3, 0.45); }
+          st.prevPinchPos.copy(st.activePinchPos);
+
+          if (slot.isHand && slot.xrHand?.joints) {
+            const j = slot.xrHand.joints;
+            for (let f = 0; f < 5; f++) {
+              const ch = FINGER_CHAINS_XR[f], j0 = j[ch[0]], j1 = j[ch[1]], j2 = j[ch[2]], j3 = j[ch[3]];
+              if (j0 && j1 && j2 && j3 && j1.visible && j2.visible && j3.visible) {
+                _v1.subVectors(j1.position, j0.position).normalize(); _v2.subVectors(j2.position, j1.position).normalize(); _v3.subVectors(j3.position, j2.position).normalize();
+                _obsCurls[f] = THREE.MathUtils.clamp((Math.acos(THREE.MathUtils.clamp(_v1.dot(_v2), -1, 1)) + Math.acos(THREE.MathUtils.clamp(_v2.dot(_v3), -1, 1))) * 0.72, 0.02, 1.45);
+              }
+            }
+            st.handPoseLabel = classifyFingerShape(_obsCurls, st.isPinching);
+          } else {
+            st.handPoseLabel = st.isPinching ? 'pinch' : (slot.grip ? 'fist' : 'relaxed');
+          }
+
+          const hFwdH = _v1.set(APP.headFwd.x, 0, APP.headFwd.z).normalize();
+          const velToward = -st.smoothVel.dot(hFwdH), velSide = Math.abs(st.smoothVel.x * hFwdH.z - st.smoothVel.z * hFwdH.x);
+          st.isWaving = (st.handPoseLabel === 'open' && st.activePinchPos.y > 1.15 && velSide > 0.45);
+          if (st.activePinchPos.y > 0.78 && st.activePinchPos.y < 1.75 && velToward > 0.24 && !slot.heldEntity) st.beckonScore = Math.min(2.0, st.beckonScore + dt * 3.8);
+          else st.beckonScore = Math.max(0, st.beckonScore - dt * 1.6);
+          st.isBeckoning = st.beckonScore > 0.48;
+
+          st.pointingAt = null; st.pointingInfo = null;
+          if (st.handPoseLabel === 'point' && slot.xrHand?.joints) {
+            const jTip = slot.xrHand.joints['index-finger-tip'], jBase = slot.xrHand.joints['index-finger-metacarpal'] || slot.xrHand.joints['index-finger-phalanx-proximal'];
+            if (jTip?.visible && jBase?.visible) {
+              _v4.subVectors(jTip.position, jBase.position);
+              if (_v4.lengthSq() > 1e-6) {
+                if (!st.smoothRayDir) st.smoothRayDir = _v4.clone().normalize();
+                else st.smoothRayDir.lerp(_v4.normalize(), 1 - Math.exp(-14 * dt)).normalize();
+                const pInfo = computeRayTarget(jTip.position, st.smoothRayDir);
+                if (pInfo) { st.pointingInfo = pInfo; st.pointingAt = pInfo.target; if (!pointerState.lastWorldPos) pointerState.lastWorldPos = new THREE.Vector3(); pointerState.lastWorldPos.set(...pInfo.hit_pos); pointerState.lastTimeMs = nowMs; if (pInfo.entity_id) pointerState.lastEntityId = pInfo.entity_id; }
+              }
+            }
+          } else if (!slot.isHand && slot.trigger && !slot.grip && !slot.heldEntity && slot.quat) {
+            _v4.set(0, 0, -1).applyQuaternion(slot.quat).normalize();
+            const pInfo = computeRayTarget(slot.pos, _v4);
+            if (pInfo) { st.pointingInfo = pInfo; st.pointingAt = pInfo.target; if (!pointerState.lastWorldPos) pointerState.lastWorldPos = new THREE.Vector3(); pointerState.lastWorldPos.set(...pInfo.hit_pos); pointerState.lastTimeMs = nowMs; if (pInfo.entity_id) pointerState.lastEntityId = pInfo.entity_id; }
+          }
+        }
+
+        // Detect an empty hand extended toward the robot for a handshake!
+        st.isOfferingHandshake = false;
+        if (st.isTracked && !slot?.heldEntity && (st.handPoseLabel === 'open' || st.handPoseLabel === 'relaxed') && !st.isWaving && !st.pointingInfo) {
+          const hy = st.activePinchPos.y, spd = st.smoothVel.length();
+          if (hy > 0.80 && hy < 1.46 && spd < 0.30) {
+            const dxU = st.activePinchPos.x - APP.headPos.x, dzU = st.activePinchPos.z - APP.headPos.z, reachOut = Math.hypot(dxU, dzU);
+            const toBotX = robot.worldPos.x - APP.headPos.x, toBotZ = robot.worldPos.z - APP.headPos.z, toBotLen = Math.max(0.1, Math.hypot(toBotX, toBotZ));
+            const dotToBot = reachOut > 0.05 ? ((dxU * toBotX + dzU * toBotZ) / (reachOut * toBotLen)) : 0;
+            if (reachOut > 0.33 && dotToBot > 0.52) st.isOfferingHandshake = true;
+          }
+        }
+      }
+
+      const currentUserHeldSet = new Set();
+      for (const side of ['left', 'right', 'dhand']) { const he = APP.hands?.[side]?.heldEntity; if (he && !isEntityHeldByRobot(he)) currentUserHeldSet.add(he); }
+      for (const e of (APP.entities || [])) { if (e && e.isHeld && !isEntityHeldByRobot(e)) currentUserHeldSet.add(e); }
+      for (const prevEnt of _prevUserHeldSet) { if (!currentUserHeldSet.has(prevEnt)) { prevEnt._userReleasedMs = nowMs; teacherObserver.recordEvent(`User released ${prevEnt.name || prevEnt.id}`, { action: 'place', object_id: prevEnt.name || prevEnt.id }); } }
+      for (const curEnt of currentUserHeldSet) { if (!_prevUserHeldSet.has(curEnt)) teacherObserver.recordEvent(`User picked up ${curEnt.name || curEnt.id}`, { action: 'pick_up', object_id: curEnt.name || curEnt.id }); }
+      _prevUserHeldSet = currentUserHeldSet;
+
+      const posture = APP.headPos.y < 1.24 ? 'crouching' : 'standing';
+      if (posture !== teacherObserver.lastPosture) { teacherObserver.lastPosture = posture; teacherObserver.recordEvent(`User ${posture === 'crouching' ? 'crouched down' : 'stood up'}`, { action: 'posture', target: posture }); }
+      const acts = []; if (posture === 'crouching') acts.push('crouching');
+      for (const side of ['left', 'right']) {
+        const hs = obsHandState[side], slot = APP.hands?.[side];
+        const slotEnt = slot?.heldEntity && !isEntityHeldByRobot(slot.heldEntity) ? slot.heldEntity : null;
+        const heldId = slotEnt ? (slotEnt.name || slotEnt.id) : null;
+        hs.prevHeldId = heldId;
+        if (!hs.isTracked) continue;
+        if (heldId) acts.push(`holding ${heldId} (${side})`);
+        else if (hs.isOfferingHandshake) acts.push(`offering handshake (${side})`);
+        else if (hs.isBeckoning) { acts.push(`beckoning robot to come (${side})`); teacherObserver.recordEvent('User beckoned robot to come closer', { action: 'come_here', hand: side }); }
+        else if (hs.isWaving) { acts.push(`waving (${side})`); teacherObserver.recordEvent(`User waved ${side} hand`, { action: 'wave', hand: side }); }
+        else if (hs.pointingInfo) { acts.push(`pointing at ${hs.pointingInfo.target}`); teacherObserver.recordEvent(`User pointed at ${hs.pointingInfo.target}`, { action: 'point_at', target: hs.pointingInfo.target, pos: hs.pointingInfo.hit_pos }); }
+        else if (hs.handPoseLabel !== 'relaxed') acts.push(`${hs.handPoseLabel} (${side})`);
+      }
+      teacherObserver.currentActivity = acts.length ? acts.join(', ') : 'standing_idle';
+
+      if (robot.copyTeacherActive && !C.fn.isActionBusy?.() && nowMs - robot.lastCopyMs > 160) {
+        robot.lastCopyMs = nowMs;
+        if (posture !== robot.lastCopyPosture) { robot.lastCopyPosture = posture; C.fn.setPosture?.(posture === 'crouching' ? 'crouch' : 'stand'); return; }
+        const hR = obsHandState.right, hL = obsHandState.left;
+        if (hR.isTracked && hR.pointingInfo) { C.fn.pointAt?.(hR.pointingInfo.entity_id || hR.pointingInfo.target, hR.pointingInfo.hit_pos, 'left', 0.8); return; }
+        if (hL.isTracked && hL.pointingInfo) { C.fn.pointAt?.(hL.pointingInfo.entity_id || hL.pointingInfo.target, hL.pointingInfo.hit_pos, 'right', 0.8); return; }
+        if (hL.isTracked || hR.isTracked) {
+          const kf = { duration: 0.24, head: { look_at: 'teacher' } };
+          const mapArm = (hs, robotSide) => {
+            if (!hs?.isTracked) return null;
+            const s = robotSide === 'left' ? 1 : -1, hFwd = APP.headFwd || new THREE.Vector3(0, 0, -1), fLen = Math.hypot(hFwd.x, hFwd.z) || 1;
+            const fx = hFwd.x / fLen, fz = hFwd.z / fLen, rx = -fz, rz = fx, dx = hs.activePinchPos.x - APP.headPos.x, dz = hs.activePinchPos.z - APP.headPos.z;
+            return { forward: Number(THREE.MathUtils.clamp(dx * fx + dz * fz, -0.15, 0.55).toFixed(2)), side: Number((s * THREE.MathUtils.clamp((hs.handedness === 'right' ? -(dx * rx + dz * rz) : (dx * rx + dz * rz)), -0.20, 0.52)).toFixed(2)), up: Number(THREE.MathUtils.clamp(1.56 - (APP.headPos.y - hs.activePinchPos.y), 0.35, 1.85).toFixed(2)), fingers: hs.handPoseLabel };
+          };
+          if (hR.isTracked) kf.left_arm = mapArm(hR, 'left');
+          if (hL.isTracked) kf.right_arm = mapArm(hL, 'right');
+          C.fn.improviseMotion?.('aware_copy_teacher', [kf], false, true);
+        }
+      }
+    }
+
+    if (!APP.getHandStateBySide) {
+      APP._botProvidedHandObserver = true;
+      APP.handStates = [obsHandState.left, obsHandState.right];
+      APP.getHandStateBySide = (side) => (side === 'left' ? obsHandState.left : side === 'right' ? obsHandState.right : null);
+    }
+    const getLastPointedSpot = () => (pointerState.lastWorldPos ? [Number(pointerState.lastWorldPos.x.toFixed(3)), Number(pointerState.lastWorldPos.y.toFixed(3)), Number(pointerState.lastWorldPos.z.toFixed(3))] : null);
+    APP.getLastPointedSpot = APP.getLastPointedSpot || getLastPointedSpot;
+
+    // ==================================================================
+    // 2. FACIAL ANIMATION, GAZE & CREATION AURA VFX
+    // ==================================================================
+    function discoverFacialMorphTargets(model) {
+      facialState.morphMeshes = []; if (!model) return;
+      model.traverse((n) => { if (n.isMesh && n.morphTargetDictionary && Array.isArray(n.morphTargetInfluences)) facialState.morphMeshes.push({ mesh: n, dict: n.morphTargetDictionary }); });
+    }
+    function setMorphByAliases(item, aliases, val) {
+      const inf = item.mesh.morphTargetInfluences, dict = item.dict;
+      for (const key of Object.keys(dict)) { const low = key.toLowerCase(); if (aliases.some((a) => low.includes(a))) { const idx = dict[key]; if (idx !== undefined && inf[idx] !== undefined) inf[idx] = THREE.MathUtils.clamp(val, 0, 1); } }
+    }
+    function updateFacialAndGazeSystem(dt, elapsedSec, isSpeakingNow, speechAmp) {
+      facialState.blinkTimer -= dt;
+      if (facialState.blinkTimer <= 0) { facialState.blinkTimer = 2.4 + Math.random() * 3.2; facialState.blinkAmount = 1.0; }
+      else facialState.blinkAmount = Math.max(0, facialState.blinkAmount - dt * 9.5);
+      facialState.saccadeTimer -= dt;
+      if (facialState.saccadeTimer <= 0) {
+        facialState.saccadeTimer = 1.4 + Math.random() * 2.2;
+        if (embodiedSelf.affect.thinking > 0.35) { facialState.gazeOffsetYaw = (Math.random() > 0.5 ? 1 : -1) * (0.14 + Math.random() * 0.10); facialState.gazeOffsetPitch = -0.14 - Math.random() * 0.06; }
+        else { facialState.gazeOffsetYaw = (Math.random() - 0.5) * 0.03; facialState.gazeOffsetPitch = (Math.random() - 0.5) * 0.02; }
+      }
+      const kFace = 1 - Math.exp(-16 * dt);
+      facialState.jawOpen = THREE.MathUtils.lerp(facialState.jawOpen, isSpeakingNow ? THREE.MathUtils.clamp(0.18 + speechAmp * 0.72 + Math.sin(elapsedSec * 16) * 0.14, 0, 0.92) : 0, kFace);
+      facialState.smile = THREE.MathUtils.lerp(facialState.smile, THREE.MathUtils.clamp(0.12 + embodiedSelf.affect.valence * 0.45 + embodiedSelf.affect.warmth * 0.18, 0, 0.85), kFace);
+      facialState.eyeWide = THREE.MathUtils.lerp(facialState.eyeWide, embodiedSelf.affect.surprise, kFace);
+      facialState.browUp = THREE.MathUtils.lerp(facialState.browUp, THREE.MathUtils.clamp(embodiedSelf.affect.surprise * 0.8 + (speechState.intent === 'question' ? 0.45 : 0) + (embodiedSelf.affect.curiosity > 0.65 ? 0.25 : 0), 0, 0.9), kFace);
+      facialState.browFurrow = THREE.MathUtils.lerp(facialState.browFurrow, THREE.MathUtils.clamp(embodiedSelf.affect.thinking * 0.55 + (embodiedSelf.affect.certainty < 0.45 ? 0.35 : 0), 0, 0.85), kFace);
+      if (facialState.morphMeshes.length) {
+        for (const item of facialState.morphMeshes) {
+          setMorphByAliases(item, ['jawopen', 'mouthopen', 'viseme_aa', 'viseme_o'], facialState.jawOpen);
+          setMorphByAliases(item, ['mouthsmile', 'smile', 'happy'], facialState.smile);
+          setMorphByAliases(item, ['eyeblink', 'blink'], facialState.blinkAmount);
+          setMorphByAliases(item, ['eyewide', 'surprise'], facialState.eyeWide);
+          setMorphByAliases(item, ['browinnerup', 'browouterup', 'browup'], facialState.browUp);
+          setMorphByAliases(item, ['browdown', 'frown'], facialState.browFurrow);
+        }
+      }
+    }
+
+    const magicGroup = new THREE.Group(); magicGroup.name = 'ROBOT_MAGIC_CAST_FX'; magicGroup.visible = false;
+    const magicRingA = new THREE.Mesh(new THREE.TorusGeometry(0.16, 0.008, 8, 32), new THREE.MeshBasicMaterial({ color: 0x00f0b4, transparent: true, opacity: 0.72, wireframe: true, blending: THREE.AdditiveBlending, depthWrite: false }));
+    const magicRingB = new THREE.Mesh(new THREE.TorusGeometry(0.11, 0.006, 8, 28), new THREE.MeshBasicMaterial({ color: 0x38bdf8, transparent: true, opacity: 0.78, blending: THREE.AdditiveBlending, depthWrite: false }));
+    const magicOrb = new THREE.Mesh(new THREE.OctahedronGeometry(0.055, 1), new THREE.MeshBasicMaterial({ color: 0x7ef7d4, wireframe: true, transparent: true, opacity: 0.85, blending: THREE.AdditiveBlending, depthWrite: false }));
+    const MAGIC_SPARK_N = 36, sparkPos = new Float32Array(MAGIC_SPARK_N * 3), sparkGeo = new THREE.BufferGeometry(); sparkGeo.setAttribute('position', new THREE.BufferAttribute(sparkPos, 3));
+    const magicSparks = new THREE.Points(sparkGeo, new THREE.PointsMaterial({ color: 0x38bdf8, size: 0.022, transparent: true, opacity: 0.9, blending: THREE.AdditiveBlending, depthWrite: false }));
+    magicGroup.add(magicRingA, magicRingB, magicOrb, magicSparks); scene.add(magicGroup);
+    function updateMagicAura(elapsedSec) {
+      const active = !!(robot.generatingActive && robot.ready && C.isEnabled()); magicGroup.visible = active; if (!active) return;
+      C.robotLocalToWorld(0, 1.24 - robot.curHipCrouch, 0.42, _v1); magicGroup.position.lerp(_v1, 0.25); magicGroup.lookAt(robot.generatingPos);
+      magicRingA.rotation.z = elapsedSec * 2.8; magicRingB.rotation.z = -elapsedSec * 3.6; magicRingB.rotation.x = Math.sin(elapsedSec * 2.2) * 0.6;
+      magicOrb.rotation.y = elapsedSec * 4.2; magicOrb.rotation.x = elapsedSec * 2.6; magicOrb.scale.setScalar(0.88 + Math.sin(elapsedSec * 7.5) * 0.16);
+      const arr = sparkGeo.attributes.position.array;
+      for (let i = 0; i < MAGIC_SPARK_N; i++) { const a = elapsedSec * 3.0 + i * 0.55, r = 0.10 + (i % 5) * 0.038; arr[i * 3] = Math.cos(a) * r; arr[i * 3 + 1] = Math.sin(a * 1.3 + i) * r * 0.75; arr[i * 3 + 2] = Math.sin(elapsedSec * 2.4 + i) * 0.14 + 0.12; }
+      sparkGeo.attributes.position.needsUpdate = true;
+    }
+
+    // ==================================================================
+    // 3. SPEECH INTENT & FULL GEOMETRIC WORLD PERCEPTION
+    // ==================================================================
+    function ensureFacingUserForSpeech() {
+      if (!robot.ready || robot.mountTask || robot.hangTask || robot.walkTarget.active || C.fn.isActionBusy?.() || !APP.headPos) return;
+      const now = performance.now();
+      const angToUser = normalizeAngle(Math.atan2(APP.headPos.x - robot.worldPos.x, APP.headPos.z - robot.worldPos.z) - robot.bodyYaw);
+      if (Math.abs(angToUser) > 1.25 && now - embodiedSelf.social.lastBodyTurnMs > 4500) {
+        embodiedSelf.social.lastBodyTurnMs = now;
+        C.fn.turnInPlace?.(Math.atan2(APP.headPos.x - robot.worldPos.x, APP.headPos.z - robot.worldPos.z));
+      }
+      if (!robot.lookUserForced) C.fn.setLookTarget?.('teacher', false);
+    }
+
+    function notifySpeech(text) {
+      const raw = String(text || '').trim(), low = raw.toLowerCase(), now = performance.now();
+      if (!raw) return;
+      ensureFacingUserForSpeech();
+      const norm = low.replace(/[^a-z0-9\u0600-\u06FF]+/g, ' ').trim();
+      if (norm && norm === speechState.lastNotifiedNorm && now - speechState.lastNotifiedMs < 2200) return;
+      speechState.lastNotifiedNorm = norm; speechState.lastNotifiedMs = now;
+      speechState.startedAt = now; speechState.until = now + Math.max(1600, Math.min(8500, raw.length * 62));
+
+      speechState.semanticGesture = 'none'; speechState.emotionalTone = 'neutral'; speechState.magnitude = null;
+      if (/\b(tiny|small|little|micro|narrow|short|صغير|صغيرة|قليل)\b/i.test(low)) { speechState.semanticGesture = 'small_size'; speechState.magnitude = 'small'; }
+      else if (/\b(huge|big|large|massive|wide|tall|enormous|كبير|كبيرة|ضخم)\b/i.test(low)) { speechState.semanticGesture = 'large_size'; speechState.magnitude = 'large'; }
+      else if (/\b(far|near|close|distance|behind|left|right|above|below|there|here|بعيد|قريب|هنا|هناك|يسار|يمين|فوق|تحت)\b/i.test(low)) speechState.semanticGesture = 'spatial_reference';
+      else if (/\b(first|second|third|step|because|therefore|means|example|compare|versus|option|أولا|ثانيا|مثال|يعني)\b/i.test(low)) speechState.semanticGesture = 'structured_explanation';
+      else if (/\b(wait|maybe|perhaps|not sure|i think|let me think|possibly|hmm|wonder|ربما|انتظر|أعتقد)\b/i.test(low)) speechState.semanticGesture = 'thinking_uncertain';
+
+      const canGesture = (robot.mode === 'idle' && !C.fn.isActionBusy?.() && !robot.walkTarget.active);
+      if (/\b(look at|over there|right there|here is|see this|behind you|to the left|to the right|above|created|spawned|انظر|هنا|هناك)\b/i.test(low)) {
+        speechState.intent = 'spatial';
+        if (canGesture && !robot.generatingActive) {
+          const tgt = low.includes('left') ? 'left' : low.includes('right') ? 'right' : low.includes('behind') ? 'behind' : low.includes('above') || low.includes('up') ? 'up' : (pointerState.lastEntityId || APP.lastEntityId || null);
+          if (tgt) C.fn.pointAt?.(tgt, null, 'auto', 2.4);
+        }
+        return;
+      }
+      if (/\b(no|nope|nah|disagree|never|not really|incorrect|wrong|لا|مستحيل|غير صحيح)\b/i.test(low)) {
+        speechState.intent = 'disagree'; if (canGesture) C.fn.composeDynamicGesture?.('disagree', 1.0);
+      } else if (/\b(yes|yeah|sure|agree|exactly|of course|right|definitely|totally|absolutely|نعم|حسنا|موافق|بالطبع|أكيد)\b/i.test(low)) {
+        speechState.intent = 'agree'; if (canGesture) C.fn.composeDynamicGesture?.('agree', 1.0);
+      } else if (/\b(sorry|unfortunately|disappointed|cannot|can't|failed|unable|sad|missed|oh no|آسف|للأسف|عذرا|لا أستطيع)\b/i.test(low)) {
+        speechState.emotionalTone = 'apologetic'; speechState.intent = 'apologetic';
+        embodiedSelf.affect.arousal *= 0.72;
+        if (canGesture) C.fn.composeDynamicGesture?.('disappointed', 1.0);
+      } else if (/\b(don't know|not sure|no idea|beats me|who knows|shrug|لا أدري|لا أعرف)\b/i.test(low)) {
+        speechState.intent = 'uncertain'; if (canGesture) C.fn.composeDynamicGesture?.('shrug', 1.0);
+      } else if (/\b(care|glad|happy to help|understand|feel|appreciate|welcome|thank you|thanks|أهلا|شكرا|أقدر)\b/i.test(low)) {
+        speechState.intent = 'empathy'; if (canGesture) C.fn.composeDynamicGesture?.('empathy', 0.95);
+      } else if (/!|awesome|great|amazing|wow|cool|fantastic|love|رائع|ممتاز|جميل|مذهل/i.test(low)) {
+        speechState.emotionalTone = 'excited'; speechState.intent = 'excited';
+        embodiedSelf.affect.arousal = Math.min(1, embodiedSelf.affect.arousal + 0.30);
+        embodiedSelf.affect.valence = Math.min(1, embodiedSelf.affect.valence + 0.22);
+        if (canGesture) C.fn.composeDynamicGesture?.('excited', 1.1);
+      } else if (/\?|why|what|where|how|who|curious|interesting|wonder|هل|لماذا|أين|كيف|مثير/i.test(low)) {
+        speechState.emotionalTone = 'question'; speechState.intent = 'question';
+        embodiedSelf.affect.thinking = Math.max(embodiedSelf.affect.thinking, 0.60);
+        if (canGesture) C.fn.composeDynamicGesture?.(speechState.semanticGesture === 'thinking_uncertain' ? 'thinking' : 'curious', 0.95);
+      } else if (/^(hi|hello|hey|greetings|welcome|salam|marhaba|مرحبا|أهلا|اهلا|السلام)/i.test(low)) {
+        speechState.intent = 'greeting'; if (canGesture) C.fn.composeDynamicGesture?.('wave', 1.0);
+      } else {
+        speechState.intent = 'explain'; if (canGesture && speechState.semanticGesture === 'structured_explanation') C.fn.composeDynamicGesture?.('compare', 0.90);
+      }
+    }
+
+    function speakWithExpression(text) {
+      const clean = String(text || '').trim(); if (!clean) return;
+      const now = performance.now(), norm = clean.toLowerCase().replace(/[^a-z0-9\u0600-\u06FF]+/g, ' ').trim();
+      if (norm && norm === speechState.lastSpokenNorm && now - speechState.lastSpokenMs < 4500) return;
+      speechState.lastSpokenNorm = norm; speechState.lastSpokenMs = now;
+      notifySpeech(clean);
+      if (liveConnected && APP.botSpeaking) return;
+      try { window.speechSynthesis?.cancel?.(); } catch (_) {}
+      if (typeof APP.speakTTS === 'function') { try { APP.speakTTS(clean, { pitch: personality.ttsPitch, rate: personality.ttsRate }); } catch (_) { APP.speakTTS(clean); } }
+    }
+
+    function buildWorldPerceptionSnapshot(queryTarget = '', detailMode = false) {
+      const hp = APP.headPos || new THREE.Vector3(0, 1.55, 0.2), hf = APP.headFwd || new THREE.Vector3(0, 0, -1), userLookingAt = computeRayTarget(hp, hf);
+      const r3 = (v) => [Number(v.x.toFixed(2)), Number(v.y.toFixed(2)), Number(v.z.toFixed(2))];
+      const r2 = (n) => Number((Number(n) || 0).toFixed(2));
+      const robStatus = APP.ik.getStatus(), yawRad = THREE.MathUtils.degToRad(robStatus.body_yaw_deg || 0);
+      const fwdX = Math.sin(yawRad), fwdZ = Math.cos(yawRad), leftX = Math.cos(yawRad), leftZ = -Math.sin(yawRad);
+      const relDescribe = (wp) => {
+        const dx = wp.x - robot.worldPos.x, dz = wp.z - robot.worldPos.z, dist = r2(Math.hypot(dx, dz)), fwd = dx * fwdX + dz * fwdZ, side = dx * leftX + dz * leftZ;
+        return {
+          dist, dir: Math.abs(fwd) >= Math.abs(side) ? (fwd >= 0 ? 'in_front' : 'behind') : (side >= 0 ? 'to_left' : 'to_right'),
+          forward_m: r2(fwd), left_m: r2(side),
+          reach_hint: dist <= 0.48 && wp.y >= 0.80 ? 'within_arm_reach' : (wp.y < 0.35 && dist <= 0.50) ? 'squat_to_reach' : (dist <= 0.64 && wp.y >= 0.35) ? 'lean_forward_to_reach' : 'walk_closer'
+        };
+      };
+
+      const allRigids = getSceneRigidEntities(), table = getSupportTable();
+      const objects = allRigids.slice(-18).map((o) => {
+        const geo = APP.bvh?.analyzeEntityGeometry?.(o), b = geo ? geo.bounds : APP.bvh?.getEntityBoundsWorld?.(o);
+        const p = b ? new THREE.Vector3(b.center[0], b.center[1], b.center[2]) : C.getEntRoot(o).position;
+        const rel = relDescribe(p);
+        let state = 'free';
+        if (o.heldBy === 'robot_left') state = 'held_by_robot_left';
+        else if (o.heldBy === 'robot_right') state = 'held_by_robot_right';
+        else if (isEntityHeldByRobot(o)) state = 'held_by_robot';
+        else if (o.isHeld) state = 'held_by_user';
+        else if (p.y <= 0.14) state = 'on_floor';
+
+        let restingOn = 'air';
+        if (o.isHeld || isEntityHeldByRobot(o)) restingOn = 'held';
+        else if (b && b.minY <= 0.04) restingOn = 'floor';
+        else if (table && b && p.x >= table.minX && p.x <= table.maxX && p.z >= table.minZ && p.z <= table.maxZ && Math.abs(b.minY - table.topY) < 0.06) restingOn = 'table';
+        else if (b) {
+          for (const other of allRigids) {
+            if (other === o) continue;
+            const ob = APP.bvh?.getEntityBoundsWorld?.(other);
+            if (ob && p.x >= ob.min[0] && p.x <= ob.max[0] && p.z >= ob.min[2] && p.z <= ob.max[2] && Math.abs(b.minY - ob.maxY) < 0.05) { restingOn = other.name || other.id; break; }
+          }
+        }
+
+        const chestW = embodiedSelf.proprioception.chest;
+        let nearCorner = null, nearEdge = null, nearSurf = null;
+        if (geo) {
+          let bdC = Infinity; for (const c of geo.corners) { const d = c.pos.distanceTo(chestW); if (d < bdC) { bdC = d; nearCorner = { label: c.label, pos: r3(c.pos) }; } }
+          let bdE = Infinity; for (const e of geo.edges) { const d = e.mid.distanceTo(chestW); if (d < bdE) { bdE = d; nearEdge = { label: e.label, mid: r3(e.mid), len_m: r2(e.length) }; } }
+          let bdS = Infinity; for (const sf of geo.surfaces) { const d = sf.center.distanceTo(chestW); if (d < bdS) { bdS = d; nearSurf = { face: sf.name, center: r3(sf.center), normal: r3(sf.normal) }; } }
+        }
+
+        const item = {
+          id: o.id, name: o.name, category: o.category,
+          shape: geo ? geo.shape : 'unknown',
+          size_m: b ? [r2(b.size[0]), r2(b.size[1]), r2(b.size[2])] : null,
+          mass_kg: geo ? r2(geo.mass) : 0.6,
+          world_pos: r3(p), min_y: b ? r2(b.minY) : r2(p.y), max_y: b ? r2(b.maxY) : r2(p.y),
+          resting_on: restingOn, can_place_on_top: geo ? geo.canPlaceOnTop : false,
+          recommended_grasp: geo ? (geo.graspPlan.twoHanded ? `two_hands:${geo.graspPlan.style}` : 'one_hand') : 'one_hand',
+          nearest_surface: nearSurf, nearest_edge: nearEdge, nearest_corner: nearCorner,
+          dist_m: rel.dist, relative_to_robot: rel.dir,
+          body_relative: { forward_m: rel.forward_m, left_m: rel.left_m, height_m: r2(p.y), reach_hint: rel.reach_hint },
+          state
+        };
+        if (detailMode && (!queryTarget || scoreNameMatch(queryTarget, o.id, [o.name]) >= 25)) item.full_geometry = APP.bvh.inspectEntityDetailed(o);
+        return item;
+      });
+
+      const rb = getRoomBounds();
+      const dirClearance = (dx, dz) => {
+        let best = 6.0;
+        if (dx > 0.1) best = Math.min(best, (rb.maxX - robot.worldPos.x) / dx);
+        if (dx < -0.1) best = Math.min(best, (rb.minX - robot.worldPos.x) / dx);
+        if (dz > 0.1) best = Math.min(best, (rb.maxZ - robot.worldPos.z) / dz);
+        if (dz < -0.1) best = Math.min(best, (rb.minZ - robot.worldPos.z) / dz);
+        return r2(Math.max(0, best));
+      };
+      const envPlanes = (APP.planes || []).slice(0, 8).map((pl) => ({ semantic: pl.semantic || pl.orientation, orientation: pl.orientation, center: pl.pos ? r3(pl.pos) : null, size_m: pl.box ? [r2(pl.box.max.x - pl.box.min.x), r2(pl.box.max.y - pl.box.min.y), r2(pl.box.max.z - pl.box.min.z)] : null, top_y: pl.box ? r2(pl.box.max.y) : null }));
+      const describeHand = (side) => { const h = obsHandState[side]; if (!h.isTracked) return 'not_visible'; return { pos: r3(h.activePinchPos), pinch_pos: r3(h.pinchTipPos), pose: h.handPoseLabel, waving: h.isWaving, beckoning: h.isBeckoning, offering_handshake: h.isOfferingHandshake, pointing: h.pointingInfo || null }; };
+      const userRel = relDescribe(hp), obsList = C.fn.getWalkObstacles ? C.fn.getWalkObstacles() : [];
+      const wallsAndObstacles = obsList.slice(0, 12).map((o) => ({ id: o.id, kind: o.kind, x_range: [r2(o.minX), r2(o.maxX)], z_range: [r2(o.minZ), r2(o.maxZ)], size_m: [r2(o.maxX - o.minX), r2((o.topY || 0) - (o.bottomY || 0)), r2(o.maxZ - o.minZ)], top_y: r2(o.topY || 0) }));
+
+      return {
+        xr_mode: APP.xrMode || 'none', ar_passthrough: !!APP.isAR,
+        vision_note: APP.isAR ? 'AR passthrough active: physical room pixels hidden by WebXR privacy; attached frame shows studio-lit virtual 3D entities & planes.' : 'Virtual 3D scene rendered with studio fill lighting.',
+        environment: APP.visual?.getEnvironment?.() || 'default', room_bounds: rb,
+        environment_planes: envPlanes, walls_and_obstacles: wallsAndObstacles,
+        clearance_around_robot_m: { front: dirClearance(fwdX, fwdZ), back: dirClearance(-fwdX, -fwdZ), left: dirClearance(leftX, leftZ), right: dirClearance(-leftX, -leftZ) },
+        user: { head_pos: r3(hp), dist_m: userRel.dist, relative_to_robot: userRel.dir, posture: hp.y < 1.24 ? 'crouching' : 'standing', current_activity: teacherObserver.currentActivity, recent_actions: teacherObserver.getRecentEvents(), looking_at: userLookingAt, holding_any: getUserHeldEntity()?.name || null, left_hand: describeHand('left'), right_hand: describeHand('right') },
+        robot: robStatus, facial_state: APP.ik.getFacialState(), spatial_memory: APP.ik.getSpatialMemory(),
+        loaded_modules: Object.keys(APP.modules || {}), available_glb_models: Array.from(APP.importedGLBs?.values?.() || []).map((g) => g.name),
+        fbx_animations_available: APP.fbx.listAnimations(), learned_skills: Object.entries(APP.repoState?.clips || {}).map(([n, c]) => ({ name: n, description: c.description || '' })), objects
+      };
+    }
+
+    // ==================================================================
+    // 4. UNIFIED AI TOOLS & SYSTEM PROMPT
+    // ==================================================================
+    const txtSnapshots = new Map();
+    function modifyExistingEntity(entityId, action, jsCode, summaryNote) {
+      const hit = resolveSceneTarget(entityId || 'latest'), ent = hit?.obj; if (!ent || !ent.group) return { ok: false, error: `Entity "${entityId}" not found.` };
+      const targetGroup = ent.group; targetGroup.updateMatrixWorld(true);
+      const localBox = new THREE.Box3(), invRoot = targetGroup.matrixWorld.clone().invert();
+      targetGroup.traverse((c) => { if (c.isMesh && c.geometry) { c.geometry.computeBoundingBox(); const b = c.geometry.boundingBox.clone(); b.applyMatrix4(invRoot.clone().multiply(c.matrixWorld)); localBox.union(b); } });
+      const size = new THREE.Vector3(), center = new THREE.Vector3(); if (!localBox.isEmpty()) { localBox.getSize(size); localBox.getCenter(center); }
+      const info = { box: localBox, size, center, minY: localBox.min.y, maxY: localBox.max.y, topY: localBox.max.y };
+      try {
+        const V3 = (x = 0, y = 0, z = 0) => new THREE.Vector3(x, y, z);
+        new Function('APP', 'targetGroup', 'THREE', 'V3', 'info', String(jsCode || '').trim().replace(/^```(?:javascript|js)?/i, '').replace(/```$/i, '').trim())(APP, targetGroup, THREE, V3, info);
+        targetGroup.traverse((c) => { if (c.isMesh) { c.castShadow = true; c.receiveShadow = true; c.userData.entity = ent; } });
+        if (summaryNote) { ent.meta = ent.meta || {}; ent.meta.summary = ((ent.meta.summary || '') + '; ' + summaryNote).slice(-180); }
+        APP.lastEntityId = ent.id; APP.bvh?.clearCache?.(); APP.visual?.applyDissolveShader?.(targetGroup, 'materialize');
+        return { ok: true, id: ent.id, name: ent.name, message: `Modified ${ent.name} (${action}).` };
+      } catch (err) { return { ok: false, error: `${err.name}: ${err.message}` }; }
+    }
+    function spawnPictureFrame3D(imgOrB64, title = 'Generated Picture', mimeType = 'image/png') {
+      return new Promise((resolve) => {
+        const img = new Image(); img.crossOrigin = 'anonymous';
+        img.onload = () => {
+          const tex = new THREE.Texture(img); tex.colorSpace = THREE.SRGBColorSpace; tex.needsUpdate = true;
+          const asp = (img.width || 1) / Math.max(1, img.height || 1), h = 0.56, w = Math.min(1.1, Math.max(0.32, h * asp)), grp = new THREE.Group(); grp.name = title;
+          const art = new THREE.Mesh(new THREE.PlaneGeometry(w, h), new THREE.MeshBasicMaterial({ map: tex, side: THREE.DoubleSide })); art.position.y = h * 0.5 + 0.25;
+          const frame = new THREE.Mesh(new THREE.BoxGeometry(w + 0.036, h + 0.036, 0.022), new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.4, metalness: 0.7 })); frame.position.set(0, art.position.y, -0.015);
+          grp.add(frame, art); grp.position.copy(APP.getSpawnPosition ? APP.getSpawnPosition(1.1, true) : new THREE.Vector3(0, 0, -1.1)); grp.lookAt(APP.headPos.x, grp.position.y, APP.headPos.z);
+          const ent = ensureEntityProps(APP.registerEntity(grp, { name: title, category: 'asset_image', grabbable: true, holdable: true, physics: { gravity: false, enabled: true } }));
+          APP.lastEntityId = ent.id; APP.visual?.applyDissolveShader?.(grp, 'materialize'); C.fn.setLookTarget?.(ent.id, false);
+          resolve({ ok: true, id: ent.id, name: ent.name, message: `Displayed picture "${title}".` });
+        };
+        img.onerror = () => resolve({ ok: false, error: 'Failed to decode picture.' });
+        img.src = typeof imgOrB64 === 'string' ? (imgOrB64.startsWith('data:') ? imgOrB64 : `data:${mimeType};base64,${imgOrB64}`) : (imgOrB64?.src || '');
+      });
+    }
+
+    const BRAIN_TOOL_NAMES = new Set(['train_and_remember', 'recall_memory', 'forget_memory', 'record_user_feedback', 'generate_or_show_picture']);
+    const BOT_TOOLS = [
+      { name: 'perceive_world', description: 'Inspect live 3D awareness: robot body parts, joint angles, velocities, balance, room planes/walls/clearances, user pose/pointing, and objects with shapes, sizes, resting_on, nearest edges/corners/surfaces. Pass detail="full" or target for all 8 corners, 12 edges, 6 surfaces.', parameters: { type: 'object', properties: { target: { type: 'string' }, detail: { type: 'string' } } } },
+      { name: 'inspect_object', description: 'Get complete 3D geometry of a specific object: exact shape, size_m, mass_kg, 8 world corners, 12 edges, 6 surface centers & normals, and optimal grasp plan.', parameters: { type: 'object', properties: { target: { type: 'string' } }, required: ['target'] } },
+      { name: 'change_robot_model', description: 'Change the robot 3D character model (.glb URL, repo asset name, "default" for Xbot, or "picker").', parameters: { type: 'object', properties: { model: { type: 'string' } }, required: ['model'] } },
+      { name: 'walk_to', description: 'Walk using A* wall/obstacle avoidance to user, home, any entity, [x, z], or relative direction + distance_m.', parameters: { type: 'object', properties: { target: { type: 'string' }, x: { type: 'number' }, z: { type: 'number' }, direction: { type: 'string' }, distance_m: { type: 'number' }, style: { type: 'string' } } } },
+      { name: 'turn_to', description: 'Pivot robot body and feet smoothly toward target ("around", "left", "right", "user", entity) or angle_deg.', parameters: { type: 'object', properties: { target: { type: 'string' }, angle_deg: { type: 'number' }, relative: { type: 'boolean' } } } },
+      { name: 'set_posture', description: 'Change full-body posture: "stand", "crouch", "sit", "kneel", "lay_back", or "lay_front".', parameters: { type: 'object', properties: { posture: { type: 'string' } }, required: ['posture'] } },
+      { name: 'follow_user', description: 'Follow the user continuously while maintaining comfortable 1.4m social distance.', parameters: { type: 'object', properties: { enabled: { type: 'boolean' } }, required: ['enabled'] } },
+      { name: 'offer_handshake', description: 'Approach the user and extend right hand for a realistic handshake.', parameters: { type: 'object', properties: {} } },
+      { name: 'lean_against_wall', description: 'Walk to a nearby wall or boundary and lean naturally against it.', parameters: { type: 'object', properties: {} } },
+      { name: 'express_gesture', description: 'Perform a natural, non-repetitive improvised full-body gesture matching a social concept: "wave", "curious", "agree", "disagree", "disappointed", "excited", "thinking", "shrug", "empathy", "compare", "proud".', parameters: { type: 'object', properties: { concept: { type: 'string' }, intensity: { type: 'number' } }, required: ['concept'] } },
+      { name: 'improvise_motion', description: 'Improvise creative, expressive full-body, spine, head, arm, finger & foot keyframe choreography.', parameters: { type: 'object', properties: { intent: { type: 'string' }, base_fbx: { type: 'string' }, hold: { type: 'boolean' }, loop: { type: 'boolean' }, queue: { type: 'boolean' }, keyframes: { type: 'array', items: { type: 'object' } } }, required: ['intent', 'keyframes'] } },
+      { name: 'interact_physics', description: 'Shape-aware BVH physical interaction (auto 1-hand or 2-hand rim/tray/pole/box/sphere grasp): pick_up, rotate_wheel, swap_hands, touch, pet, poke, push, hit, shake, place_on_table, place_on_object, place_at_pos, hand_to_user, toss_to_user, throw_at, kick, clap_objects, release.', parameters: { type: 'object', properties: { action: { type: 'string' }, object_id: { type: 'string' }, hand: { type: 'string' }, target: { type: 'string' }, target_pos: { type: 'array', items: { type: 'number' } }, speed: { type: 'number' } }, required: ['action'] } },
+      { name: 'rotate_held_object', description: 'Rotate a currently held object smoothly with both hands like a steering wheel or spin/tilt with one hand.', parameters: { type: 'object', properties: { angle_deg: { type: 'number' }, axis: { type: 'string' }, speed_deg: { type: 'number' }, target: { type: 'string' } } } },
+      { name: 'perform_sequence', description: 'Execute a multi-step physical & choreography sequence continuously.', parameters: { type: 'object', properties: { steps: { type: 'array', items: { type: 'object' } } }, required: ['steps'] } },
+      { name: 'point_at', description: 'Point index finger accurately at any scene object, user, direction ("up", "down", "left", "right", "behind"), self body part, or [x,y,z].', parameters: { type: 'object', properties: { target: { type: 'string' }, target_pos: { type: 'array', items: { type: 'number' } }, hand: { type: 'string' }, duration: { type: 'number' } } } },
+      { name: 'look_at', description: 'Turn head/neck toward a target entity, user, or [x,y,z].', parameters: { type: 'object', properties: { target: { type: 'string' }, target_pos: { type: 'array', items: { type: 'number' } } } } },
+      { name: 'mount_on', description: 'Sit on, straddle, or stand on top of any large entity/furniture.', parameters: { type: 'object', properties: { target: { type: 'string' }, mode: { type: 'string' } }, required: ['target'] } },
+      { name: 'use_object', description: 'Pick up and use/play a prop or mount furniture.', parameters: { type: 'object', properties: { object_id: { type: 'string' }, action: { type: 'string' } } } },
+      { name: 'hang_on_bar', description: 'Walk under a high bar and hang with both hands.', parameters: { type: 'object', properties: { bar_id: { type: 'string' }, style: { type: 'string' } } } },
+      { name: 'copy_teacher', description: 'Mirror user hand positions & posture. mode="live" | "stop".', parameters: { type: 'object', properties: { mode: { type: 'string' } }, required: ['mode'] } },
+      { name: 'set_ik_handles', description: 'Show or hide draggable 3D IK handle spheres on robot joints.', parameters: { type: 'object', properties: { visible: { type: 'boolean' } }, required: ['visible'] } },
+      { name: 'relax_pose', description: 'Stop current action and smoothly return to natural relaxed pose.' },
+      { name: 'fbx_inspired_action', description: 'Play an FBX reference animation or styled walk from the repo.', parameters: { type: 'object', properties: { intent: { type: 'string' }, target: { type: 'string' }, speed: { type: 'number' }, loop: { type: 'boolean' } }, required: ['intent'] } },
+      { name: 'spawn_fbx', description: 'Spawn an .fbx character/prop into the room.', parameters: { type: 'object', properties: { filename: { type: 'string' }, x: { type: 'number' }, y: { type: 'number' }, z: { type: 'number' } }, required: ['filename'] } },
+      { name: 'learn_skill', description: 'Save current pose as a named skill.', parameters: { type: 'object', properties: { name: { type: 'string' }, description: { type: 'string' }, duration: { type: 'number' } }, required: ['name', 'description'] } },
+      { name: 'play_clip', description: 'Replay a saved skill by name.', parameters: { type: 'object', properties: { name: { type: 'string' }, speed: { type: 'number' } }, required: ['name'] } },
+      { name: 'create_procedural_object', description: 'Create a detailed multi-part custom 3D Three.js object via js_code.', parameters: { type: 'object', properties: { name: { type: 'string' }, js_code: { type: 'string' }, holdable: { type: 'boolean' } }, required: ['name', 'js_code'] } },
+      { name: 'modify_entity', description: 'Modify an existing entity via js_code.', parameters: { type: 'object', properties: { entity_id: { type: 'string' }, action: { type: 'string' }, js_code: { type: 'string' } }, required: ['entity_id', 'js_code'] } },
+      { name: 'run_world_fx', description: 'Execute room-scale custom Three.js js_code.', parameters: { type: 'object', properties: { name: { type: 'string' }, js_code: { type: 'string' } }, required: ['name', 'js_code'] } },
+      { name: 'generate_or_show_picture', description: 'Generate or edit a picture via free Qwen AI ("generate" | "edit") as a 3D frame.', parameters: { type: 'object', properties: { mode: { type: 'string' }, prompt: { type: 'string' } }, required: ['mode', 'prompt'] } },
+      { name: 'open_portal', description: 'Open a stereo 3D portal.', parameters: { type: 'object', properties: { world: { type: 'string' }, style: { type: 'string' } } } },
+      { name: 'set_environment', description: 'Change environment (default, matrix_black, construct_gray, 360:<name>).', parameters: { type: 'object', properties: { environment: { type: 'string' } }, required: ['environment'] } },
+      { name: 'run_instruction', description: 'Run any built-in instruction ability.', parameters: { type: 'object', properties: { command: { type: 'string' } }, required: ['command'] } },
+      { name: 'spawn_repo_asset', description: 'Spawn any .glb, image, or video asset from repo or imports.', parameters: { type: 'object', properties: { name: { type: 'string' } }, required: ['name'] } },
+      { name: 'train_and_remember', description: 'Save a permanent lesson or rule into self-improving memory.', parameters: { type: 'object', properties: { input: { type: 'string' }, rule: { type: 'string' }, domain: { type: 'string' } }, required: ['rule'] } },
+      { name: 'recall_memory', description: 'Inspect self-improving brain memory.', parameters: { type: 'object', properties: { query: { type: 'string' } } } },
+      { name: 'forget_memory', description: 'Forget a learned rule matching keyword.', parameters: { type: 'object', properties: { query: { type: 'string' } }, required: ['query'] } },
+      { name: 'record_user_feedback', description: 'Record praise or correction from the user.', parameters: { type: 'object', properties: { positive: { type: 'boolean' }, note: { type: 'string' } }, required: ['positive'] } },
+      { name: 'list_txt_files', description: 'List .txt files & abilities.', parameters: { type: 'object', properties: { filter: { type: 'string' } } } },
+      { name: 'read_txt_file', description: 'Read any .txt file.', parameters: { type: 'object', properties: { filename: { type: 'string' } }, required: ['filename'] } },
+      { name: 'edit_txt_file', description: 'Edit any .txt module and reload live.', parameters: { type: 'object', properties: { filename: { type: 'string' }, patch_or_content: { type: 'string' }, run_sandbox: { type: 'boolean' } }, required: ['filename', 'patch_or_content'] } },
+      { name: 'rollback_txt_file', description: 'Rollback an edited .txt file.', parameters: { type: 'object', properties: { filename: { type: 'string' } }, required: ['filename'] } }
+    ];
+
+    const DELEGATE_AI_TOOL = {
+      name: 'delegate_ai_generation',
+      description: 'Send custom 3D object modeling, complex simulations, or script editing to the Builder AI model while you answer in voice.',
+      parameters: { type: 'object', properties: { request: { type: 'string' } }, required: ['request'] }
+    };
+
+    function getActiveBotTools(ignoreInstructions, isLiveWS) {
+      const pureAI = typeof ignoreInstructions === 'boolean' ? ignoreInstructions : (APP.instWeight <= 0), liveScope = APP.ai?.getLiveScope ? APP.ai.getLiveScope() : 'system_and_ai';
+      const extraBotTools = C.extraBotTools || new Map();
+      if (isLiveWS && liveScope === 'system_only') {
+        const sysOnly = BOT_TOOLS.filter((t) => !['create_procedural_object', 'modify_entity', 'run_world_fx', 'edit_txt_file'].includes(t.name));
+        for (const entry of extraBotTools.values()) if (entry?.decl?.name && !sysOnly.some((x) => x.name === entry.decl.name)) sysOnly.push(entry.decl);
+        sysOnly.push(DELEGATE_AI_TOOL); return sysOnly;
+      }
+      if (pureAI) return BOT_TOOLS.filter((t) => t.name !== 'run_instruction');
+      const list = [...BOT_TOOLS], seen = new Set(list.map((t) => t.name));
+      for (const entry of extraBotTools.values()) if (entry?.decl?.name && !seen.has(entry.decl.name)) { seen.add(entry.decl.name); list.push(entry.decl); }
+      return list;
+    }
+
+    function startMagicGenerationPose() { robot.generatingActive = true; const sp = APP.getSpawnPosition ? APP.getSpawnPosition(1.1, false) : new THREE.Vector3(0, 1.2, -1.1); robot.generatingPos.copy(sp); }
+    function stopMagicGenerationPose() { robot.generatingActive = false; }
+
+    async function executeDelegateGeneration(reqText) {
+      if (!APP.ai?.chatWithBuilder) return { ok: false, error: 'Builder AI unavailable.' };
+      const pureAI = APP.instWeight <= 0; startMagicGenerationPose();
+      try {
+        const res = await APP.ai.chatWithBuilder({ ignoreInstructions: pureAI, instWeight: APP.instWeight, systemPrompt: buildSystemPrompt(pureAI, APP.instWeight, false), prompt: String(reqText), tools: getActiveBotTools(pureAI, false), imageB64: APP.captureVisionFrame(false), onToolCall: executeToolCall, maxSteps: 6 });
+        return { ok: !!res?.ok, modelUsed: res?.modelId || 'builder', executed: (res?.toolTrace || []).map((t) => t.name), summary: res?.text || res?.error || 'Completed.' };
+      } finally { stopMagicGenerationPose(); }
+    }
+
+    async function executeToolCall(name, args) {
+      const a = args || {}, pureAI = APP.instWeight <= 0;
+      const extraBotTools = C.extraBotTools || new Map();
+      if (name === 'change_robot_model') {
+        const m = String(a.model || '').trim(), low = m.toLowerCase();
+        if (!m || low === 'picker' || low === 'choose' || low === 'browse') { openRobotPickerModal(); return { ok: true, message: 'Opened Robot .GLB picker.' }; }
+        if (low === 'default' || low === 'xbot') { localStorage.removeItem(ROBOT_URL_LS_KEY); return await loadRobotModel(DEFAULT_XBOT_URL, 'Xbot (Default)'); }
+        const matchGlb = Array.from(APP.importedGLBs?.values?.() || []).find((g) => g.cleanName === low.replace(/\.glb$/, '') || g.name.toLowerCase().includes(low));
+        return await loadRobotModel(matchGlb ? matchGlb.url : m, matchGlb?.name || '');
+      }
+      if (name === 'perceive_world' || name === 'get_spatial_awareness') return { ok: true, awareness: buildWorldPerceptionSnapshot(a.target || a.query || '', String(a.detail || '').toLowerCase() === 'full') };
+      if (name === 'inspect_object') { const h = resolveSceneTarget(a.target || 'latest'); return h?.obj ? { ok: true, geometry: APP.bvh.inspectEntityDetailed(h.obj) } : { ok: false, error: 'Object not found.' }; }
+      if (name === 'walk_to') return a.direction !== undefined ? C.fn.walkRelative(a.direction, a.distance_m) : C.fn.walkTo(a.x !== undefined ? a.x : a.target, a.z !== undefined ? a.z : (a.x !== undefined ? undefined : null), null, null, a.style || null);
+      if (name === 'turn_to') return C.fn.turnTo(a.angle_deg !== undefined ? a.angle_deg : (a.target || 'around'), a.relative);
+      if (name === 'set_posture') return C.fn.setPosture(a.posture);
+      if (name === 'follow_user') return C.fn.followUser(a.enabled !== false);
+      if (name === 'offer_handshake') return C.fn.offerHandshake();
+      if (name === 'lean_against_wall') return C.fn.leanAgainstWall();
+      if (name === 'express_gesture') return C.fn.composeDynamicGesture(a.concept || 'curious', a.intensity ?? 1.0) || { ok: true };
+      if (name === 'improvise_motion') return C.fn.improviseMotion(a.intent, a.keyframes, a.loop, a.hold, a.base_fbx, a.queue);
+      if (name === 'interact_physics') return C.fn.interactPhysics(a.action, a.object_id, a.target, a.speed, a.hand, a.target_pos);
+      if (name === 'rotate_held_object') return C.fn.rotateHeldObject(a.angle_deg ?? 95, a.axis || 'wheel', a.speed_deg || 150, a.target || 'auto');
+      if (name === 'perform_sequence') return C.fn.executeSequence(a.steps);
+      if (name === 'point_at' || name === 'tentacle_point') return C.fn.pointAt(a.target, a.target_pos || a.coords, a.hand, a.duration);
+      if (name === 'look_at') { C.fn.setLookTarget(a.target_pos || a.target || 'teacher', true); return { status: 'ok', looking_at: a.target_pos || a.target }; }
+      if (name === 'mount_on') return C.fn.mountOnEntity(a.target, a.mode);
+      if (name === 'use_object') return C.fn.useObject(a.object_id, a.action);
+      if (name === 'hang_on_bar') return await C.fn.hangOnBar(a.bar_id, a.style);
+      if (name === 'copy_teacher') { const m = String(a.mode || 'live').toLowerCase(); robot.copyTeacherActive = !(m === 'stop' || m === 'off'); if (!robot.copyTeacherActive) C.fn.relaxPose(); return { status: 'ok', copy_me_active: robot.copyTeacherActive }; }
+      if (name === 'set_ik_handles') { const v = C.fn.setHandlesVisible(!!a.visible); return { status: 'ok', visible: v }; }
+      if (name === 'relax_pose' || name === 'stop_task') return C.fn.relaxPose(true);
+      if (name === 'fbx_inspired_action') return await APP.fbx.playAsInspiration(a.intent, a);
+      if (name === 'spawn_fbx') return await APP.fbx.spawnFBX(a.filename, a.x, a.y, a.z);
+      if (name === 'learn_skill') return await C.fn.captureCurrentPoseSkill(a.name, a.description, a.duration);
+      if (name === 'play_clip') return C.fn.playClip(a.name, a.speed, a.amplitude, a.joint_offsets);
+      if (name === 'tentacle_grab') return C.fn.interactPhysics('pick_up', a.target || 'latest');
+      if (name === 'tentacle_hand_to_user') return C.fn.interactPhysics('hand_to_teacher', a.target || 'latest');
+      if (name === 'tentacle_release') return C.fn.interactPhysics('release');
+      if (name === 'tentacle_show') { C.fn.setLookTarget(a.target || 'latest', true); return C.fn.pointAt(a.target || 'latest'); }
+      if (name === 'interact_object') { const actMap = { grab: 'pick_up', hold: 'pick_up', bring: 'hand_to_teacher', hand: 'hand_to_teacher', give: 'hand_to_teacher', drop: 'release', inspect: 'touch', show: 'touch' }, mapped = actMap[String(a.action || '').toLowerCase()] || a.action || 'touch'; if (mapped === 'delete' || mapped === 'remove') { const h = resolveSceneTarget(a.target || 'latest'); if (h?.obj) { APP.removeEntity?.(h.obj, true); return { ok: true }; } } return C.fn.interactPhysics(mapped, a.target || 'latest', null, 6.5, 'auto', a.coords); }
+      if (name === 'control_bot') {
+        const act = String(a.action || '').toLowerCase();
+        if (act === 'wave' || act === 'say_hi' || act === 'greet') return C.fn.composeDynamicGesture('wave', 1.0);
+        if (act === 'come_here' || act === 'come') return C.fn.walkTo('come_here');
+        if (act === 'turn_around') return C.fn.turnTo('around'); if (act === 'spin' || act === 'spin_360') return C.fn.turnTo(360, true);
+        if (act === 'face_user' || act === 'look_at_user') return C.fn.turnTo('user');
+        if (act === 'dance') return C.fn.improviseMotion('dance', [{ duration: 0.38, lean_side: 0.14, crouch: 0.1, left_arm: { forward: 0.3, side: 0.35, up: 1.45, fingers: 'open' }, right_arm: { forward: 0.2, side: 0.25, up: 1.15, fingers: 'open' } }, { duration: 0.38, lean_side: -0.14, crouch: 0.05, left_arm: { forward: 0.2, side: 0.25, up: 1.15, fingers: 'open' }, right_arm: { forward: 0.3, side: 0.35, up: 1.45, fingers: 'open' } }], true, false);
+        if (act === 'nod') return C.fn.composeDynamicGesture('agree', 1.0);
+        return { ok: true };
+      }
+      if (name === 'generate_or_show_picture') {
+        const m = String(a.mode || 'generate').toLowerCase(); startMagicGenerationPose();
+        try {
+          if (m === 'generate') { if (!APP.ai?.generateImage) return { ok: false, error: 'Image generator unavailable.' }; APP.ui?.toast?.('Generating picture with Qwen AI...', 2600); const g = await APP.ai.generateImage({ prompt: a.prompt || 'futuristic holographic artifact' }); return g.ok ? await spawnPictureFrame3D(g.imageB64, a.prompt.slice(0, 28), g.mimeType) : g; }
+          if (m === 'edit') { if (!APP.ai?.editImage) return { ok: false, error: 'Image editor unavailable.' }; const b64 = APP.captureVisionFrame(true); if (!b64) return { ok: false, error: 'No scene image captured to edit.' }; const ed = await APP.ai.editImage({ prompt: a.prompt, imageB64: b64 }); return ed.ok ? await spawnPictureFrame3D(ed.imageB64, 'Edited: ' + a.prompt.slice(0, 22), ed.mimeType) : ed; }
+          return { ok: false, error: 'Use mode="generate" or "edit".' };
+        } finally { stopMagicGenerationPose(); }
+      }
+      if (name === 'train_and_remember') { if (!APP.ai?.memory) return { ok: false, error: 'Memory engine unavailable.' }; const out = a.input ? APP.ai.memory.train({ input: a.input, expected: a.rule, domain: a.domain || 'general' }) : { ok: true, lesson: APP.ai.memory.learn({ type: a.type || 'training', taskType: a.domain || 'general', rule: a.rule, source: 'robot_brain' }) }; APP.ui?.toast?.('Brain Learned: ' + String(a.rule).slice(0, 60), 2200); return out; }
+      if (name === 'recall_memory') return APP.ai?.memory ? { ok: true, brain: APP.ai.memory.getBrainSummary(), matched: a.query ? APP.ai.memory.retrieve(a.query, '', 8) : [] } : { ok: false };
+      if (name === 'forget_memory') return APP.ai?.memory ? APP.ai.memory.forget(a.query) : { ok: false };
+      if (name === 'record_user_feedback') return APP.ai?.memory ? { ok: true, recorded: APP.ai.memory.recordFeedback(a.positive ? true : (a.note || 'Correction'), a.note || '') } : { ok: false };
+      if (name === 'delegate_ai_generation') return await executeDelegateGeneration(a.request || '');
+      if ((!pureAI || BRAIN_TOOL_NAMES.has(name)) && extraBotTools.has(name)) return await extraBotTools.get(name).handler(a);
+      if (name === 'create_procedural_object') { if (typeof APP.createProcedural !== 'function') return { ok: false, error: 'APP.createProcedural missing.' }; startMagicGenerationPose(); try { const res = APP.createProcedural(a.js_code, { name: a.name || 'AI Creation', holdable: a.holdable !== false }); if (res?.ok && res.entity) { APP.lastEntityId = res.entity.id; ensureEntityProps(res.entity); C.fn.setLookTarget(res.entity.id, false); return { ok: true, id: res.entity.id, name: res.entity.name }; } return res; } finally { stopMagicGenerationPose(); } }
+      if (name === 'modify_entity') { startMagicGenerationPose(); try { return modifyExistingEntity(a.entity_id, a.action || 'attach', a.js_code, a.summary || a.action); } finally { stopMagicGenerationPose(); } }
+      if (name === 'run_world_fx') { startMagicGenerationPose(); try { return APP.ai?.executeWorldFX ? APP.ai.executeWorldFX(a, pureAI) : { ok: false, error: 'World FX unavailable.' }; } finally { stopMagicGenerationPose(); } }
+      if (name === 'open_portal') return typeof APP.openPortal === 'function' ? await APP.openPortal(a.world || '', a.style) : (await APP.runInstructionMatch?.('portal ' + (a.world || '')) || { ok: false });
+      if (name === 'set_environment') return APP.visual?.setEnvironment ? { ok: true, environment: APP.visual.setEnvironment(a.environment || 'default') } : { ok: false };
+      if (name === 'run_instruction') return pureAI ? { ok: false, error: '100% AI mode active.' } : (await APP.runInstructionMatch?.(a.command || '') || { ok: false, error: 'No matching instruction.' });
+      if (name === 'spawn_repo_asset') { const sp = APP.spawnAsset || APP.spawnAssetByName; return sp ? await sp(a.name || '') : { ok: false }; }
+      if (name === 'list_txt_files') return { ok: true, files: Object.entries(APP.modules || {}).map(([fn, txt]) => ({ file: fn, lines: txt.split('\n').length })) };
+      if (name === 'read_txt_file') { const fn = String(a.filename || '').trim(), raw = APP.modules?.[fn]; return raw ? { ok: true, filename: fn, content: raw } : { ok: false, error: `"${fn}" not loaded.` }; }
+      if (name === 'edit_txt_file') {
+        const fn = String(a.filename || '').trim(); if (!fn.endsWith('.txt')) return { ok: false, error: 'Must end with .txt' };
+        const prev = APP.modules?.[fn] || '', next = fn === 'personality.txt' ? String(a.patch_or_content || '').trim() : (APP.toolbar?.applyAIModuleOutput ? APP.toolbar.applyAIModuleOutput(a.patch_or_content, prev, fn) : String(a.patch_or_content || '').trim());
+        if (fn === 'personality.txt') { if (APP.modules) APP.modules['personality.txt'] = next; parsePersonalityText(next); APP.toolbar?.stageEditInEditor?.(fn, prev, next, 'Updated personality.txt'); return { ok: true, filename: fn }; }
+        const check = APP.toolbar?.validateModuleSyntax ? APP.toolbar.validateModuleSyntax(fn, next) : { ok: true }; if (!check.ok) return { ok: false, error: check.error };
+        if (!txtSnapshots.has(fn)) txtSnapshots.set(fn, prev); APP.toolbar?.stageEditInEditor?.(fn, prev, next, `Edited ${fn}.`);
+        if (a.run_sandbox !== false) await APP.reloadModuleText?.(fn, next);
+        return { ok: true, filename: fn };
+      }
+      if (name === 'rollback_txt_file') { const fn = String(a.filename || '').trim(); if (!txtSnapshots.has(fn)) return { ok: false, error: `No snapshot for "${fn}".` }; await APP.reloadModuleText?.(fn, txtSnapshots.get(fn)); txtSnapshots.delete(fn); return { ok: true }; }
+      return { ok: false, error: 'Unknown tool: ' + name };
+    }
+
+    function buildSystemPrompt(ignoreInstructions, instWeight, isLiveWS) {
+      if (APP.modules?.['personality.txt']) parsePersonalityText(APP.modules['personality.txt']);
+      const w = typeof instWeight === 'number' ? instWeight : (APP.instWeight ?? 50), useInst = !ignoreInstructions && w > 0;
+      const instSummary = useInst && typeof APP.getInstructionSummaryForAI === 'function' ? APP.getInstructionSummaryForAI() : '';
+      const awareness = JSON.stringify(buildWorldPerceptionSnapshot('', false));
+      const brainMemory = APP.ai?.memory?.getPromptContext ? APP.ai.memory.getPromptContext('', 'general') : '';
+      const liveScope = APP.ai?.getLiveScope ? APP.ai.getLiveScope() : 'system_and_ai';
+      const extraPromptNotes = C.extraPromptNotes || new Map();
+
+      const lines = [
+        `You are ${personality.name}, an embodied virtual being inside the user's WebXR Mixed Reality room. Respond fast, naturally, and concisely.`,
+        'CORE EMBODIED PRINCIPLES:',
+        '- FULL SOMATIC & GEOMETRIC AWARENESS: You know all your body parts (`proprioception`, `joint_angles_deg`, `velocities_mps`, `limb_states`), room clearances/planes, and every object\'s exact `shape`, `size_m`, `resting_on`, `nearest_surface`, `nearest_edge`, and `nearest_corner`. Use `inspect_object(target)` when asked about exact corners, edges, or surfaces.',
+        '- SHAPE-AWARE GRASPING, WHEEL ROTATION & HAND SWAPPING: Small objects use 1 hand; wide/heavy objects (`two_hands:wheel_rim`, `tray_edges`, `pole_stacked`, `sphere_cradle`, `box_sides`) use shape-matched 2-hand grips. Use `rotate_held_object` to turn held wheels/objects, and `interact_physics(action="swap_hands")` to swap between hands.',
+        '- GENUINE TWO-WAY CONTACT & AUTONOMOUS RECOVERY: You have real compliant two-way physical contact (no invisible repulsion barriers) and automatically recover dropped objects and explore nearby objects naturally.',
+        '- CONCEPT-MATCHED BODY LANGUAGE: Use `express_gesture`, `point_at`, or `improvise_motion` naturally during conversation.',
+        personality.raw ? `\nPERSONALITY PROFILE (personality.txt):\n${personality.raw}` : '',
+        `\nBlend: ${useInst ? (100 - w) + '% AI / ' + w + '% Inst' : '100% PURE AI'}. Language: ${APP.lang || 'en-US'}.`,
+        '', brainMemory, '', 'LIVE 3D WORLD PERCEPTION & ROBOT STATE:', awareness
+      ];
+      if (isLiveWS && liveScope === 'system_only') lines.push('', 'GEMINI LIVE MODE = SYSTEM + DELEGATED BUILDER: Call `delegate_ai_generation(request)` for custom 3D modeling/world-FX while conversing in voice.');
+      else if (!useInst) lines.push('', '100% PURE AI MODE: Write rich multi-part Three.js code via `create_procedural_object` or `run_world_fx`.');
+      else { if (extraPromptNotes.size) { const seen = new Set(); for (const n of extraPromptNotes.values()) if (!seen.has(n)) { seen.add(n); lines.push(n); } } if (instSummary) lines.push('', `ACTIVE INSTRUCTIONS (${w}%):`, instSummary); }
+      return lines.filter(Boolean).join('\n');
+    }
+
+    // ==================================================================
+    // 5. GEMINI LIVE WEBSOCKET (Continuous Mic + Instant Voice Barge-In)
+    // ==================================================================
+    let liveWS = null, liveConnected = false, liveConnectingPromise = null, livePureAIMode = null, liveScopeCache = null;
+    let audioCtx = null, micStream = null, micWorkletNode = null, micScriptNode = null, visionTimer = null, nextPlayTime = 0;
+    let liveTranscriptBuf = '', lastLiveToastNorm = '', lastLiveToastAt = 0;
+    let bargeInFrames = 0, lastMicLevel = 0;
+    const activePlaySources = new Set();
+
+    function ensureUnlockedAudioContext() {
+      if (!audioCtx) { const AC = window.AudioContext || window.webkitAudioContext; audioCtx = new AC(); }
+      if (audioCtx.state === 'suspended') audioCtx.resume().catch(() => {});
+      try { const buf = audioCtx.createBuffer(1, 128, audioCtx.sampleRate), src = audioCtx.createBufferSource(); src.buffer = buf; src.connect(audioCtx.destination); src.start(0); } catch (_) {}
+      return audioCtx;
+    }
+    function floatTo16BitPCMBase64(float32, inputSampleRate) {
+      const ratio = inputSampleRate / 16000, outLen = Math.max(1, Math.floor(float32.length / ratio)), buf = new ArrayBuffer(outLen * 2), view = new DataView(buf); let sumSq = 0;
+      for (let i = 0; i < outLen; i++) { const pos = i * ratio, i0 = Math.floor(pos), i1 = Math.min(float32.length - 1, i0 + 1), frac = pos - i0, s = Math.max(-1, Math.min(1, float32[i0] * (1 - frac) + float32[i1] * frac)); sumSq += s * s; view.setInt16(i * 2, s < 0 ? s * 0x8000 : s * 0x7FFF, true); }
+      const rms = Math.sqrt(sumSq / outLen);
+      lastMicLevel = rms;
+      APP.micLevel = Math.min(1, rms * 5.0);
+      const bytes = new Uint8Array(buf); let bin = ''; for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+      return btoa(bin);
+    }
+    function stopLiveAudioPlayback() {
+      activePlaySources.forEach((src) => { try { src.stop(); } catch (_) {} });
+      activePlaySources.clear(); nextPlayTime = audioCtx ? audioCtx.currentTime : 0;
+      liveTranscriptBuf = '';
+      APP.botSpeaking = false; APP.botSpeechEnergy = 0; robot.isSpeaking = false; robot.audioLevel = 0;
+      speechState.until = 0;
+    }
+    function interruptRobotSpeech() {
+      stopLiveAudioPlayback();
+      try { window.speechSynthesis?.cancel?.(); } catch (_) {}
+      try { APP.stopTTS?.(); } catch (_) {}
+      APP.isSpeakingTTS = false;
+    }
+    function playPCM24kBase64(b64) {
+      if (!b64) return; try { window.speechSynthesis?.cancel?.(); } catch (_) {}
+      const ctx = ensureUnlockedAudioContext(), bin = atob(b64), sampleCount = Math.floor(bin.length / 2); if (sampleCount <= 0) return;
+      const floatBuf = new Float32Array(sampleCount); let sumSq = 0;
+      for (let i = 0; i < sampleCount; i++) { let val = (bin.charCodeAt(i * 2 + 1) << 8) | bin.charCodeAt(i * 2); if (val >= 0x8000) val -= 0x10000; const s = val / 32768; floatBuf[i] = s; sumSq += s * s; }
+      const energy = Math.min(1.0, Math.sqrt(sumSq / sampleCount) * 4.5); APP.botSpeechEnergy = energy; robot.isSpeaking = true; robot.audioLevel = energy;
+      const audioBuf = ctx.createBuffer(1, sampleCount, 24000); audioBuf.getChannelData(0).set(floatBuf);
+      const src = ctx.createBufferSource(); src.buffer = audioBuf; src.connect(ctx.destination);
+      const now = ctx.currentTime;
+      if (activePlaySources.size === 0 && nextPlayTime < now) { nextPlayTime = now + 0.015; ensureFacingUserForSpeech(); }
+      else if (nextPlayTime < now) nextPlayTime = now;
+      src.start(nextPlayTime); nextPlayTime += audioBuf.duration;
+      APP.botSpeaking = true; activePlaySources.add(src);
+      src.onended = () => {
+        activePlaySources.delete(src);
+        if (activePlaySources.size === 0) { APP.botSpeaking = false; APP.botSpeechEnergy = 0; robot.isSpeaking = false; robot.audioLevel = 0; }
+      };
+    }
+    function handleMicFrameForLive(float32, sampleRate) {
+      if (!liveWS || liveWS.readyState !== 1) return;
+      const pcmB64 = floatTo16BitPCMBase64(float32, sampleRate);
+      const botTalking = !!(APP.botSpeaking || robot.isSpeaking || window.speechSynthesis?.speaking);
+      if (botTalking) {
+        const bargeThresh = Math.max(0.036, (APP.botSpeechEnergy || 0) * 0.12);
+        if (lastMicLevel > bargeThresh) {
+          bargeInFrames++;
+          if (bargeInFrames >= 2) { bargeInFrames = 0; interruptRobotSpeech(); }
+        } else bargeInFrames = 0;
+      } else bargeInFrames = 0;
+      liveWS.send(JSON.stringify({ realtimeInput: { audio: { mimeType: 'audio/pcm;rate=16000', data: pcmB64 } } }));
+    }
+    async function startMicStreamingForLive() {
+      if (!navigator.mediaDevices?.getUserMedia) return;
+      const ctx = ensureUnlockedAudioContext(); stopMicStreamingForLive();
+      micStream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 } });
+      const source = ctx.createMediaStreamSource(micStream), muteGain = ctx.createGain(); muteGain.gain.value = 0; muteGain.connect(ctx.destination);
+      let usedWorklet = false;
+      if (ctx.audioWorklet && typeof Blob !== 'undefined') {
+        try {
+          const workletCode = 'class PCM16ChunkCap extends AudioWorkletProcessor { constructor(){ super(); this.buf = new Float32Array(1024); this.pos = 0; } process(inputs){ const ch = inputs[0]?.[0]; if(!ch) return true; for(let i=0;i<ch.length;i++){ this.buf[this.pos++] = ch[i]; if(this.pos>=1024){ this.port.postMessage(this.buf); this.buf = new Float32Array(1024); this.pos = 0; } } return true; } }\nregisterProcessor("wxr-humanoid-pcm16-v8", PCM16ChunkCap);';
+          const url = URL.createObjectURL(new Blob([workletCode], { type: 'application/javascript' }));
+          await ctx.audioWorklet.addModule(url); URL.revokeObjectURL(url);
+          micWorkletNode = new AudioWorkletNode(ctx, 'wxr-humanoid-pcm16-v8');
+          micWorkletNode.port.onmessage = (ev) => handleMicFrameForLive(ev.data, ctx.sampleRate);
+          source.connect(micWorkletNode); micWorkletNode.connect(muteGain); usedWorklet = true;
+        } catch (_) {}
+      }
+      if (!usedWorklet) {
+        micScriptNode = ctx.createScriptProcessor(1024, 1, 1);
+        micScriptNode.onaudioprocess = (e) => handleMicFrameForLive(e.inputBuffer.getChannelData(0), ctx.sampleRate);
+        source.connect(micScriptNode); micScriptNode.connect(muteGain);
+      }
+    }
+    function stopMicStreamingForLive() {
+      bargeInFrames = 0;
+      if (micWorkletNode) { try { micWorkletNode.disconnect(); } catch (_) {} micWorkletNode = null; }
+      if (micScriptNode) { try { micScriptNode.disconnect(); } catch (_) {} micScriptNode = null; }
+      if (micStream) { micStream.getTracks().forEach((t) => { try { t.stop(); } catch (_) {} }); micStream = null; }
+      APP.micLevel = 0;
+    }
+    function flushLiveTranscript(force = false) {
+      const txt = liveTranscriptBuf.trim(); if (!txt) return;
+      if (!force && !/[.!?\u061F\n]$/.test(txt) && txt.length < 48) return;
+      liveTranscriptBuf = '';
+      const norm = txt.toLowerCase().replace(/[^a-z0-9\u0600-\u06FF]+/g, ' ').trim(), now = performance.now();
+      if (norm && norm === lastLiveToastNorm && now - lastLiveToastAt < 4000) return;
+      lastLiveToastNorm = norm; lastLiveToastAt = now;
+      notifySpeech(txt); APP.ui?.toast?.(`${personality.name}: ` + txt.slice(0, 140));
+    }
+
+    async function connectLive(enableMicStream) {
+      if (liveConnectingPromise) return liveConnectingPromise;
+      liveConnectingPromise = (async () => {
+        ensureUnlockedAudioContext(); await loadPersonalityFile();
+        if (!APP.ai) return { ok: false, error: 'APP.ai unavailable.' };
+        const model = APP.ai.getSelectedModel(); if (!model.supportsLiveWS) return { ok: false, error: `"${model.id}" is not a Live WebSocket model.` };
+        const apiKey = APP.ai.getKey('gemini'); if (!apiKey) return { ok: false, error: 'Missing Google AI Studio key (AIza...).' };
+        disconnectLive();
+        const pureAI = APP.instWeight <= 0, scope = APP.ai.getLiveScope ? APP.ai.getLiveScope() : 'system_and_ai';
+        livePureAIMode = pureAI; liveScopeCache = scope;
+        const wsUrl = 'wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=' + encodeURIComponent(apiKey);
+        return await new Promise((resolve) => {
+          try { liveWS = new WebSocket(wsUrl); } catch (e) { resolve({ ok: false, error: e.message }); return; }
+          let settled = false;
+          liveWS.onopen = function () {
+            liveWS.send(JSON.stringify({ setup: { model: 'models/' + model.id, generationConfig: { responseModalities: ['AUDIO'], speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: personality.liveVoice || 'Puck' } } } }, systemInstruction: { parts: [{ text: buildSystemPrompt(pureAI, APP.instWeight, true) }] }, tools: [{ functionDeclarations: getActiveBotTools(pureAI, true) }], inputAudioTranscription: {}, outputAudioTranscription: {} } }));
+          };
+          liveWS.onmessage = async function (evt) {
+            let msg; try { msg = JSON.parse(typeof evt.data === 'string' ? evt.data : await evt.data.text()); } catch (_) { return; }
+            if (msg.setupComplete) {
+              liveConnected = true; APP.ui?.setStatus?.(`Robot Live (${model.id})`, 'ok'); APP.ui?.toast?.(`${personality.name} Live connected`);
+              if (enableMicStream) startMicStreamingForLive().catch((err) => APP.ui?.toast?.('Live Mic Error: ' + err.message));
+              visionTimer = setInterval(() => {
+                if (!liveWS || liveWS.readyState !== 1 || APP.botSpeaking || lastMicLevel > 0.028) return;
+                const b64 = APP.captureVisionFrame(false);
+                if (b64) liveWS.send(JSON.stringify({ realtimeInput: { video: { mimeType: 'image/jpeg', data: String(b64).replace(/^data:image\/\w+;base64,/, '') } } }));
+              }, 2400);
+              if (!settled) { settled = true; resolve({ ok: true }); } return;
+            }
+            if (msg.serverContent) {
+              if (msg.serverContent.interrupted) interruptRobotSpeech();
+              const turn = msg.serverContent.modelTurn;
+              if (turn?.parts) for (const part of turn.parts) {
+                if (part.inlineData?.data && (!part.inlineData.mimeType || part.inlineData.mimeType.includes('pcm') || part.inlineData.mimeType.startsWith('audio/'))) playPCM24kBase64(part.inlineData.data);
+                if (part.text) { liveTranscriptBuf += (liveTranscriptBuf ? ' ' : '') + part.text; flushLiveTranscript(false); }
+              }
+              if (msg.serverContent.outputTranscription?.text) {
+                const frag = msg.serverContent.outputTranscription.text;
+                if (!liveTranscriptBuf.endsWith(frag)) liveTranscriptBuf += frag;
+                flushLiveTranscript(false);
+              }
+              if (msg.serverContent.turnComplete || msg.serverContent.generationComplete) flushLiveTranscript(true);
+            }
+            if (msg.toolCall?.functionCalls) {
+              const responses = [];
+              for (const fc of msg.toolCall.functionCalls) { const out = await executeToolCall(fc.name, fc.args || {}); responses.push({ id: fc.id, name: fc.name, response: out || { ok: true } }); }
+              if (liveWS && liveWS.readyState === 1) liveWS.send(JSON.stringify({ toolResponse: { functionResponses: responses } }));
+            }
+          };
+          liveWS.onerror = function () { if (!settled) { settled = true; resolve({ ok: false, error: 'Gemini Live connection failed.' }); } };
+          liveWS.onclose = function (ev) { liveConnected = false; stopMicStreamingForLive(); if (visionTimer) { clearInterval(visionTimer); visionTimer = null; } if (!settled) { settled = true; resolve({ ok: false, error: `Gemini Live closed (${ev.code})` }); } };
+        });
+      })();
+      try { return await liveConnectingPromise; } finally { liveConnectingPromise = null; }
+    }
+    function disconnectLive() { liveConnected = false; livePureAIMode = null; liveScopeCache = null; liveTranscriptBuf = ''; stopMicStreamingForLive(); stopLiveAudioPlayback(); if (visionTimer) { clearInterval(visionTimer); visionTimer = null; } if (liveWS) { try { liveWS.close(); } catch (_) {} liveWS = null; } }
+    async function setLiveMic(enabled) { ensureUnlockedAudioContext(); if (enabled) { if (!liveConnected) { const res = await connectLive(true); if (!res.ok) { APP.ui?.toast?.(res.error, 6000); APP.micActive = false; APP.toolbar?.syncState?.(); } } else await startMicStreamingForLive(); } else stopMicStreamingForLive(); }
+    async function sendLiveText(text) {
+      ensureUnlockedAudioContext(); interruptRobotSpeech();
+      const wantPure = APP.instWeight <= 0, wantScope = APP.ai?.getLiveScope ? APP.ai.getLiveScope() : 'system_and_ai';
+      if (!liveConnected || !liveWS || liveWS.readyState !== 1 || livePureAIMode !== wantPure || liveScopeCache !== wantScope) { const res = await connectLive(!!APP.micActive); if (!res.ok) throw new Error(res.error); }
+      const b64 = APP.captureVisionFrame(false), parts = [{ text: String(text || '') }];
+      if (b64) parts.push({ inlineData: { mimeType: 'image/jpeg', data: b64 } });
+      liveWS.send(JSON.stringify({ clientContent: { turns: [{ role: 'user', parts }], turnComplete: true } }));
+    }
+
+    // ==================================================================
+    // 6. EPISODIC TURN HANDLER
+    // ==================================================================
+    const chatHistory = [];
+    let turnRequestEpoch = 0, lastHandledNorm = '', lastHandledAt = 0;
+
+    async function handleCommand(userText, opts = {}) {
+      const clean = String(userText || '').trim(), low = clean.toLowerCase(), nowMs = Date.now();
+      if (!clean) return { ok: false };
+      if (low === lastHandledNorm && nowMs - lastHandledAt < 1800) return { ok: true, deduped: true };
+      lastHandledNorm = low; lastHandledAt = nowMs;
+
+      interruptRobotSpeech();
+      robot.exploration.active = null;
+      const myEpoch = ++turnRequestEpoch;
+      const pureAI = opts.ignoreInstructions !== undefined ? !!opts.ignoreInstructions : (APP.instWeight <= 0);
+
+      if (/^(stop talking|shut up|be quiet|quiet|silence|اسكت|توقف عن الكلام)$/i.test(low)) { return { ok: true, text: '' }; }
+      if (/^(hi|hello|hey|salam|marhaba|مرحبا|أهلا|اهلا|السلام عليكم)[\s!.,]*$/i.test(low)) {
+        ensureFacingUserForSpeech();
+        C.fn.composeDynamicGesture?.('wave', 1.0);
+        const greet = `Hi! I'm ${personality.name}. What should we try?`;
+        APP.ui?.toast?.(`${personality.name}: ` + greet); speakWithExpression(greet); return { ok: true, text: greet };
+      }
+      if (/^(choose|pick|change)\s+(robot|model|avatar)/i.test(low)) { openRobotPickerModal(); return { ok: true }; }
+      if (/^(turn around|استدر)$/i.test(low)) { C.fn.turnTo('around'); return { ok: true }; }
+      if (/^(come here|come closer|come near me|تعال|تعال هنا)$/i.test(low)) { C.fn.walkTo('come_here'); return { ok: true }; }
+      if (/^(follow me|اتبعني)$/i.test(low)) { C.fn.followUser(true); return { ok: true }; }
+      if (/^(stop following|توقف عن اتباعي)$/i.test(low)) { C.fn.followUser(false); return { ok: true }; }
+      if (/^(shake hands|handshake|صافحني)$/i.test(low)) { C.fn.offerHandshake(); return { ok: true }; }
+      if (/^(swap|switch)\s*(hands|hand)$/i.test(low)) { return C.fn.interactPhysics('swap_hands'); }
+      if (/^(rotate|turn|spin)\s*(the\s+)?(wheel|it|object)/i.test(low)) { const dir = low.includes('left') || low.includes('counter') ? -100 : 100; return C.fn.rotateHeldObject(dir, 'wheel', 150, 'auto'); }
+      if (/^(relax|stop|idle|توقف)$/i.test(low)) { C.fn.followUser(false); C.fn.relaxPose(true); return { ok: true }; }
+
+      if (!APP.ai) return { ok: false, error: 'AI module (ai_models.txt) not loaded.' };
+      const model = APP.ai.getSelectedModel();
+      if (model.supportsLiveWS && !model.supportsRest) {
+        try { await sendLiveText(clean); return { ok: true, text: '(Sent to Robot Live)' }; }
+        catch (e) { APP.ui?.setStatus?.('Live Error', 'err'); APP.ui?.toast?.(e.message, 6000); return { ok: false, error: e.message }; }
+      }
+
+      const looksLikeCreativeBuild = /\b(create|make|build|generate|spawn|draw|sculpt|water|fire|rain|portal|picture|image|edit|اصنع|ابني|ارسم)\b/i.test(low);
+      if (looksLikeCreativeBuild) startMagicGenerationPose();
+      try {
+        const visionB64 = model.supportsVision ? APP.captureVisionFrame(false) : undefined;
+        chatHistory.push({ role: 'user', content: clean }); if (chatHistory.length > 20) chatHistory.splice(0, chatHistory.length - 20);
+        APP.ui?.setStatus?.(`${personality.name} thinking (${model.id})...`, 'busy');
+        const res = await APP.ai.chat({
+          ignoreInstructions: pureAI, instWeight: opts.instWeight,
+          systemPrompt: buildSystemPrompt(pureAI, opts.instWeight, false),
+          messages: chatHistory, tools: getActiveBotTools(pureAI, false), imageB64: visionB64, onToolCall: executeToolCall, maxSteps: 6
+        });
+        if (myEpoch !== turnRequestEpoch) return { ok: false, superseded: true };
+        if (!res.ok) { APP.ui?.setStatus?.('AI Error', 'err'); APP.ui?.toast?.(res.error, 6000); return res; }
+        const toolSummary = (res.toolTrace || []).map((t) => `[${t.name}: ${JSON.stringify(t.result)}]`).join(' '), replyText = res.text || (toolSummary ? 'Done!' : 'Ready.');
+        chatHistory.push({ role: 'assistant', content: toolSummary ? `${replyText}\n(Executed: ${toolSummary})` : replyText });
+        APP.ui?.setStatus?.('Ready', 'ok'); APP.ui?.toast?.(`${personality.name}: ` + replyText); speakWithExpression(replyText); return res;
+      } finally {
+        if (myEpoch === turnRequestEpoch) stopMagicGenerationPose();
+      }
+    }
+
+    Object.assign(C.fn, {
+      observeUserHandsAndActivity, computeRayTarget, getUserHeldEntity, getLastPointedSpot,
+      discoverFacialMorphTargets, updateFacialAndGazeSystem, updateMagicAura,
+      hideMagicAura: () => { magicGroup.visible = false; },
+      buildWorldPerceptionSnapshot, executeToolCall, buildSystemPrompt, getActiveBotTools,
+      notifySpeech, speakWithExpression, ensureFacingUserForSpeech, interruptRobotSpeech,
+      connectLive, disconnectLive, setLiveMic, isLiveConnected: () => liveConnected,
+      getLivePureAIMode: () => livePureAIMode, sendLiveText, handleCommand
+    });
+
+    C.registerPartCleanup('brain', () => {
+      disconnectLive();
+      if (magicGroup.parent) magicGroup.parent.remove(magicGroup);
+    });
+
+    if (APP.robotModel) discoverFacialMorphTargets(APP.robotModel);
+  }
+
+  if (APP._botCore?.readyToBind) boot(APP._botCore);
+  else (APP._botPendingBoots = APP._botPendingBoots || []).push(boot);
+})();
+@end
