@@ -36,7 +36,6 @@
 
     function classifyFingerShape(curls, isPinching = false) {
       if (isPinching && curls[2] < 0.72 && curls[3] < 0.72) return 'ok';
-      // Strict pointing check so relaxed/partially curled fingers don't misfire
       if (curls[1] < 0.36 && curls[2] - curls[1] > 0.26 && curls[3] - curls[1] > 0.26) return 'point';
       if (isPinching) return 'pinch';
       if (curls[1] < 0.38 && curls[2] < 0.38 && curls[3] > 0.55 && curls[4] > 0.55) return 'peace';
@@ -186,7 +185,6 @@
           else st.beckonScore = Math.max(0, st.beckonScore - dt * 1.6);
           st.isBeckoning = st.beckonScore > 0.48;
 
-          // Strict pointing: XR index-extended pose OR VR controller with trigger explicitly pressed
           st.pointingAt = null; st.pointingInfo = null;
           if (st.handPoseLabel === 'point' && slot.xrHand?.joints) {
             const jTip = slot.xrHand.joints['index-finger-tip'], jBase = slot.xrHand.joints['index-finger-phalanx-proximal'] || slot.xrHand.joints['index-finger-metacarpal'];
@@ -235,26 +233,19 @@
         if (dHands > 0.19) cs.wasApart = true;
         if (closingSpd > 0.38) cs.peakApproachVel = Math.max(cs.peakApproachVel, closingSpd);
         if (cs.wasApart && dHands < 0.165 && cs.peakApproachVel > 0.45 && (nowMs - cs.lastClapMs) > 180) {
-          cs.wasApart = false;
-          cs.peakApproachVel = 0;
+          cs.wasApart = false; cs.peakApproachVel = 0;
           if (nowMs - cs.lastClapMs > 1800) { cs.count = 1; cs.windowStartMs = nowMs; }
           else cs.count++;
-          cs.lastClapMs = nowMs;
-          cs.rhythmic = cs.count >= 2;
-
-          const recentBotAct = (robot.lastActionResult && (nowMs - (robot.lastActionResult.t || 0)) < 6000) ||
-            (plannerState.lastAutonomousOutcome && (nowMs - plannerState.lastAutonomousOutcome.t) < 6000) ||
-            (robot.mode === 'fbx_inspired' || robot.mode === 'use_prop' || robot.mode === 'improvise');
+          cs.lastClapMs = nowMs; cs.rhythmic = cs.count >= 2;
+          const recentBotAct = (robot.lastActionResult && (nowMs - (robot.lastActionResult.t || 0)) < 6000) || (plannerState.lastAutonomousOutcome && (nowMs - plannerState.lastAutonomousOutcome.t) < 6000) || (robot.mode === 'fbx_inspired' || robot.mode === 'use_prop' || robot.mode === 'improvise');
           cs.contextTag = recentBotAct ? 'approval' : 'attention';
           learnerState.stats.clapsObserved++;
           teacherObserver.recordEvent(`User clapped (${cs.contextTag}, count=${cs.count})`, { action: 'clap', context: cs.contextTag, count: cs.count });
           if (cs.contextTag === 'approval') recordReinforcement(true, 'user_applause');
         }
-      } else {
-        userSocial.clapState.peakApproachVel = 0;
-      }
+      } else userSocial.clapState.peakApproachVel = 0;
 
-      // User Object Offering (clear outward presentation toward robot) & Demonstration Tracking
+      // Deliberate Object Offering (requires clear extended arm toward robot so normal grabbing never triggers bow/freeze!)
       const currentUserHeldSet = new Set();
       for (const side of ['left', 'right', 'dhand']) { const he = APP.hands?.[side]?.heldEntity; if (he && !isEntityHeldByRobot(he)) currentUserHeldSet.add(he); }
       for (const e of (APP.entities || [])) { if (e && e.isHeld && !isEntityHeldByRobot(e)) currentUserHeldSet.add(e); }
@@ -267,7 +258,7 @@
         const ux = oPos.x - APP.headPos.x, uz = oPos.z - APP.headPos.z, distFromUser = Math.hypot(ux, uz);
         const bx = robot.worldPos.x - APP.headPos.x, bz = robot.worldPos.z - APP.headPos.z, bLen = Math.max(0.1, Math.hypot(bx, bz));
         const dotToBot = distFromUser > 0.05 ? ((ux * bx + uz * bz) / (distFromUser * bLen)) : 0;
-        const extendedTowardBot = (dotToBot > 0.56 || dBot < 0.78) && dBot > 0.16 && dBot < 1.35 && oPos.y > 0.65 && oPos.y < 1.75 && distFromUser > 0.28 && handSpd < 0.55;
+        const extendedTowardBot = (dotToBot > 0.64 && userSocial.facingRobotScore > 0.42) && dBot > 0.16 && dBot < 1.15 && oPos.y > 0.72 && oPos.y < 1.68 && distFromUser > 0.36 && handSpd < 0.48;
         if (extendedTowardBot) {
           const sameEnt = userSocial.offering.active && userSocial.offering.entity === heldEnt;
           userSocial.offering.active = true;
@@ -275,7 +266,7 @@
           userSocial.offering.pos.copy(oPos);
           userSocial.offering.towardRobotDot = dotToBot;
           userSocial.offering.dwellMs = (sameEnt ? userSocial.offering.dwellMs : 0) + dt * 1000;
-          userSocial.offering.confidence = THREE.MathUtils.clamp(userSocial.offering.dwellMs / 320, 0, 1);
+          userSocial.offering.confidence = THREE.MathUtils.clamp(userSocial.offering.dwellMs / 420, 0, 1);
         } else {
           userSocial.offering.dwellMs = Math.max(0, userSocial.offering.dwellMs - dt * 650);
           if (userSocial.offering.dwellMs <= 10) { userSocial.offering.active = false; userSocial.offering.confidence = 0; }
@@ -368,29 +359,16 @@
     // ==================================================================
     function learnRoutineFromDemonstration(demo) {
       if (!demo || !demo.actions || demo.actions.length < 2) return;
-      const shape = demo.entityShape || 'unknown', cat = demo.entityCategory || 'general';
-      const stepsKey = demo.actions.join('->');
+      const shape = demo.entityShape || 'unknown', cat = demo.entityCategory || 'general', stepsKey = demo.actions.join('->');
       let existing = learnerState.routines.find((r) => r.shape === shape && r.stepsKey === stepsKey);
-      if (existing) {
-        existing.hits++;
-        existing.confidence = THREE.MathUtils.clamp(existing.confidence + 0.14, 0.35, 0.96);
-        existing.lastUsedMs = performance.now();
-      } else {
-        learnerState.routines.push({
-          id: `rt_${Date.now()}`, shape, category: cat, steps: demo.actions.slice(), stepsKey,
-          confidence: 0.50, hits: 1, lastUsedMs: performance.now()
-        });
-        if (learnerState.routines.length > 24) learnerState.routines.shift();
-      }
+      if (existing) { existing.hits++; existing.confidence = THREE.MathUtils.clamp(existing.confidence + 0.14, 0.35, 0.96); existing.lastUsedMs = performance.now(); }
+      else { learnerState.routines.push({ id: `rt_${Date.now()}`, shape, category: cat, steps: demo.actions.slice(), stepsKey, confidence: 0.50, hits: 1, lastUsedMs: performance.now() }); if (learnerState.routines.length > 24) learnerState.routines.shift(); }
       saveLearnerState();
-      if (APP.ai?.memory?.learn) {
-        APP.ai.memory.learn({ type: 'demonstration', taskType: cat, rule: `When handling ${shape} (${cat}) objects, user demonstrated: ${demo.actions.join(' -> ')}`, source: 'physical_observation' });
-      }
+      if (APP.ai?.memory?.learn) APP.ai.memory.learn({ type: 'demonstration', taskType: cat, rule: `When handling ${shape} (${cat}) objects, user demonstrated: ${demo.actions.join(' -> ')}`, source: 'physical_observation' });
     }
 
     function recordReinforcement(positive, note = '') {
-      const w = learnerState.strategyWeights;
-      const lastPlan = plannerState.lastAutonomousOutcome;
+      const w = learnerState.strategyWeights, lastPlan = plannerState.lastAutonomousOutcome;
       if (positive) {
         learnerState.stats.positiveReinforcements++;
         learnerState.preferences.explorationAppetite = THREE.MathUtils.clamp(learnerState.preferences.explorationAppetite + 0.04, 0.25, 0.92);
@@ -423,25 +401,16 @@
         learnerState.preferences.preferredUserDistanceM = THREE.MathUtils.lerp(learnerState.preferences.preferredUserDistanceM, d, 0.045);
       }
       if (userSocial.offering.active) {
-        learnerState.preferences.preferredHandoverHeightM = THREE.MathUtils.lerp(
-          learnerState.preferences.preferredHandoverHeightM,
-          THREE.MathUtils.clamp(userSocial.offering.pos.y, 0.85, 1.42),
-          0.08
-        );
+        learnerState.preferences.preferredHandoverHeightM = THREE.MathUtils.lerp(learnerState.preferences.preferredHandoverHeightM, THREE.MathUtils.clamp(userSocial.offering.pos.y, 0.85, 1.42), 0.08);
       }
       const handSpdMax = Math.max(obsHandState.left.smoothVel?.length() || 0, obsHandState.right.smoothVel?.length() || 0);
       if (handSpdMax > 0.08 && handSpdMax < 2.5) {
-        const targetPace = THREE.MathUtils.clamp(0.84 + handSpdMax * 0.24, 0.78, 1.22);
-        learnerState.preferences.preferredPace = THREE.MathUtils.lerp(learnerState.preferences.preferredPace, targetPace, 0.03);
+        learnerState.preferences.preferredPace = THREE.MathUtils.lerp(learnerState.preferences.preferredPace, THREE.MathUtils.clamp(0.84 + handSpdMax * 0.24, 0.78, 1.22), 0.03);
       }
       const rAct = obsHandState.right.isWaving || obsHandState.right.pointingInfo || obsHandState.right.isOfferingHandshake;
       const lAct = obsHandState.left.isWaving || obsHandState.left.pointingInfo || obsHandState.left.isOfferingHandshake;
       if (rAct && !lAct) learnerState.preferences.preferredSide = 'right';
       else if (lAct && !rAct) learnerState.preferences.preferredSide = 'left';
-
-      if (plannerState.lastAutonomousOutcome?.result === 'user_intervened' && (nowMs - plannerState.lastAutonomousOutcome.t) < 1200) {
-        learnerState.strategyWeights.inspect_before_grab = THREE.MathUtils.clamp(learnerState.strategyWeights.inspect_before_grab + 0.03, 0.15, 0.95);
-      }
     }
 
     if (!APP.getHandStateBySide) {
@@ -472,30 +441,15 @@
       if (g) {
         g.aversionTimer -= dt;
         if (g.aversionTimer <= 0) {
-          if (embodiedSelf.affect.thinking > 0.35 || (isSpeakingNow && Math.random() < 0.45)) {
-            g.aversionActive = true;
-            g.aversionTimer = 0.7 + Math.random() * 1.1;
-            g.aversionYaw = (Math.random() > 0.5 ? 1 : -1) * (0.12 + Math.random() * 0.14);
-            g.aversionPitch = -0.10 - Math.random() * 0.08;
-          } else if (g.aversionActive) {
-            g.aversionActive = false;
-            g.aversionTimer = 2.0 + Math.random() * 2.5;
-            g.aversionYaw = 0; g.aversionPitch = 0;
-          } else {
-            g.aversionTimer = 1.6 + Math.random() * 2.0;
-          }
+          if (embodiedSelf.affect.thinking > 0.35 || (isSpeakingNow && Math.random() < 0.45)) { g.aversionActive = true; g.aversionTimer = 0.7 + Math.random() * 1.1; g.aversionYaw = (Math.random() > 0.5 ? 1 : -1) * (0.12 + Math.random() * 0.14); g.aversionPitch = -0.10 - Math.random() * 0.08; }
+          else if (g.aversionActive) { g.aversionActive = false; g.aversionTimer = 2.0 + Math.random() * 2.5; g.aversionYaw = 0; g.aversionPitch = 0; }
+          else g.aversionTimer = 1.6 + Math.random() * 2.0;
         }
-        if (robot.lookTargetName !== 'teacher' || robot.handTasks.left || robot.handTasks.right || robot.bimanual.active) {
-          g.aversionYaw *= 0.85; g.aversionPitch *= 0.85;
-        }
+        if (robot.lookTargetName !== 'teacher' || robot.handTasks.left || robot.handTasks.right || robot.bimanual.active) { g.aversionYaw *= 0.85; g.aversionPitch *= 0.85; }
       }
 
       facialState.saccadeTimer -= dt;
-      if (facialState.saccadeTimer <= 0) {
-        facialState.saccadeTimer = 1.2 + Math.random() * 1.9;
-        facialState.gazeOffsetYaw = (Math.random() - 0.5) * 0.030;
-        facialState.gazeOffsetPitch = (Math.random() - 0.5) * 0.022;
-      }
+      if (facialState.saccadeTimer <= 0) { facialState.saccadeTimer = 1.2 + Math.random() * 1.9; facialState.gazeOffsetYaw = (Math.random() - 0.5) * 0.030; facialState.gazeOffsetPitch = (Math.random() - 0.5) * 0.022; }
 
       const kFace = 1 - Math.exp(-16 * dt);
       facialState.jawOpen = THREE.MathUtils.lerp(facialState.jawOpen, isSpeakingNow ? THREE.MathUtils.clamp(0.18 + speechAmp * 0.72 + Math.sin(elapsedSec * 16) * 0.14, 0, 0.92) : 0, kFace);
@@ -562,7 +516,6 @@
       else if (/\b(first|second|third|step|because|therefore|means|example|compare|versus|option|أولا|ثانيا|مثال|يعني)\b/i.test(low)) speechState.semanticGesture = 'structured_explanation';
       else if (/\b(wait|maybe|perhaps|not sure|i think|let me think|possibly|hmm|wonder|ربما|انتظر|أعتقد)\b/i.test(low)) speechState.semanticGesture = 'thinking_uncertain';
 
-      // Never trigger hand gestures while picking/holding/bimanual
       if (robot.bimanual.active || robot.handTasks.left || robot.handTasks.right || robot.held.left.obj || robot.held.right.obj) return;
 
       if (/\b(no|nope|nah|disagree|never|not really|incorrect|wrong|لا|مستحيل|غير صحيح)\b/i.test(low)) {
@@ -571,16 +524,14 @@
         speechState.intent = 'agree'; C.fn.composeDynamicGesture?.('agree', 0.85 + Math.random() * 0.20);
       } else if (/\b(sorry|unfortunately|disappointed|cannot|can't|failed|unable|sad|missed|oh no|آسف|للأسف|عذرا|لا أستطيع)\b/i.test(low)) {
         speechState.emotionalTone = 'apologetic'; speechState.intent = 'apologetic';
-        embodiedSelf.affect.arousal *= 0.72;
-        C.fn.composeDynamicGesture?.('disappointed', 0.90);
+        embodiedSelf.affect.arousal *= 0.72; C.fn.composeDynamicGesture?.('disappointed', 0.90);
       } else if (/\b(don't know|not sure|no idea|beats me|who knows|shrug|لا أدري|لا أعرف)\b/i.test(low)) {
         speechState.intent = 'uncertain'; C.fn.composeDynamicGesture?.('shrug', 0.90);
       } else if (/\b(care|glad|happy to help|understand|feel|appreciate|welcome|thank you|thanks|أهلا|شكرا|أقدر)\b/i.test(low)) {
         speechState.intent = 'empathy'; C.fn.composeDynamicGesture?.('empathy', 0.90);
       } else if (/!|awesome|great|amazing|wow|cool|fantastic|love|رائع|ممتاز|جميل|مذهل/i.test(low)) {
         speechState.emotionalTone = 'excited'; speechState.intent = 'excited';
-        embodiedSelf.affect.arousal = Math.min(1, embodiedSelf.affect.arousal + 0.25);
-        embodiedSelf.affect.valence = Math.min(1, embodiedSelf.affect.valence + 0.20);
+        embodiedSelf.affect.arousal = Math.min(1, embodiedSelf.affect.arousal + 0.25); embodiedSelf.affect.valence = Math.min(1, embodiedSelf.affect.valence + 0.20);
         C.fn.composeDynamicGesture?.('excited', 0.95);
       } else if (/\?|why|what|where|how|who|curious|interesting|wonder|هل|لماذا|أين|كيف|مثير/i.test(low)) {
         speechState.emotionalTone = 'question'; speechState.intent = 'question';
@@ -607,30 +558,21 @@
 
     function buildWorldPerceptionSnapshot(queryTarget = '', detailMode = false) {
       const hp = APP.headPos || new THREE.Vector3(0, 1.55, 0.2), hf = APP.headFwd || new THREE.Vector3(0, 0, -1), userLookingAt = computeRayTarget(hp, hf);
-      const r3 = (v) => [Number(v.x.toFixed(2)), Number(v.y.toFixed(2)), Number(v.z.toFixed(2))];
-      const r2 = (n) => Number((Number(n) || 0).toFixed(2));
+      const r3 = (v) => [Number(v.x.toFixed(2)), Number(v.y.toFixed(2)), Number(v.z.toFixed(2))], r2 = (n) => Number((Number(n) || 0).toFixed(2));
       const robStatus = APP.ik.getStatus(), yawRad = THREE.MathUtils.degToRad(robStatus.body_yaw_deg || 0);
       const fwdX = Math.sin(yawRad), fwdZ = Math.cos(yawRad), leftX = Math.cos(yawRad), leftZ = -Math.sin(yawRad);
       const relDescribe = (wp) => {
         const dx = wp.x - robot.worldPos.x, dz = wp.z - robot.worldPos.z, dist = r2(Math.hypot(dx, dz)), fwd = dx * fwdX + dz * fwdZ, side = dx * leftX + dz * leftZ;
-        return {
-          dist, dir: Math.abs(fwd) >= Math.abs(side) ? (fwd >= 0 ? 'in_front' : 'behind') : (side >= 0 ? 'to_left' : 'to_right'),
-          forward_m: r2(fwd), left_m: r2(side),
-          reach_hint: dist <= 0.45 && wp.y >= 0.80 ? 'within_arm_reach' : (wp.y < 0.35 && dist <= 0.48) ? 'squat_to_reach' : (dist <= 0.56 && wp.y >= 0.35) ? 'lean_forward_to_reach' : 'walk_closer'
-        };
+        return { dist, dir: Math.abs(fwd) >= Math.abs(side) ? (fwd >= 0 ? 'in_front' : 'behind') : (side >= 0 ? 'to_left' : 'to_right'), forward_m: r2(fwd), left_m: r2(side), reach_hint: dist <= 0.45 && wp.y >= 0.80 ? 'within_arm_reach' : (wp.y < 0.35 && dist <= 0.48) ? 'squat_to_reach' : (dist <= 0.56 && wp.y >= 0.35) ? 'lean_forward_to_reach' : 'walk_closer' };
       };
 
       const allRigids = getSceneRigidEntities(), table = getSupportTable();
       const objects = allRigids.slice(-18).map((o) => {
         const geo = APP.bvh?.analyzeEntityGeometry?.(o), b = geo ? geo.bounds : APP.bvh?.getEntityBoundsWorld?.(o);
-        const p = b ? new THREE.Vector3(b.center[0], b.center[1], b.center[2]) : C.getEntRoot(o).position;
-        const rel = relDescribe(p);
+        const p = b ? new THREE.Vector3(b.center[0], b.center[1], b.center[2]) : C.getEntRoot(o).position, rel = relDescribe(p);
         let state = 'free';
-        if (o.heldBy === 'robot_left') state = 'held_by_robot_left';
-        else if (o.heldBy === 'robot_right') state = 'held_by_robot_right';
-        else if (isEntityHeldByRobot(o)) state = 'held_by_robot';
-        else if (o.isHeld) state = 'held_by_user';
-        else if (p.y <= 0.14) state = 'on_floor';
+        if (o.heldBy === 'robot_left') state = 'held_by_robot_left'; else if (o.heldBy === 'robot_right') state = 'held_by_robot_right';
+        else if (isEntityHeldByRobot(o)) state = 'held_by_robot'; else if (o.isHeld) state = 'held_by_user'; else if (p.y <= 0.14) state = 'on_floor';
 
         let restingOn = 'air';
         if (o.isHeld || isEntityHeldByRobot(o)) restingOn = 'held';
@@ -643,7 +585,6 @@
             if (ob && p.x >= ob.min[0] && p.x <= ob.max[0] && p.z >= ob.min[2] && p.z <= ob.max[2] && Math.abs(b.minY - ob.maxY) < 0.05) { restingOn = other.name || other.id; break; }
           }
         }
-
         const chestW = embodiedSelf.proprioception.chest;
         let nearCorner = null, nearEdge = null, nearSurf = null;
         if (geo) {
@@ -651,33 +592,13 @@
           let bdE = Infinity; for (const e of geo.edges) { const d = e.mid.distanceTo(chestW); if (d < bdE) { bdE = d; nearEdge = { label: e.label, mid: r3(e.mid), len_m: r2(e.length) }; } }
           let bdS = Infinity; for (const sf of geo.surfaces) { const d = sf.center.distanceTo(chestW); if (d < bdS) { bdS = d; nearSurf = { face: sf.name, center: r3(sf.center), normal: r3(sf.normal) }; } }
         }
-
-        const item = {
-          id: o.id, name: o.name, category: o.category,
-          shape: geo ? geo.shape : 'unknown',
-          size_m: b ? [r2(b.size[0]), r2(b.size[1]), r2(b.size[2])] : null,
-          mass_kg: geo ? r2(geo.mass) : 0.6,
-          world_pos: r3(p), min_y: b ? r2(b.minY) : r2(p.y), max_y: b ? r2(b.maxY) : r2(p.y),
-          resting_on: restingOn, can_place_on_top: geo ? geo.canPlaceOnTop : false,
-          recommended_grasp: geo ? (geo.graspPlan.twoHanded ? `two_hands:${geo.graspPlan.style}` : 'one_hand') : 'one_hand',
-          nearest_surface: nearSurf, nearest_edge: nearEdge, nearest_corner: nearCorner,
-          dist_m: rel.dist, relative_to_robot: rel.dir,
-          body_relative: { forward_m: rel.forward_m, left_m: rel.left_m, height_m: r2(p.y), reach_hint: rel.reach_hint },
-          state
-        };
+        const item = { id: o.id, name: o.name, category: o.category, shape: geo ? geo.shape : 'unknown', size_m: b ? [r2(b.size[0]), r2(b.size[1]), r2(b.size[2])] : null, mass_kg: geo ? r2(geo.mass) : 0.6, world_pos: r3(p), min_y: b ? r2(b.minY) : r2(p.y), max_y: b ? r2(b.maxY) : r2(p.y), resting_on: restingOn, can_place_on_top: geo ? geo.canPlaceOnTop : false, recommended_grasp: geo ? (geo.graspPlan.twoHanded ? `two_hands:${geo.graspPlan.style}` : 'one_hand') : 'one_hand', nearest_surface: nearSurf, nearest_edge: nearEdge, nearest_corner: nearCorner, dist_m: rel.dist, relative_to_robot: rel.dir, body_relative: { forward_m: rel.forward_m, left_m: rel.left_m, height_m: r2(p.y), reach_hint: rel.reach_hint }, state };
         if (detailMode && (!queryTarget || scoreNameMatch(queryTarget, o.id, [o.name]) >= 25)) item.full_geometry = APP.bvh.inspectEntityDetailed(o);
         return item;
       });
 
       const rb = getRoomBounds();
-      const dirClearance = (dx, dz) => {
-        let best = 6.0;
-        if (dx > 0.1) best = Math.min(best, (rb.maxX - robot.worldPos.x) / dx);
-        if (dx < -0.1) best = Math.min(best, (rb.minX - robot.worldPos.x) / dx);
-        if (dz > 0.1) best = Math.min(best, (rb.maxZ - robot.worldPos.z) / dz);
-        if (dz < -0.1) best = Math.min(best, (rb.minZ - robot.worldPos.z) / dz);
-        return r2(Math.max(0, best));
-      };
+      const dirClearance = (dx, dz) => { let best = 6.0; if (dx > 0.1) best = Math.min(best, (rb.maxX - robot.worldPos.x) / dx); if (dx < -0.1) best = Math.min(best, (rb.minX - robot.worldPos.x) / dx); if (dz > 0.1) best = Math.min(best, (rb.maxZ - robot.worldPos.z) / dz); if (dz < -0.1) best = Math.min(best, (rb.minZ - robot.worldPos.z) / dz); return r2(Math.max(0, best)); };
       const envPlanes = (APP.planes || []).slice(0, 8).map((pl) => ({ semantic: pl.semantic || pl.orientation, orientation: pl.orientation, center: pl.pos ? r3(pl.pos) : null, size_m: pl.box ? [r2(pl.box.max.x - pl.box.min.x), r2(pl.box.max.y - pl.box.min.y), r2(pl.box.max.z - pl.box.min.z)] : null, top_y: pl.box ? r2(pl.box.max.y) : null }));
       const describeHand = (side) => { const h = obsHandState[side]; if (!h.isTracked) return 'not_visible'; return { pos: r3(h.activePinchPos), pinch_pos: r3(h.pinchTipPos), pose: h.handPoseLabel, waving: h.isWaving, beckoning: h.isBeckoning, offering_handshake: h.isOfferingHandshake, pointing: h.pointingInfo || null }; };
       const userRel = relDescribe(hp), obsList = C.fn.getWalkObstacles ? C.fn.getWalkObstacles() : [];
@@ -696,8 +617,7 @@
           offering_object: userSocial.offering.active ? { id: userSocial.offering.entity?.id, name: userSocial.offering.entity?.name, confidence: r2(userSocial.offering.confidence) } : false,
           demonstrating: userSocial.demonstration.active ? { entity_id: userSocial.demonstration.entityId, shape: userSocial.demonstration.entityShape, actions: userSocial.demonstration.actions } : false,
           current_activity: teacherObserver.currentActivity, recent_actions: teacherObserver.getRecentEvents(), looking_at: userLookingAt,
-          last_pointed_spot: getLastPointedSpot(),
-          holding_any: getUserHeldEntity()?.name || null, left_hand: describeHand('left'), right_hand: describeHand('right')
+          last_pointed_spot: getLastPointedSpot(), holding_any: getUserHeldEntity()?.name || null, left_hand: describeHand('left'), right_hand: describeHand('right')
         },
         robot: robStatus,
         learned_adaptation: {
@@ -928,7 +848,7 @@
         `You are ${personality.name}, an intelligent, calm, improvisational embodied virtual being inhabiting a physical body inside the user's WebXR Mixed Reality room. Respond fast, naturally, and concisely.`,
         'CORE EMBODIED PRINCIPLES:',
         '- FULL SOMATIC & WORLD AWARENESS: You know exact world/local positions, joint angles, velocities, balance/COM, and contacts of every part of your body (`robot.body_parts` & `robot.embodied_self`), plus exact object shapes, sizes, masses, surfaces, edges, and corners. Use `inspect_object(target)` for full detail.',
-        '- RESPECT USER INTENT & NEVER ACT UNPROMPTED: Only shake hands, wave, turn to look where the user is pointing (`look_at(target="pointed_spot")`), or perform special gestures when the user asks or expects it. Never extend an arm while grabbing/carrying with two hands.',
+        '- RESPECT USER INTENT & NEVER ACT UNPROMPTED: Only shake hands, wave, turn to look where the user is pointing (`look_at(target="pointed_spot")`), or perform special gestures when the user asks. Never extend an arm while grabbing/carrying with two hands.',
         '- SHAPE-AWARE COUPLED PHYSICS: Small objects use 1 hand; wide/heavy/ring/tray/pole objects use coupled 2-hand opposing BVH surface grips (`two_hands:*`). Use `rotate_held_object` for held wheels/objects, and `interact_physics(action="swap_hands")` to swap hands.',
         '- GENUINE IMPROVISATION & NON-REPETITION: Never repeat identical canned motions or scripted replies. Synthesize fresh context-aware movements via `express_gesture` or `improvise_motion` and adapt continuously from user demonstrations, claps, and feedback (`learned_adaptation`).',
         personality.raw ? `\nPERSONALITY PROFILE (personality.txt):\n${personality.raw}` : '',
@@ -946,8 +866,7 @@
     // ==================================================================
     let liveWS = null, liveConnected = false, liveConnectingPromise = null, livePureAIMode = null, liveScopeCache = null;
     let audioCtx = null, micStream = null, micWorkletNode = null, micScriptNode = null, visionTimer = null, nextPlayTime = 0;
-    let liveTranscriptBuf = '', lastLiveToastNorm = '', lastLiveToastAt = 0;
-    let bargeInFrames = 0, lastMicLevel = 0;
+    let liveTranscriptBuf = '', lastLiveToastNorm = '', lastLiveToastAt = 0, bargeInFrames = 0, lastMicLevel = 0;
     const activePlaySources = new Set();
 
     function ensureUnlockedAudioContext() {
@@ -959,25 +878,15 @@
     function floatTo16BitPCMBase64(float32, inputSampleRate) {
       const ratio = inputSampleRate / 16000, outLen = Math.max(1, Math.floor(float32.length / ratio)), buf = new ArrayBuffer(outLen * 2), view = new DataView(buf); let sumSq = 0;
       for (let i = 0; i < outLen; i++) { const pos = i * ratio, i0 = Math.floor(pos), i1 = Math.min(float32.length - 1, i0 + 1), frac = pos - i0, s = Math.max(-1, Math.min(1, float32[i0] * (1 - frac) + float32[i1] * frac)); sumSq += s * s; view.setInt16(i * 2, s < 0 ? s * 0x8000 : s * 0x7FFF, true); }
-      const rms = Math.sqrt(sumSq / outLen);
-      lastMicLevel = rms;
-      APP.micLevel = Math.min(1, rms * 5.0);
+      const rms = Math.sqrt(sumSq / outLen); lastMicLevel = rms; APP.micLevel = Math.min(1, rms * 5.0);
       const bytes = new Uint8Array(buf); let bin = ''; for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
       return btoa(bin);
     }
     function stopLiveAudioPlayback() {
-      activePlaySources.forEach((src) => { try { src.stop(); } catch (_) {} });
-      activePlaySources.clear(); nextPlayTime = audioCtx ? audioCtx.currentTime : 0;
-      liveTranscriptBuf = '';
-      APP.botSpeaking = false; APP.botSpeechEnergy = 0; robot.isSpeaking = false; robot.audioLevel = 0;
-      speechState.until = 0;
+      activePlaySources.forEach((src) => { try { src.stop(); } catch (_) {} }); activePlaySources.clear(); nextPlayTime = audioCtx ? audioCtx.currentTime : 0; liveTranscriptBuf = '';
+      APP.botSpeaking = false; APP.botSpeechEnergy = 0; robot.isSpeaking = false; robot.audioLevel = 0; speechState.until = 0;
     }
-    function interruptRobotSpeech() {
-      stopLiveAudioPlayback();
-      try { window.speechSynthesis?.cancel?.(); } catch (_) {}
-      try { APP.stopTTS?.(); } catch (_) {}
-      APP.isSpeakingTTS = false;
-    }
+    function interruptRobotSpeech() { stopLiveAudioPlayback(); try { window.speechSynthesis?.cancel?.(); } catch (_) {} try { APP.stopTTS?.(); } catch (_) {} APP.isSpeakingTTS = false; }
     function playPCM24kBase64(b64) {
       if (!b64) return; try { window.speechSynthesis?.cancel?.(); } catch (_) {}
       const ctx = ensureUnlockedAudioContext(), bin = atob(b64), sampleCount = Math.floor(bin.length / 2); if (sampleCount <= 0) return;
@@ -989,12 +898,8 @@
       const now = ctx.currentTime;
       if (activePlaySources.size === 0 && nextPlayTime < now) { nextPlayTime = now + 0.015; ensureFacingUserForSpeech(); }
       else if (nextPlayTime < now) nextPlayTime = now;
-      src.start(nextPlayTime); nextPlayTime += audioBuf.duration;
-      APP.botSpeaking = true; activePlaySources.add(src);
-      src.onended = () => {
-        activePlaySources.delete(src);
-        if (activePlaySources.size === 0) { APP.botSpeaking = false; APP.botSpeechEnergy = 0; robot.isSpeaking = false; robot.audioLevel = 0; }
-      };
+      src.start(nextPlayTime); nextPlayTime += audioBuf.duration; APP.botSpeaking = true; activePlaySources.add(src);
+      src.onended = () => { activePlaySources.delete(src); if (activePlaySources.size === 0) { APP.botSpeaking = false; APP.botSpeechEnergy = 0; robot.isSpeaking = false; robot.audioLevel = 0; } };
     }
     function handleMicFrameForLive(float32, sampleRate) {
       if (!liveWS || liveWS.readyState !== 1) return;
@@ -1002,10 +907,8 @@
       const botTalking = !!(APP.botSpeaking || robot.isSpeaking || window.speechSynthesis?.speaking);
       if (botTalking) {
         const bargeThresh = Math.max(0.036, (APP.botSpeechEnergy || 0) * 0.12);
-        if (lastMicLevel > bargeThresh) {
-          bargeInFrames++;
-          if (bargeInFrames >= 2) { bargeInFrames = 0; interruptRobotSpeech(); }
-        } else bargeInFrames = 0;
+        if (lastMicLevel > bargeThresh) { bargeInFrames++; if (bargeInFrames >= 2) { bargeInFrames = 0; interruptRobotSpeech(); } }
+        else bargeInFrames = 0;
       } else bargeInFrames = 0;
       liveWS.send(JSON.stringify({ realtimeInput: { audio: { mimeType: 'audio/pcm;rate=16000', data: pcmB64 } } }));
     }
@@ -1084,11 +987,7 @@
                 if (part.inlineData?.data && (!part.inlineData.mimeType || part.inlineData.mimeType.includes('pcm') || part.inlineData.mimeType.startsWith('audio/'))) playPCM24kBase64(part.inlineData.data);
                 if (part.text) { liveTranscriptBuf += (liveTranscriptBuf ? ' ' : '') + part.text; flushLiveTranscript(false); }
               }
-              if (msg.serverContent.outputTranscription?.text) {
-                const frag = msg.serverContent.outputTranscription.text;
-                if (!liveTranscriptBuf.endsWith(frag)) liveTranscriptBuf += frag;
-                flushLiveTranscript(false);
-              }
+              if (msg.serverContent.outputTranscription?.text) { const frag = msg.serverContent.outputTranscription.text; if (!liveTranscriptBuf.endsWith(frag)) liveTranscriptBuf += frag; flushLiveTranscript(false); }
               if (msg.serverContent.turnComplete || msg.serverContent.generationComplete) flushLiveTranscript(true);
             }
             if (msg.toolCall?.functionCalls) {
