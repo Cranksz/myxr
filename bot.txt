@@ -1,11 +1,11 @@
 
 # ======================================================================
-# bot.txt — Embodied Mixed Reality Being (Core Hub, BVH & Lifecycle)
+# bot.txt — Embodied Mixed Reality Being (Unified World/Body Model, BVH & Lifecycle)
 # ======================================================================
 
 @ability: robot_companion_sphere
 @autorun
-@desc: Core hub for Embodied Mixed Reality virtual being (somatic self-model, ZMP/extrapolated-COM balance & momentum tracking, 7-stage behavioral cycle store, BVH geometry & shape-aware grasp-surface solver, adaptive learner store, model loader, unified frame loop, and public APIs).
+@desc: Core hub for Embodied Mixed Reality virtual being (persistent world model, distinct actor/hand ownership, somatic self-model, ZMP/extrapolated-COM balance & momentum tracking, BVH geometry & grasp-surface solver, outcome history, model loader, unified frame loop, and public APIs).
 @match: robot | xbot | change robot | choose robot | load robot | walk | turn around | turn left | turn right | come here | come close | follow | stop following | handshake | shake hands | lean | sit | crouch | kneel | lay down | stand up | point | show me | wave | dance | grab | pick up | take | put down | hand me | give me | toss | throw | kick | release | drop | relax | reset robot | ik handles | copy me | hang | mount | rotate | wheel | swap | inspect | الروبوت | امش | تعال | اتبعني | صافحني | استدر | اجلس | استلق | أشر | لوح | امسك | خذ | اعطني | اترك | اركل | غير الروبوت
 @code:
 (function () {
@@ -233,6 +233,93 @@
     lastUserAckMs: 0, lastRearLookMs: 0, lastCuriousMs: 0, lastPointAckMs: 0,
     lastObservedUserHeldId: null, lastObservedPointKey: ''
   };
+
+  // Unified cognitive state: one identity/ownership model shared by perception,
+  // planning and physical control. This is measured runtime state, not prompt text.
+  const cognition = {
+    version: 1, revision: 0, lastWorldUpdateMs: 0,
+    world: { entities: new Map(), surfaces: [], obstacles: [], changed: [] },
+    actors: {
+      user: { leftHand: { tracked: false, holdingId: null }, rightHand: { tracked: false, holdingId: null } },
+      robot: { leftHand: { tracked: false, holdingId: null }, rightHand: { tracked: false, holdingId: null } }
+    },
+    task: { goal: null, phase: 'idle', lastOutcome: null, failures: [] },
+    experience: { episodes: [], successByAction: Object.create(null) }
+  };
+
+  function updateCognitionWorldModel(nowMs = performance.now()) {
+    if (nowMs - cognition.lastWorldUpdateMs < 90) return cognition;
+    const seen = new Set(), changes = [];
+    for (const ent of getSceneRigidEntities()) {
+      if (!ent?.id) continue;
+      const pos = getEntityWorldCenter(ent, _embodiedTempA);
+      const bounds = getEntityBoundsWorld(ent);
+      const prior = cognition.world.entities.get(ent.id);
+      const heldBy = isEntityHeldByRobot(ent) ? String(ent.heldBy || 'robot') :
+        (ent.isHeld ? String(ent.heldBy || 'user') : null);
+      const record = prior || { id: ent.id, firstSeenMs: nowMs, position: [0,0,0], velocity: [0,0,0], confidence: 1 };
+      const dt = prior ? Math.max(0.008, Math.min(0.25, (nowMs - prior.lastSeenMs) / 1000)) : 0.016;
+      const old = record.position;
+      const dx = pos.x - old[0], dy = pos.y - old[1], dz = pos.z - old[2];
+      const moved = !!prior && Math.hypot(dx,dy,dz) > 0.025;
+      record.name = ent.name || ent.id; record.category = ent.category || 'object';
+      record.position = [pos.x, pos.y, pos.z];
+      record.velocity = prior ? [dx/dt, dy/dt, dz/dt] : [0,0,0];
+      record.bounds = bounds ? { min:[...bounds.min], max:[...bounds.max], size:[...bounds.size] } : null;
+      record.heldBy = heldBy; record.isHeld = !!heldBy;
+      record.resting = heldBy ? 'held' : (bounds && bounds.minY <= 0.055 ? 'floor' : 'unknown');
+      record.lastSeenMs = nowMs; record.confidence = 1;
+      cognition.world.entities.set(ent.id, record); seen.add(ent.id);
+      if (moved) changes.push({ id:ent.id, kind:'moved', distance:Math.hypot(dx,dy,dz), at:nowMs });
+    }
+    for (const [id, rec] of cognition.world.entities) {
+      if (!seen.has(id) && nowMs - rec.lastSeenMs > 1800) cognition.world.entities.delete(id);
+    }
+    for (const side of ['left','right']) {
+      const uh = obsHandState?.[side];
+      cognition.actors.user[side + 'Hand'] = {
+        tracked: !!uh?.isTracked,
+        holdingId: uh?.heldEntity?.id || uh?.heldEntityId || APP.hands?.[side]?.heldEntity?.id || null,
+        position: uh?.activePinchPos ? [uh.activePinchPos.x,uh.activePinchPos.y,uh.activePinchPos.z] : null
+      };
+      const slot = robot.held?.[side];
+      cognition.actors.robot[side + 'Hand'] = {
+        tracked: !!robot.ready,
+        holdingId: slot?.obj?.id || slot?.sharedObj?.id || null,
+        contact: !!(slot?.obj || slot?.sharedObj)
+      };
+    }
+    cognition.world.changed = changes.slice(-16);
+    cognition.world.surfaces = (APP.planes || []).slice(0,24).map((pl,i) => ({
+      id: pl.id || `plane_${i}`, semantic: pl.semantic || pl.orientation || 'surface',
+      orientation: pl.orientation || 'unknown', center: pl.pos ? [pl.pos.x,pl.pos.y,pl.pos.z] : null,
+      bounds: pl.box ? { min:[pl.box.min.x,pl.box.min.y,pl.box.min.z], max:[pl.box.max.x,pl.box.max.y,pl.box.max.z] } : null
+    }));
+    cognition.world.obstacles = (APP.WORLD_OBSTACLES || []).slice(0,32).map(o => ({
+      id:o.id, kind:o.kind || 'obstacle', minX:o.minX, maxX:o.maxX, minZ:o.minZ, maxZ:o.maxZ, topY:o.topY
+    }));
+    cognition.lastWorldUpdateMs = nowMs; cognition.revision++;
+    return cognition;
+  }
+
+  function getCognitionSnapshot() {
+    const body = getEmbodiedSelfSnapshot();
+    return {
+      version:cognition.version, revision:cognition.revision,
+      world:{ entities:Array.from(cognition.world.entities.values()).map(e => ({...e})), surfaces:cognition.world.surfaces, obstacles:cognition.world.obstacles, changed:cognition.world.changed },
+      actors:cognition.actors, body, task:cognition.task, experience:cognition.experience
+    };
+  }
+
+  function recordCognitionOutcome(action, targetId, success, reason = '') {
+    const item = { action:String(action || 'unknown'), targetId:targetId || null, success:!!success, reason:String(reason || ''), at:performance.now() };
+    cognition.task.lastOutcome = item; cognition.task.phase = success ? 'completed' : 'recovery';
+    cognition.experience.episodes.push(item); if (cognition.experience.episodes.length > 80) cognition.experience.episodes.shift();
+    const stat = cognition.experience.successByAction[item.action] || (cognition.experience.successByAction[item.action] = {success:0, failure:0});
+    stat[success ? 'success' : 'failure']++;
+    if (!success) { cognition.task.failures.push(item); if (cognition.task.failures.length > 20) cognition.task.failures.shift(); }
+    return item;
+  }
 
   const _embodiedTempA = new THREE.Vector3();
   const _embodiedTempB = new THREE.Vector3();
@@ -1660,6 +1747,7 @@
     resolveEntityWorldCollisions, addEntitySpin, applyContactPhysics, resolveProbeSetAgainstEntities,
     embodiedClamp01, embodiedSetIntention, updateEmbodiedSelf, updateSpatialMemoryAndRearAwareness,
     compensateEmbodiedReach, getEmbodiedSelfSnapshot, saveLearnerState,
+    cognition, updateCognitionWorldModel, getCognitionSnapshot, recordCognitionOutcome,
     parsePersonalityText, loadPersonalityFile,
     normalizeAngle, robotLocalToWorld, robotDirToWorld, worldToRobotLocal, worldDirToRobotLocal,
     setRobotMode, getRoomBounds, getSupportTable, tokenizeQuery, scoreNameMatch, resolveSceneTarget, listAvailableTargetsSummary,
@@ -1773,6 +1861,7 @@
     if (robot.ready && botEnabled) {
       updateEmbodiedSelf(safeDt, nowMs);
       updateSpatialMemoryAndRearAwareness(nowMs);
+      updateCognitionWorldModel(nowMs);
       C.fn.updateLearnerAndSocialContext?.(safeDt, nowMs);
       C.fn.stepEmbodiedAutonomy?.(nowMs);
       C.fn.stepPhysicalInitiative?.(nowMs);

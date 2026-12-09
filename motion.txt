@@ -1,11 +1,11 @@
 
 # ======================================================================
-# motion.txt — Navigation, Coupled Grasping & Embodied Behavioral Mind
+# motion.txt — Goal Planning, Navigation, Coupled Grasping & Closed-Loop Control
 # ======================================================================
 
 @ability: robot_motion_subsystem
 @autorun
-@desc: FBX reference extraction, obstacle-aware A* pathfinding, natural footwork with stance settling, conflict-free handover & shape-aware BVH single/coupled bimanual grasping, dropped-object recovery, biomechanical anticipation, non-repetitive meaningful gestures, and calm PERCEIVE->UNDERSTAND->FORM_INTENTION->PLAN->ACT->OBSERVE->ADAPT behavioral loop.
+@desc: Goal decomposition and replanning metadata, FBX reference extraction, obstacle-aware A* pathfinding, natural footwork with stance settling, conflict-free handover & shape-aware BVH grasping, dropped-object recovery, biomechanical anticipation, meaningful gestures, and measured PERCEIVE->PLAN->ACT->VERIFY->ADAPT loop.
 @match: motion subsystem
 @code:
 (function () {
@@ -1404,8 +1404,56 @@
       return a;
     }
 
+    function buildTaskPlan(goal, targetId = null, options = {}) {
+      const world = C.cognition?.world;
+      const target = targetId ? world?.entities?.get?.(targetId) : null;
+      const held = !!(robot.held.left.obj || robot.held.right.obj || robot.held.left.sharedObj || robot.held.right.sharedObj);
+      const steps = [];
+      const kind = String(goal || 'observe');
+      if (kind === 'pick_up') {
+        if (!target) return { ok:false, goal:kind, targetId, reason:'Target is not present in the current world model.', steps:[] };
+        if (target.heldBy && String(target.heldBy).startsWith('robot')) return { ok:true, goal:kind, targetId, steps:[], alreadySatisfied:true };
+        steps.push({ action:'inspect_target', requires:['target_visible'] });
+        steps.push({ action:'check_reachability', requires:['target_position','body_state'] });
+        steps.push({ action:'approach_or_reposition', requires:['path_clear'] });
+        steps.push({ action:'orient_hand_for_contact', requires:['grasp_surface'] });
+        steps.push({ action:'close_fingers_until_contact', requires:['hand_contact'] });
+        steps.push({ action:'lift_and_verify', requires:['stable_attachment'] });
+      } else if (kind === 'place_on_table' || kind === 'place_on_object' || kind === 'place_at_pos') {
+        if (!held) return { ok:false, goal:kind, targetId, reason:'No robot-held object is confirmed.', steps:[] };
+        steps.push({ action:'identify_support_surface', requires:['destination_known'] });
+        steps.push({ action:'navigate_while_stabilizing_load', requires:['path_clear','load_stable'] });
+        steps.push({ action:'lower_until_supported', requires:['support_contact'] });
+        steps.push({ action:'release_and_verify_rest', requires:['object_not_held','object_supported'] });
+      } else {
+        steps.push({ action:'resolve_goal_and_target', requires:['goal_understood'] });
+        steps.push({ action:'check_preconditions', requires:['world_state','body_state'] });
+        steps.push({ action:'execute_with_feedback', requires:['measurable_outcome'] });
+      }
+      return { ok:true, id:`task_${Date.now()}_${Math.random().toString(36).slice(2,7)}`, goal:kind, targetId:targetId || null,
+        createdAt:performance.now(), revision:C.cognition?.revision || 0, phase:'planned', steps,
+        constraints:{ preserve_balance:true, avoid_user_collision:true, verify_physical_result:true, allow_replan:true }, options };
+    }
+
+    function replanTask(reason, patch = {}) {
+      const plan = plannerState.activePlan;
+      if (!plan) return null;
+      plan.phase = 'replanning'; plan.lastReplanReason = String(reason || 'state_changed');
+      plan.replanCount = (plan.replanCount || 0) + 1; Object.assign(plan, patch);
+      if (plan.replanCount > 3) { plan.phase = 'blocked'; plan.blockedReason = 'Recovery limit reached'; }
+      return plan;
+    }
+
     function interactPhysics(action, objectId, target, speed = 6.5, hand = 'auto', targetPos = null, _preserveQueue = false, _retryNum = 0, _forceTwoHand = false) {
       releaseBarHang(); C.fn.clearHandleOverrides?.(); const act = normalizePhysicsAction(action), TABLE = getSupportTable();
+      if (!_preserveQueue && ['pick_up','place_on_table','place_on_object','place_at_pos'].includes(act)) {
+        const resolved = objectId ? resolveSceneTarget(objectId) : null;
+        const targetId = resolved?.obj?.id || (typeof objectId === 'string' ? objectId : null);
+        const plan = buildTaskPlan(act, targetId, { hand, target });
+        if (!plan.ok) return { status:'error', error:plan.reason, plan };
+        plannerState.activePlan = plan;
+        if (C.cognition) { C.cognition.task.goal = { type:act, targetId }; C.cognition.task.phase = 'executing'; }
+      }
       if (act === 'mount') return mountOnEntity(objectId || target, action);
       if (act === 'rotate_wheel') {
         const heldSide = getAnyHeldSide(hand, objectId);
@@ -1908,6 +1956,8 @@
       }
 
       robot.lastActionResult = { type: g.type, targetId: g.targetId || null, success, reason, t: performance.now() };
+      C.recordCognitionOutcome?.(g.type, g.targetId, success, reason || '');
+      if (C.cognition) { C.cognition.task.goal = null; C.cognition.task.phase = success ? 'idle' : 'recovery'; }
       runNextQueuedAction();
       return { success, reason };
     }
@@ -1922,7 +1972,8 @@
       applyPalmPresetLocal, resolveNamedWorldPoint, resolveArmTargetLocal, reachBodyAssist, snapshotImprovPose, handleKeyframeTurn,
       updateWalkingAndFeet, stepSingleHandTask, stepCoupledBimanualGrasp, applyWalkStyleOverlay, stepLivingIdle,
       stepEmbodiedAutonomy, stepPhysicalInitiative, stepDroppedObjectRecovery, registerAttentionInterest, cancelActiveAutonomousPlan,
-      verifyGoalOutcome, isActionBusy, bumpActionEpoch, enqueueAction, runNextQueuedAction, setLookTarget, resolveLookTarget
+      verifyGoalOutcome, isActionBusy, bumpActionEpoch, enqueueAction, runNextQueuedAction, setLookTarget, resolveLookTarget,
+      buildTaskPlan, replanTask
     });
 
     C.registerPartCleanup('motion', () => { plannerState.activePlan = null; robot.droppedTrack = null; });
