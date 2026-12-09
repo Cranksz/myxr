@@ -4,6 +4,7 @@
 # bot.txt — Intelligent Embodied Humanoid Robot (Custom .GLB / Xbot)
 #   Clear Offscreen Vision + Wall/Space Colliders + Magical Gen Hands
 #   + Cached Triangle BVH + VR Hand-Robot Physics + Initiative & Speech
+#   + Body Awareness (proprioception: COM/balance, contacts, reach, self-diagnosis)
 # ======================================================================
 
 @ability: robot_companion_sphere
@@ -2456,6 +2457,354 @@
   }
 
   // ====================================================================
+  // 5B. BODY AWARENESS (proprioception)
+  //     Internal body model that is rebuilt from the live skeleton every frame:
+  //     joints + velocities, mass-weighted center of mass, support polygon and
+  //     balance margin, posture, orientation, limb angles, reach envelope,
+  //     foot/hand/body contact sensing, body volume, distances to the user and
+  //     the room, and self-diagnosis (floating/penetrating feet, broken limb
+  //     chains, hyperextension, unreachable targets). It also closes the loop
+  //     with a small balance correction (APP.ik reads BA.bias when placing hips).
+  // ====================================================================
+  const BA_G = 9.81;
+  const BA_JOINTS = ['hips', 'spine', 'spine1', 'spine2', 'neck', 'head', 'leftshoulder', 'rightshoulder', 'leftarm', 'rightarm', 'leftforearm', 'rightforearm', 'lefthand', 'righthand', 'leftupleg', 'rightupleg', 'leftleg', 'rightleg', 'leftfoot', 'rightfoot', 'lefttoebase', 'righttoebase'];
+  // Segment table: [id, proximal joint, distal joint, COM fraction from proximal, mass fraction]. Fractions sum to 1.0 (de Leva-style).
+  const BA_SEGS = [
+    ['head', null, null, 0, 0.0694], ['trunk', 'hips', 'neck', 0.42, 0.4346],
+    ['lUpArm', 'leftarm', 'leftforearm', 0.577, 0.0271], ['rUpArm', 'rightarm', 'rightforearm', 0.577, 0.0271],
+    ['lForeArm', 'leftforearm', 'lefthand', 0.457, 0.0162], ['rForeArm', 'rightforearm', 'righthand', 0.457, 0.0162],
+    ['lHand', 'lefthand', 'lefthand', 0, 0.0061], ['rHand', 'righthand', 'righthand', 0, 0.0061],
+    ['lThigh', 'leftupleg', 'leftleg', 0.41, 0.1416], ['rThigh', 'rightupleg', 'rightleg', 0.41, 0.1416],
+    ['lShank', 'leftleg', 'leftfoot', 0.44, 0.0433], ['rShank', 'rightleg', 'rightfoot', 0.44, 0.0433],
+    ['lFoot', 'leftfoot', 'lefttoebase', 0.5, 0.0137], ['rFoot', 'rightfoot', 'righttoebase', 0.5, 0.0137]
+  ];
+  // Body points used for contact / distance sensing: [joint, collision radius]
+  const BA_SENSE_PTS = [['head', 0.11], ['spine2', 0.14], ['hips', 0.14], ['lefthand', 0.045], ['righthand', 0.045], ['leftleg', 0.06], ['rightleg', 0.06], ['leftforearm', 0.05], ['rightforearm', 0.05]];
+  const BA_PART_NAMES = { head: 'head', spine2: 'chest', hips: 'hips', lefthand: 'left_hand', righthand: 'right_hand', leftleg: 'left_knee', rightleg: 'right_knee', leftforearm: 'left_elbow', rightforearm: 'right_elbow' };
+  const BA_PART_ALIASES = {
+    head: 'head', neck: 'neck', chest: 'spine2', torso: 'spine2', back: 'spine1', pelvis: 'hips', hips: 'hips', waist: 'hips',
+    lefthand: 'lefthand', righthand: 'righthand', leftwrist: 'lefthand', rightwrist: 'righthand', leftelbow: 'leftforearm', rightelbow: 'rightforearm',
+    leftshoulder: 'leftarm', rightshoulder: 'rightarm', leftknee: 'leftleg', rightknee: 'rightleg', leftfoot: 'leftfoot', rightfoot: 'rightfoot',
+    leftankle: 'leftfoot', rightankle: 'rightfoot', lefttoe: 'lefttoebase', righttoe: 'righttoebase', lefttoes: 'lefttoebase', righttoes: 'righttoebase', lefthip: 'leftupleg', righthip: 'rightupleg'
+  };
+
+  // Convex hull (Andrew monotone chain) over {x,z} points; returns CCW hull.
+  function baHull(pts) {
+    if (pts.length < 3) return pts.slice();
+    const p = pts.slice().sort((a, b) => a.x - b.x || a.z - b.z), cross = (o, a, c) => (a.x - o.x) * (c.z - o.z) - (a.z - o.z) * (c.x - o.x);
+    const lo = [], up = [];
+    for (let i = 0; i < p.length; i++) { while (lo.length >= 2 && cross(lo[lo.length - 2], lo[lo.length - 1], p[i]) <= 0) lo.pop(); lo.push(p[i]); }
+    for (let i = p.length - 1; i >= 0; i--) { while (up.length >= 2 && cross(up[up.length - 2], up[up.length - 1], p[i]) <= 0) up.pop(); up.push(p[i]); }
+    lo.pop(); up.pop(); return lo.concat(up);
+  }
+  function baSegDist(x, z, a, c) {
+    const ex = c.x - a.x, ez = c.z - a.z, l2 = ex * ex + ez * ez, t = l2 < 1e-12 ? 0 : Math.max(0, Math.min(1, ((x - a.x) * ex + (z - a.z) * ez) / l2));
+    return Math.hypot(x - (a.x + ex * t), z - (a.z + ez * t));
+  }
+  // Signed distance from (x,z) to the hull outline: positive inside, negative outside.
+  function baMargin(hull, x, z) {
+    const n = hull.length; if (n === 0) return -1;
+    let minD = Infinity, inside = n >= 3;
+    for (let i = 0; i < n; i++) {
+      const a = hull[i], c = hull[(i + 1) % n]; minD = Math.min(minD, baSegDist(x, z, a, c));
+      if (inside && ((c.x - a.x) * (z - a.z) - (c.z - a.z) * (x - a.x)) < 0) inside = false;
+    }
+    return inside ? minD : -minD;
+  }
+  function baCentroid(hull) {
+    const n = hull.length; if (!n) return { x: 0, z: 0 };
+    if (n < 3) { let sx = 0, sz = 0; for (let i = 0; i < n; i++) { sx += hull[i].x; sz += hull[i].z; } return { x: sx / n, z: sz / n }; }
+    let A = 0, cx = 0, cz = 0;
+    for (let i = 0; i < n; i++) { const a = hull[i], c = hull[(i + 1) % n], f = a.x * c.z - c.x * a.z; A += f; cx += (a.x + c.x) * f; cz += (a.z + c.z) * f; }
+    if (Math.abs(A) < 1e-9) return { x: hull[0].x, z: hull[0].z };
+    return { x: cx / (3 * A), z: cz / (3 * A) };
+  }
+  function baPointObstacleDist(p, T) {
+    const dx = Math.max(T.minX - p.x, 0, p.x - T.maxX), dz = Math.max(T.minZ - p.z, 0, p.z - T.maxZ);
+    const dy = Math.max((Number.isFinite(T.bottomY) ? T.bottomY : -1e3) - p.y, 0, p.y - (Number.isFinite(T.topY) ? T.topY : 1e3));
+    return Math.hypot(dx, dy, dz);
+  }
+  const _baV = new THREE.Vector3(), _baT = new THREE.Vector3(), _baUp = new THREE.Vector3(), _baFwd = new THREE.Vector3(), _baLat = new THREE.Vector3(), _baP = new THREE.Vector3(), _baQ = new THREE.Vector3();
+  const mkHandBA = () => ({ reachErr: 0, reachRatio: 0, loadKg: 0, free: true, speed: 0, holding: null });
+  const BA = {
+    bodyMassKg: 70, modelRef: null, hasPrev: false, pos: {}, prev: {}, vel: {},
+    com: new THREE.Vector3(), prevCom: new THREE.Vector3(), comVel: new THREE.Vector3(), comHeight: 0, totalKg: 70,
+    bounds: new THREE.Box3(), footprintR: 0, heightM: 0,
+    support: { hull: [], centroid: { x: 0, z: 0 }, margin: 0, xMargin: 0, external: false, offsetLocal: { left_m: 0, forward_m: 0 } },
+    foot: { left: { h: 0, slip: 0, grounded: true }, right: { h: 0, slip: 0, grounded: true } },
+    hand: { left: mkHandBA(), right: mkHandBA() },
+    ang: { elbowL: 180, elbowR: 180, kneeL: 180, kneeR: 180, torsoLeanDeg: 0, neckTwistDeg: 0, torsoYawDeg: 0, headYawWorldDeg: 0, gazeOffDeg: 0 },
+    drift: { lUpper: 0, lFore: 0, rUpper: 0, rFore: 0, lThigh: 0, lShin: 0, rThigh: 0, rShin: 0 },
+    posture: 'standing', balance: 'stable', loadKg: 0, bias: { x: 0, z: 0 },
+    flagSince: {}, flags: [], lastFlagLogMs: 0,
+    scene: { t: 0, obstacles: [], contacts: [], nearestObstacle: null, nearestObjects: [], user: null },
+    face: null
+  };
+
+  function baSegPoint(aKey, bKey, t, out) {
+    const a = BA.pos[aKey], c = BA.pos[bKey || aKey] || a; if (!a) return null;
+    return out.copy(a).lerp(c || a, t);
+  }
+  function baSetFlag(name, cond, nowMs, holdMs, detail) {
+    if (!cond) { delete BA.flagSince[name]; return; }
+    if (!BA.flagSince[name]) BA.flagSince[name] = nowMs;
+    if (nowMs - BA.flagSince[name] >= holdMs) BA.flags.push(detail ? { flag: name, detail } : { flag: name });
+  }
+  function baScanFace() {
+    const info = { rig: 'none', eye_bones: [], morph_channels: 0, morph_names: [] };
+    if (robot.root) robot.root.traverse((n) => {
+      if ((n.isBone || n.type === 'Bone') && /eye/i.test(n.name) && !/brow|lid|lash/i.test(n.name)) info.eye_bones.push(n.name);
+      if (n.isMesh && n.morphTargetDictionary) for (const k of Object.keys(n.morphTargetDictionary)) { info.morph_channels++; if (info.morph_names.length < 24 && /(jaw|mouth|viseme|blink|eye|brow|smile|cheek|lip|tongue|frown)/i.test(k)) info.morph_names.push(k); }
+    });
+    info.rig = info.morph_channels > 0 ? 'morph_targets' : (info.eye_bones.length ? 'eye_bones_only' : 'none');
+    return info;
+  }
+
+  function updateBodyAwareness(dt, nowMs) {
+    if (!robot.ready || !robot.bones?.hips) return;
+    const b = robot.bones;
+    if (BA.modelRef !== robot.root) { BA.modelRef = robot.root; BA.hasPrev = false; BA.face = baScanFace(); BA.bias.x = 0; BA.bias.z = 0; BA.flagSince = {}; }
+    BA.flags.length = 0;
+
+    // ---- 1. Sense every joint (world pos + smoothed velocity)
+    for (let i = 0; i < BA_JOINTS.length; i++) {
+      const k = BA_JOINTS[i], bone = b[k]; if (!bone) continue;
+      const p = BA.pos[k] || (BA.pos[k] = new THREE.Vector3()), pp = BA.prev[k] || (BA.prev[k] = new THREE.Vector3()), v = BA.vel[k] || (BA.vel[k] = new THREE.Vector3());
+      pp.copy(p); bone.getWorldPosition(p);
+      if (BA.hasPrev && dt > 1e-4) { _baV.subVectors(p, pp).divideScalar(dt); v.lerp(_baV, 1 - Math.exp(-18 * dt)); } else v.set(0, 0, 0);
+    }
+    const P = BA.pos; if (!P.hips || !P.head) return;
+    const sc = Math.max(0.6, robot.spineLen / 0.44);
+
+    // ---- 2. Hands: occupancy, load, speed
+    BA.loadKg = 0;
+    for (const side of ['left', 'right']) {
+      const h = BA.hand[side], slot = robot.held[side], task = robot.handTasks[side], obj = slot.obj || slot.sharedObj;
+      const kg = obj ? THREE.MathUtils.clamp(Number(obj.physics?.mass) || 0.3, 0.05, 25) : 0;
+      h.loadKg = kg; h.holding = obj ? (obj.name || obj.id || 'object') : null; h.free = !obj && !task && !(robot.dualTask) && !robot.propTask;
+      const hv = BA.vel[side + 'hand']; h.speed = hv ? hv.length() : 0; BA.loadKg += kg;
+    }
+
+    // ---- 3. Center of mass (segments + carried loads)
+    BA.prevCom.copy(BA.com); BA.com.set(0, 0, 0); let kgSum = 0;
+    for (let i = 0; i < BA_SEGS.length; i++) {
+      const s = BA_SEGS[i], w = s[4] * BA.bodyMassKg;
+      if (s[0] === 'head') { _baQ.copy(P.head); _baQ.y += 0.09 * sc; }
+      else { const pt = baSegPoint(s[1], s[2], s[3], _baQ); if (!pt) continue; }
+      BA.com.addScaledVector(_baQ, w); kgSum += w;
+    }
+    for (const side of ['left', 'right']) { const kg = BA.hand[side].loadKg; if (kg > 0 && P[side + 'hand']) { BA.com.addScaledVector(P[side + 'hand'], kg); kgSum += kg; } }
+    if (kgSum > 1e-6) BA.com.divideScalar(kgSum); else BA.com.copy(P.hips);
+    BA.totalKg = kgSum;
+    if (BA.hasPrev && dt > 1e-4) { _baV.subVectors(BA.com, BA.prevCom).divideScalar(dt); BA.comVel.lerp(_baV, 1 - Math.exp(-10 * dt)); } else BA.comVel.set(0, 0, 0);
+    const feetMinY = Math.min(P.leftfoot ? P.leftfoot.y : 0, P.rightfoot ? P.rightfoot.y : 0);
+    BA.comHeight = Math.max(0.1, BA.com.y - (feetMinY - robot.ankleRestY));
+
+    // ---- 4. Posture (from the sensed skeleton, not from the commanded mode)
+    _baUp.subVectors(P.spine2 || P.neck || P.head, P.hips); const torsoLen = _baUp.length(); if (torsoLen > 1e-4) _baUp.divideScalar(torsoLen); else _baUp.set(0, 1, 0);
+    const lean = Math.acos(THREE.MathUtils.clamp(_baUp.y, -1, 1)), hipRatio = P.hips.y / Math.max(0.3, robot.hipsRestWorldY);
+    const kneeY = ((P.leftleg ? P.leftleg.y : 0.5) + (P.rightleg ? P.rightleg.y : 0.5)) * 0.5;
+    let posture;
+    if (robot.hangTask) posture = 'hanging';
+    else if (robot.mountTask) posture = 'seated_on_object';
+    else if (lean > 1.15 && hipRatio < 0.55) posture = 'lying';
+    else if (hipRatio < 0.42 && lean < 0.65) posture = kneeY > 0.28 * sc ? 'sitting_on_floor' : 'kneeling';
+    else if (lean > 0.6 && hipRatio >= 0.55) posture = 'bent_over';
+    else if (hipRatio < 0.62) posture = 'deep_crouch';
+    else if (hipRatio < 0.82) posture = 'crouching';
+    else if (lean > 0.26) posture = 'leaning';
+    else posture = 'standing';
+    BA.posture = posture;
+    const isFloorBody = Math.abs(robot.curBodyPitch) > 0.25 || robot.curHipCrouch > 0.62;
+    const external = !!(robot.hangTask || robot.mountTask || isFloorBody || posture === 'lying' || posture === 'sitting_on_floor' || posture === 'kneeling');
+
+    // ---- 5. Feet: ground contact + support polygon
+    const supportPts = [];
+    for (const side of ['left', 'right']) {
+      const ank = P[side + 'foot'], fs = robot.feet[side], f = BA.foot[side]; if (!ank) continue;
+      f.h = ank.y - robot.ankleRestY; f.grounded = f.h < 0.035;
+      const fv = BA.vel[side + 'foot']; f.slip = fv ? Math.hypot(fv.x, fv.z) : 0;
+      if (f.grounded) {
+        const sY = Math.sin(fs.yaw), cY = Math.cos(fs.yaw), hw = 0.045, heel = -0.06 * sc, toe = 0.17 * sc;
+        for (const [fw, lt] of [[heel, -hw], [heel, hw], [toe, -hw], [toe, hw]]) supportPts.push({ x: ank.x + sY * fw + cY * lt, z: ank.z + cY * fw - sY * lt });
+      }
+    }
+    if (isFloorBody) for (const side of ['left', 'right']) { const hp = P[side + 'hand']; if (hp && hp.y < 0.18) supportPts.push({ x: hp.x, z: hp.z }); }
+    const hull = baHull(supportPts); BA.support.hull = hull; BA.support.external = external;
+    const cen = baCentroid(hull); BA.support.centroid = cen;
+    const xr = Math.sqrt(BA.comHeight / BA_G), xcx = BA.com.x + BA.comVel.x * xr, xcz = BA.com.z + BA.comVel.z * xr;
+    BA.support.margin = hull.length ? baMargin(hull, BA.com.x, BA.com.z) : -1;
+    BA.support.xMargin = hull.length ? baMargin(hull, xcx, xcz) : -1;
+    { let mx = 0, mz = 0, mn = 0; for (const side of ['left', 'right']) { const a = P[side + 'foot']; if (a && BA.foot[side].grounded) { mx += a.x; mz += a.z; mn++; } } if (!mn) { mx = cen.x; mz = cen.z; mn = 1; }
+      const dx = BA.com.x - mx / mn, dz = BA.com.z - mz / mn, s = Math.sin(robot.bodyYaw), c = Math.cos(robot.bodyYaw); BA.support.offsetLocal.left_m = dx * c - dz * s; BA.support.offsetLocal.forward_m = dx * s + dz * c; }
+    BA.balance = external ? 'externally_supported' : (!hull.length ? 'no_support' : (BA.support.xMargin > 0.04 ? 'stable' : (BA.support.xMargin > 0 ? 'marginal' : 'unstable')));
+
+    // ---- 6. Orientation (torso from shoulders, head from commanded head angles)
+    if (P.leftarm && P.rightarm) {
+      _baLat.subVectors(P.rightarm, P.leftarm); _baFwd.crossVectors(_baUp, _baLat); if (_baFwd.lengthSq() > 1e-8) _baFwd.normalize(); else _baFwd.set(Math.sin(robot.bodyYaw), 0, Math.cos(robot.bodyYaw));
+    } else _baFwd.set(Math.sin(robot.bodyYaw), 0, Math.cos(robot.bodyYaw));
+    const torsoYaw = Math.atan2(_baFwd.x, _baFwd.z), headWorldYaw = robot.bodyYaw + robot.curYaw;
+    BA.ang.torsoYawDeg = THREE.MathUtils.radToDeg(torsoYaw); BA.ang.torsoLeanDeg = THREE.MathUtils.radToDeg(lean);
+    BA.ang.headYawWorldDeg = THREE.MathUtils.radToDeg(normalizeAngle(headWorldYaw));
+    BA.ang.neckTwistDeg = THREE.MathUtils.radToDeg(normalizeAngle(headWorldYaw - torsoYaw));
+    { _baV.subVectors(robot.lookTargetPos, P.head); const gy = Math.atan2(_baV.x, _baV.z); BA.ang.gazeOffDeg = Math.abs(THREE.MathUtils.radToDeg(normalizeAngle(gy - headWorldYaw))); }
+
+    // ---- 7. Joint angles + limb-chain integrity (are the bones where the skeleton says they should be?)
+    const interior = (a, m, c) => { if (!a || !m || !c) return 180; _baV.subVectors(a, m).normalize(); _baT.subVectors(c, m).normalize(); return THREE.MathUtils.radToDeg(Math.acos(THREE.MathUtils.clamp(_baV.dot(_baT), -1, 1))); };
+    BA.ang.elbowL = interior(P.leftarm, P.leftforearm, P.lefthand); BA.ang.elbowR = interior(P.rightarm, P.rightforearm, P.righthand);
+    BA.ang.kneeL = interior(P.leftupleg, P.leftleg, P.leftfoot); BA.ang.kneeR = interior(P.rightupleg, P.rightleg, P.rightfoot);
+    const dr = (a, c, len) => (a && c && len > 1e-3 ? Math.abs(a.distanceTo(c) - len) / len : 0);
+    BA.drift.lUpper = dr(P.leftarm, P.leftforearm, robot.lengths.lUpper); BA.drift.lFore = dr(P.leftforearm, P.lefthand, robot.lengths.lFore);
+    BA.drift.rUpper = dr(P.rightarm, P.rightforearm, robot.lengths.rUpper); BA.drift.rFore = dr(P.rightforearm, P.righthand, robot.lengths.rFore);
+    BA.drift.lThigh = dr(P.leftupleg, P.leftleg, robot.lengths.lThigh); BA.drift.lShin = dr(P.leftleg, P.leftfoot, robot.lengths.lShin);
+    BA.drift.rThigh = dr(P.rightupleg, P.rightleg, robot.lengths.rThigh); BA.drift.rShin = dr(P.rightleg, P.rightfoot, robot.lengths.rShin);
+
+    // ---- 8. Proprioceptive reach error: where the hand was commanded vs where it really is
+    for (const side of ['left', 'right']) {
+      const h = BA.hand[side], loc = side === 'left' ? robot.curLArmLocal : robot.curRArmLocal, hp = P[side + 'hand'], sh = P[side + 'arm']; if (!hp || !sh) continue;
+      robotLocalToWorld(loc.x, loc.y, loc.z, _baP); h.reachErr = _baP.distanceTo(hp);
+      h.reachRatio = sh.distanceTo(hp) / Math.max(0.05, side === 'left' ? robot.lengths.lUpper + robot.lengths.lFore : robot.lengths.rUpper + robot.lengths.rFore);
+    }
+
+    // ---- 9. Body volume
+    BA.bounds.makeEmpty();
+    for (let i = 0; i < BA_JOINTS.length; i++) { const p = P[BA_JOINTS[i]]; if (p) BA.bounds.expandByPoint(p); }
+    BA.bounds.expandByScalar(0.08); BA.heightM = BA.bounds.max.y - Math.min(0, BA.bounds.min.y);
+    { let r = 0; for (let i = 0; i < BA_JOINTS.length; i++) { const p = P[BA_JOINTS[i]]; if (p) r = Math.max(r, Math.hypot(p.x - robot.worldPos.x, p.z - robot.worldPos.z)); } BA.footprintR = r + 0.05; }
+
+    // ---- 10. Scene scan (5 Hz): contacts, nearest things, distances to the user
+    BA.scene.t += dt;
+    if (BA.scene.t >= 0.2) {
+      BA.scene.t = 0;
+      let obs = []; try { obs = getWalkObstacles(); } catch (_) { obs = []; }
+      BA.scene.obstacles = obs;
+      const contacts = [], hp = APP.headPos; let nearest = null;
+      for (let i = 0; i < BA_SENSE_PTS.length; i++) {
+        const k = BA_SENSE_PTS[i][0], rad = BA_SENSE_PTS[i][1], p = P[k]; if (!p) continue;
+        for (let j = 0; j < obs.length; j++) {
+          const T = obs[j], gap = baPointObstacleDist(p, T) - rad;
+          if (!nearest || gap < nearest.gap_m) nearest = { part: BA_PART_NAMES[k], id: T.id, kind: T.kind, gap_m: gap };
+          if (gap < 0.02) contacts.push({ part: BA_PART_NAMES[k], with: T.id, kind: T.kind, gap_m: Number(gap.toFixed(3)) });
+        }
+      }
+      BA.scene.contacts = contacts; if (nearest) nearest.gap_m = Number(nearest.gap_m.toFixed(2)); BA.scene.nearestObstacle = nearest;
+      const near = []; let ents = []; try { ents = getSceneRigidEntities(); } catch (_) { ents = []; }
+      for (let i = 0; i < ents.length; i++) {
+        const o = ents[i]; if (!o?.group?.position) continue; const op = o.group.position, he = o.halfExtent || 0.08; let best = Infinity, bestPart = '';
+        for (let s = 0; s < BA_SENSE_PTS.length; s++) { const p = P[BA_SENSE_PTS[s][0]]; if (!p) continue; const d = p.distanceTo(op) - he - BA_SENSE_PTS[s][1]; if (d < best) { best = d; bestPart = BA_PART_NAMES[BA_SENSE_PTS[s][0]]; } }
+        near.push({ id: o.id || o.name || 'object', gap_m: Number(Math.max(0, best).toFixed(2)), nearest_part: bestPart, held: !!(o.isHeld || o.heldByBot) });
+      }
+      near.sort((a, c) => a.gap_m - c.gap_m); BA.scene.nearestObjects = near.slice(0, 3);
+      if (hp) {
+        const u = { head_dist_m: Number(P.head.distanceTo(hp).toFixed(2)), root_dist_m: Number(Math.hypot(robot.worldPos.x - hp.x, robot.worldPos.z - hp.z).toFixed(2)), personal_space_ok: Math.hypot(robot.worldPos.x - hp.x, robot.worldPos.z - hp.z) >= getUserPersonalRadius() - 0.08, hands: {} };
+        for (const side of ['left', 'right']) {
+          const hs = APP.hands?.[side]; if (!hs?.active || !hs.pos) continue; let best = Infinity, part = '';
+          for (let s = 0; s < BA_SENSE_PTS.length; s++) { const p = P[BA_SENSE_PTS[s][0]]; if (!p) continue; const d = p.distanceTo(hs.pos) - BA_SENSE_PTS[s][1]; if (d < best) { best = d; part = BA_PART_NAMES[BA_SENSE_PTS[s][0]]; } }
+          u.hands[side] = { nearest_part: part, gap_m: Number(Math.max(0, best).toFixed(2)), touching: best < 0.02 };
+        }
+        BA.scene.user = u;
+      }
+    }
+
+    // ---- 11. Self-diagnosis (what is wrong with my body right now?)
+    const special = !!(robot.hangTask || robot.mountTask || isFloorBody || robot.kickTask);
+    for (const side of ['left', 'right']) {
+      const f = BA.foot[side], fs = robot.feet[side];
+      baSetFlag(`${side}_foot_floating`, !special && !fs.stepping && f.h > 0.06 && robot.mode === 'idle', nowMs, 400, { height_m: Number(f.h.toFixed(3)) });
+      baSetFlag(`${side}_foot_below_floor`, !special && f.h < -0.02, nowMs, 150, { depth_m: Number((-f.h).toFixed(3)) });
+      baSetFlag(`${side}_foot_sliding`, !special && f.grounded && !fs.stepping && f.slip > 0.12 && !robot.walkTarget.active, nowMs, 300, { speed_mps: Number(f.slip.toFixed(2)) });
+      baSetFlag(`${side}_hand_target_unreachable`, BA.hand[side].reachErr > 0.12 && BA.hand[side].reachRatio > 0.95, nowMs, 350, { error_m: Number(BA.hand[side].reachErr.toFixed(2)) });
+    }
+    baSetFlag('elbow_locked_straight', Math.max(BA.ang.elbowL, BA.ang.elbowR) > 172 && !robot.hangTask, nowMs, 250);
+    baSetFlag('knee_locked_straight', Math.max(BA.ang.kneeL, BA.ang.kneeR) > 172 && !robot.hangTask, nowMs, 250);
+    baSetFlag('elbow_overflexed', Math.min(BA.ang.elbowL, BA.ang.elbowR) < 22, nowMs, 250);
+    baSetFlag('knee_overflexed', Math.min(BA.ang.kneeL, BA.ang.kneeR) < 22 && !isFloorBody, nowMs, 250);
+    baSetFlag('neck_twist_extreme', Math.abs(BA.ang.neckTwistDeg) > 85, nowMs, 250, { deg: Math.round(BA.ang.neckTwistDeg) });
+    baSetFlag('limb_chain_broken', Math.max(BA.drift.lUpper, BA.drift.lFore, BA.drift.rUpper, BA.drift.rFore, BA.drift.lThigh, BA.drift.lShin, BA.drift.rThigh, BA.drift.rShin) > 0.10, nowMs, 300);
+    baSetFlag('losing_balance', !external && BA.balance === 'unstable', nowMs, 120, { margin_m: Number(BA.support.xMargin.toFixed(3)) });
+
+    // ---- 12. Closed-loop corrections
+    // (a) Never let a foot sink below the floor.
+    if (!special && robot.mode !== 'improvise') for (const side of ['left', 'right']) { const fs = robot.feet[side]; if (BA.foot[side].h < -0.015) fs.cur.y = Math.max(fs.cur.y, robot.ankleRestY - 0.01); }
+    // (b) Balance: when the extrapolated COM nears the edge of the support polygon, shift the hips over the feet.
+    let bx = 0, bz = 0;
+    if (!external && BA.support.hull.length >= 3 && BA.posture !== 'hanging') {
+      const strength = THREE.MathUtils.clamp((0.03 - BA.support.xMargin) / 0.03, 0, 1) * (robot.walkTarget.active ? 0.5 : 1);
+      if (strength > 0) {
+        const dx = (cen.x - BA.com.x) * 0.8 * strength, dz = (cen.z - BA.com.z) * 0.8 * strength, s = Math.sin(robot.bodyYaw), c = Math.cos(robot.bodyYaw);
+        bx = dx * c - dz * s; bz = dx * s + dz * c;
+      }
+    }
+    const kb = 1 - Math.exp(-(Math.hypot(bx, bz) > Math.hypot(BA.bias.x, BA.bias.z) ? 7 : 3) * dt);
+    BA.bias.x += (bx - BA.bias.x) * kb; BA.bias.z += (bz - BA.bias.z) * kb;
+    const bm = Math.hypot(BA.bias.x, BA.bias.z), bmax = robot.walkTarget.active ? 0.06 : 0.09;
+    if (bm > bmax) { BA.bias.x *= bmax / bm; BA.bias.z *= bmax / bm; }
+
+    BA.hasPrev = true;
+  }
+
+  function baRound3(v) { return v ? [Number(v.x.toFixed(2)), Number(v.y.toFixed(2)), Number(v.z.toFixed(2))] : null; }
+  function baLocal(v) { if (!v) return null; worldToRobotLocal(v.x, v.y, v.z, _baV); return { left_m: Number(_baV.x.toFixed(2)), height_m: Number(_baV.y.toFixed(2)), forward_m: Number(_baV.z.toFixed(2)) }; }
+
+  function baCanReach(target) {
+    if (!robot.ready || !BA.hasPrev) return { ok: false, error: 'Body model not ready yet.' };
+    if (!target) return { ok: false, error: 'No target given.' };
+    if (Array.isArray(target)) _baT.set(Number(target[0]) || 0, Number(target[1]) || 0, Number(target[2]) || 0); else _baT.set(Number(target.x) || 0, Number(target.y) || 0, Number(target.z) || 0);
+    const cands = ['left', 'right'].map((side) => {
+      const sh = BA.pos[side + 'arm'], max = (side === 'left' ? robot.lengths.lUpper + robot.lengths.lFore : robot.lengths.rUpper + robot.lengths.rFore) * 0.985;
+      return { side, sh, max, d: sh ? sh.distanceTo(_baT) : Infinity, free: BA.hand[side].free };
+    });
+    const pool = cands.some((c) => c.free) ? cands.filter((c) => c.free) : cands;
+    pool.sort((a, c) => (a.d - a.max) - (c.d - c.max)); const best = pool[0];
+    const reachable = best.d <= best.max, shortfall = Math.max(0, best.d - best.max);
+    const hDx = _baT.x - best.sh.x, hDz = _baT.z - best.sh.z, hLen = Math.hypot(hDx, hDz) || 1, stepM = Math.min(shortfall + 0.05, hLen);
+    const dy = _baT.y - best.sh.y, tooHigh = dy > best.max * 0.98, needCrouch = _baT.y < BA.pos.hips.y - 0.35 && BA.posture === 'standing';
+    return {
+      ok: true, reachable, hand: best.side, hands_free: { left: BA.hand.left.free, right: BA.hand.right.free }, distance_m: Number(best.d.toFixed(2)), max_reach_m: Number(best.max.toFixed(2)),
+      step_needed_m: reachable || tooHigh ? 0 : Number(stepM.toFixed(2)), step_dir_xz: reachable ? null : [Number((hDx / hLen).toFixed(2)), Number((hDz / hLen).toFixed(2))],
+      crouch_needed: needCrouch, too_high: tooHigh, note: reachable ? (needCrouch ? 'Reachable if I crouch.' : 'Within arm reach.') : (tooHigh ? 'Above my reach; cannot raise it further from here.' : `Need to step about ${stepM.toFixed(2)} m closer.`)
+    };
+  }
+
+  function baWhereIsMy(part) {
+    if (!robot.ready || !BA.hasPrev) return { ok: false, error: 'Body model not ready yet.' };
+    const key = String(part || '').toLowerCase().replace(/\bmy\b/g, '').replace(/[^a-z]/g, ''), j = BA_PART_ALIASES[key] || (BA.pos[key] ? key : null);
+    if (!j || !BA.pos[j]) return { ok: false, error: `Unknown body part "${part}".`, known: Object.keys(BA_PART_ALIASES) };
+    const v = BA.vel[j], partName = BA_PART_NAMES[j] || j, touching = BA.scene.contacts.filter((c) => c.part === partName);
+    return { ok: true, part: j, world: baRound3(BA.pos[j]), local: baLocal(BA.pos[j]), speed_mps: Number((v ? v.length() : 0).toFixed(2)), touching: touching.length ? touching : null };
+  }
+
+  function getBodyAwareness(opts = {}) {
+    if (!robot.ready || !BA.hasPrev) return { ready: false };
+    const f1 = (x) => Number(x.toFixed(1)), r2 = (x) => Number(x.toFixed(2)), sup = BA.support;
+    const loc = baLocal(BA.com), fl = BA.foot.left, fr = BA.foot.right;
+    const handDesc = (side) => { const h = BA.hand[side]; return { pos_local: baLocal(BA.pos[side + 'hand']), speed_mps: r2(h.speed), free: h.free, holding: h.holding, load_kg: h.loadKg ? r2(h.loadKg) : 0, fingers: describeFingerShape(side), reach_used: r2(h.reachRatio), target_error_m: r2(h.reachErr) }; };
+    const reach = { left_m: r2((robot.lengths.lUpper + robot.lengths.lFore) * 0.985), right_m: r2((robot.lengths.rUpper + robot.lengths.rFore) * 0.985) };
+    const contacts = BA.scene.contacts, footTxt = fl.grounded && fr.grounded ? 'both feet planted' : (fl.grounded ? 'weight on left foot only' : (fr.grounded ? 'weight on right foot only' : 'no foot on the ground'));
+    const sideShift = sup.offsetLocal.left_m, fwdShift = sup.offsetLocal.forward_m;
+    const shiftTxt = Math.abs(sideShift) < 0.02 && Math.abs(fwdShift) < 0.02 ? 'centered' : `${Math.abs(sideShift) >= 0.02 ? Math.abs(sideShift * 100).toFixed(0) + ' cm to the ' + (sideShift > 0 ? 'left' : 'right') : ''}${Math.abs(sideShift) >= 0.02 && Math.abs(fwdShift) >= 0.02 ? ', ' : ''}${Math.abs(fwdShift) >= 0.02 ? Math.abs(fwdShift * 100).toFixed(0) + ' cm ' + (fwdShift > 0 ? 'forward' : 'back') : ''} of my ankles`;
+    const handTxt = (side) => (BA.hand[side].holding ? `${side} hand holding ${BA.hand[side].holding}` : (BA.hand[side].free ? `${side} hand free` : `${side} hand busy`));
+    const summary = `${BA.posture.replace(/_/g, ' ')}, balance ${BA.balance.replace(/_/g, ' ')}${sup.external ? '' : ` (${(sup.xMargin * 100).toFixed(0)} cm margin)`}; ${footTxt}; center of mass ${shiftTxt}; ${handTxt('left')}, ${handTxt('right')}; torso lean ${Math.round(BA.ang.torsoLeanDeg)}°, head ${Math.abs(BA.ang.neckTwistDeg) < 4 ? 'aligned with torso' : `turned ${Math.round(Math.abs(BA.ang.neckTwistDeg))}° ${BA.ang.neckTwistDeg > 0 ? 'right' : 'left'}`}; ${contacts.length ? 'touching: ' + contacts.map((c) => `${c.part} on ${c.with}`).join(', ') : 'nothing touching my body'}${BA.flags.length ? '; PROBLEMS: ' + BA.flags.map((x) => x.flag).join(', ') : ''}.`;
+    const out = {
+      ready: true, summary, posture: BA.posture, balance: BA.balance,
+      balance_detail: { support_external: sup.external, com_margin_m: r2(sup.margin), extrapolated_com_margin_m: r2(sup.xMargin), com_offset_from_ankles_local: { left_m: r2(sideShift), forward_m: r2(fwdShift) }, com_height_m: r2(BA.comHeight), com_local: loc, total_mass_kg: f1(BA.totalKg), carried_kg: r2(BA.loadKg), hip_correction_cm: Number((Math.hypot(BA.bias.x, BA.bias.z) * 100).toFixed(1)) },
+      feet: { left: { grounded: fl.grounded, height_m: r2(fl.h), slip_mps: r2(fl.slip), stepping: robot.feet.left.stepping }, right: { grounded: fr.grounded, height_m: r2(fr.h), slip_mps: r2(fr.slip), stepping: robot.feet.right.stepping } },
+      hands: { left: handDesc('left'), right: handDesc('right') },
+      joints_deg: { left_elbow: Math.round(BA.ang.elbowL), right_elbow: Math.round(BA.ang.elbowR), left_knee: Math.round(BA.ang.kneeL), right_knee: Math.round(BA.ang.kneeR), torso_lean: Math.round(BA.ang.torsoLeanDeg), neck_twist: Math.round(BA.ang.neckTwistDeg) },
+      orientation: { body_yaw_deg: Math.round(THREE.MathUtils.radToDeg(robot.bodyYaw)), torso_yaw_deg: Math.round(BA.ang.torsoYawDeg), head_yaw_deg: Math.round(BA.ang.headYawWorldDeg), gaze_target: robot.lookTargetName, gaze_vs_head_deg: Math.round(BA.ang.gazeOffDeg) },
+      body: { height_m: r2(BA.heightM), footprint_radius_m: r2(BA.footprintR), shoulder_width_m: r2(robot.shoulderHalfW * 2), arm_reach_m: reach, leg_length_m: r2(robot.lengths.lThigh + robot.lengths.lShin), bounds_min: baRound3(BA.bounds.min), bounds_max: baRound3(BA.bounds.max) },
+      capabilities: { can_walk: !(robot.mountTask || robot.hangTask) && BA.balance !== 'unstable' && BA.posture !== 'lying', hands_free: { left: BA.hand.left.free, right: BA.hand.right.free }, can_stand_up_directly: BA.posture !== 'hanging', carrying: BA.loadKg > 0 },
+      contacts: { body_vs_world: contacts, floor: { left_foot: fl.grounded, right_foot: fr.grounded }, nearest_obstacle: BA.scene.nearestObstacle, nearest_objects: BA.scene.nearestObjects },
+      user: BA.scene.user,
+      face: { rig: BA.face?.rig || 'unknown', eye_bones: BA.face?.eye_bones || [], morph_channels: BA.face?.morph_channels || 0, speaking: !!robot.isSpeaking, mouth_open_estimate: robot.isSpeaking ? r2(THREE.MathUtils.clamp(robot.audioLevel * 1.4, 0, 1)) : 0, head_pitch_deg: Math.round(THREE.MathUtils.radToDeg(robot.curPitch)), head_roll_deg: Math.round(THREE.MathUtils.radToDeg(robot.curRoll)) },
+      problems: BA.flags.slice()
+    };
+    if (opts.joints) { out.joints_world = {}; for (const k of Object.keys(BA.pos)) out.joints_world[k] = baRound3(BA.pos[k]); }
+    if (opts.compact) { delete out.joints_world; delete out.body; delete out.face.eye_bones; out.contacts = { body_vs_world: contacts, nearest_obstacle: BA.scene.nearestObstacle }; }
+    return out;
+  }
+
+  // ====================================================================
   // 6. MAIN BIOMECHANICAL FRAME SOLVER (Magical Hands + Speech + Colliders)
   // ====================================================================
   function updateIKFrame(dt, nowMs) {
@@ -2744,7 +3093,7 @@
     const hipY = (robot.hangTask || robot.mountTask || isFloorBodyPose) ? Math.max(0.11, robot.hipsRestWorldY - robot.curHipCrouch) : Math.min(robot.hipsRestWorldY - robot.curHipCrouch, Math.min(robot.feet.left.cur.y, robot.feet.right.cur.y) + maxLegReach);
 
     if (b.hips && b.hips.parent) {
-      b.hips.parent.updateMatrixWorld(true); robotLocalToWorld(robot.curHipLateral, hipY, robot.curHipFore, _tmpWorld);
+      b.hips.parent.updateMatrixWorld(true); robotLocalToWorld(robot.curHipLateral + BA.bias.x, hipY, robot.curHipFore + BA.bias.z, _tmpWorld);
       if (!robot.hangTask && !robot.mountTask) {
         pushPointHorizOutsideObstacles(_tmpWorld, 0.18);
         if (!isFloorBodyPose) { const fmx = (robot.feet.left.cur.x + robot.feet.right.cur.x) * 0.5, fmz = (robot.feet.left.cur.z + robot.feet.right.cur.z) * 0.5, dxF = _tmpWorld.x - fmx, dzF = _tmpWorld.z - fmz, horizF = Math.hypot(dxF, dzF); if (horizF > 0.34) { _tmpWorld.x = fmx + (dxF / horizF) * 0.34; _tmpWorld.z = fmz + (dzF / horizF) * 0.34; } }
@@ -2850,6 +3199,7 @@
 
     stepRobotBodyPhysics(dt, nowMs);
     syncHandlesToBones();
+    updateBodyAwareness(dt, nowMs);
   }
 
   function turnTo(target, relative) {
@@ -2882,6 +3232,7 @@
     tryGrabHandle, raycastHandles, moveHandle, releaseHandle,
     setCopyTeacher: (v) => { robot.copyTeacherActive = !!v; if (!robot.copyTeacherActive) relaxPose(); return robot.copyTeacherActive; },
     isCopyTeacher: () => robot.copyTeacherActive,
+    getBodyAwareness, whereIsMy: baWhereIsMy, canReach: baCanReach,
     getStatus: () => {
       const tDx = APP.headPos.x - robot.worldPos.x, tDz = APP.headPos.z - robot.worldPos.z, dist = Number(Math.hypot(tDx, tDz).toFixed(2)), angOff = Math.round(THREE.MathUtils.radToDeg(normalizeAngle(Math.atan2(tDx, tDz) - robot.bodyYaw)));
       return {
@@ -2895,7 +3246,8 @@
         holding_left: robot.held.left.obj?.name || robot.held.left.obj?.id || null, holding_right: robot.held.right.obj?.name || robot.held.right.obj?.id || null,
         looking_at: robot.lookTargetName, copy_me_active: robot.copyTeacherActive, handles_visible: handlesGroup.visible,
         tactile_memory: { last_object_touched: (performance.now() - robot.tactile.lastTouchMs < 15000) ? robot.tactile.lastObjectTouched : null, last_body_touch_from_user: (performance.now() - robot.tactile.lastBodyTouchMs < 15000) ? robot.tactile.lastBodyPartTouched : null },
-        body_parts: getBodyPartsWorld()
+        body_parts: getBodyPartsWorld(),
+        body_awareness: getBodyAwareness({ compact: true })
       };
     }
   };
