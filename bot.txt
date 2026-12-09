@@ -1919,8 +1919,9 @@ function solveLimbTwoBoneIK(upperBone, lowerBone, upperCal, lowerCal, targetPos,
     if (!j) {
       if (!slot?.active) return null;
       const gPos = slot.pos?.clone?.(); if (!gPos) return null;
-      const pin = !!(slot.pinching || slot.grip || slot.trigger);
-      return { palmPos: gPos, gripPos: gPos, isGripping: pin, isReleasing: !pin };
+      // Pinch/trigger selects objects; only a real grip grabs the robot.
+      const grip = !!slot.grip;
+      return { palmPos: gPos, gripPos: gPos, isGripping: grip, isReleasing: !grip };
     }
     const wrist = j['wrist'], mcp = j['middle-finger-metacarpal'], midTip = j['middle-finger-tip'], thumbTip = j['thumb-tip'];
     if (!wrist?.visible || !mcp?.visible) return null; _gPalm.lerpVectors(wrist.position, mcp.position, 0.58);
@@ -1928,8 +1929,10 @@ function solveLimbTwoBoneIK(upperBone, lowerBone, upperCal, lowerCal, targetPos,
     for (let f = 0; f < _VR_CHAINS.length; f++) { const ch = _VR_CHAINS[f], a = j[ch[0]], b = j[ch[1]], c = j[ch[2]], d = j[ch[3]]; if (a?.visible && b?.visible && c?.visible && d?.visible) { _gJ1.subVectors(b.position, a.position).normalize(); _gJ2.subVectors(c.position, b.position).normalize(); const a1 = Math.acos(THREE.MathUtils.clamp(_gJ1.dot(_gJ2), -1, 1)); _gJ1.subVectors(d.position, c.position).normalize(); curlSum += THREE.MathUtils.clamp((a1 + Math.acos(THREE.MathUtils.clamp(_gJ2.dot(_gJ1), -1, 1))) * 0.55, 0, 1.3); curlCount++; } }
     const avgCurl = curlCount ? curlSum / curlCount : 0, thumbGap = (thumbTip?.visible && midTip?.visible) ? thumbTip.position.distanceTo(midTip.position) : 0.12;
     if (midTip?.visible && thumbTip?.visible) _gCenter.copy(_gPalm).add(midTip.position).add(thumbTip.position).multiplyScalar(1 / 3); else _gCenter.copy(_gPalm);
-    const pin = !!(hs?.isPinching || slot?.pinching || slot?.grip);
-    return { palmPos: _gPalm.clone(), gripPos: _gCenter.clone(), isGripping: avgCurl > 0.34 || (thumbGap < 0.072 && avgCurl > 0.20) || pin, isReleasing: avgCurl < 0.22 && thumbGap > 0.068 && !pin };
+    // Require a closed grasp. Pinch detection never attaches a robot limb to fingertips.
+    const explicitGrip = !!slot?.grip;
+    const closedGrip = avgCurl > 0.58 || (explicitGrip && avgCurl > 0.30);
+    return { palmPos: _gPalm.clone(), gripPos: _gCenter.clone(), isGripping: closedGrip, isReleasing: avgCurl < 0.34 && !explicitGrip };
   }
 
   function stepVRBodyAndLimbGrabbing(dt) {
@@ -1943,20 +1946,27 @@ function solveLimbTwoBoneIK(upperBone, lowerBone, upperCal, lowerCal, targetPos,
       if (bg && grip.isReleasing) { robot.bodyGrabs[tSide] = null; bg = null; }
       if (!bg && grip.isGripping) {
         const gp = grip.gripPos;
+        // Grasp the actual body, not the robot's hand. Select the nearest valid
+        // body surface so overlap never makes the wrong limb snap to the user.
         const targets = [
-          { part:'left_hand',bone:b.lefthand,r:0.15 },{ part:'right_hand',bone:b.righthand,r:0.15 },
-          { part:'left_forearm',bone:b.leftforearm,r:0.15 },{ part:'right_forearm',bone:b.rightforearm,r:0.15 },
-          { part:'left_shoulder',bone:b.leftarm,r:0.17 },{ part:'right_shoulder',bone:b.rightarm,r:0.17 },
-          { part:'head',bone:b.head,r:0.18 },{ part:'chest',bone:b.spine2,r:0.22 },{ part:'hips',bone:b.hips,r:0.20 }
+          { part:'head',bone:b.head,r:0.16 },
+          { part:'chest',bone:b.spine2,r:0.21 },
+          { part:'hips',bone:b.hips,r:0.18 },
+          { part:'left_shoulder',bone:b.leftarm,r:0.14 },
+          { part:'right_shoulder',bone:b.rightarm,r:0.14 }
         ];
+        let nearest = null, nearestDist = Infinity;
         for (const t of targets) {
-          if (!t.bone) continue; t.bone.getWorldPosition(_v1);
-          if (gp.distanceTo(_v1) < t.r || grip.palmPos.distanceTo(_v1) < t.r) {
-            robot.bodyGrabs[tSide] = { part: t.part, anchorW: _v1.clone(), prevHandW: gp.clone(), stretchTimer: 0 };
-            bg = robot.bodyGrabs[tSide];
-            if (robot.walkTarget.active) { robot.walkTarget.active = false; robot.walkQueue = []; }
-            break;
-          }
+          if (!t.bone) continue;
+          t.bone.getWorldPosition(_v1);
+          const d = Math.min(gp.distanceTo(_v1), grip.palmPos.distanceTo(_v1));
+          if (d < t.r && d < nearestDist) { nearest = t; nearestDist = d; }
+        }
+        if (nearest) {
+          nearest.bone.getWorldPosition(_v1);
+          robot.bodyGrabs[tSide] = { part: nearest.part, anchorW: _v1.clone(), prevHandW: gp.clone(), stretchTimer: 0 };
+          bg = robot.bodyGrabs[tSide];
+          if (robot.walkTarget.active) { robot.walkTarget.active = false; robot.walkQueue = []; }
         }
       }
       if (bg) {
@@ -1978,7 +1988,7 @@ function solveLimbTwoBoneIK(upperBone, lowerBone, upperCal, lowerCal, targetPos,
                   const dirX = horiz.x / hLen, dirZ = horiz.z / hLen, followSpd = THREE.MathUtils.clamp((pullDist - armMax * 0.72) * 6.5, 0, 2.5);
                   const [nx, nz] = clampOutsideObstacles(robot.worldPos.x + dirX * followSpd * dt, robot.worldPos.z + dirZ * followSpd * dt, 0.24);
                   robot.worldPos.x = nx; robot.worldPos.z = nz; robot.phys.velX = dirX * followSpd; robot.phys.velZ = dirZ * followSpd;
-                  void 0;
+                  // Drag the reachable body without making the whole character spin.
                 }
                 if (pullDist > armMax + 0.65) { bg.stretchTimer += dt; if (bg.stretchTimer > 0.85) robot.bodyGrabs[tSide] = null; } else bg.stretchTimer = 0;
               }
@@ -2006,8 +2016,7 @@ function solveLimbTwoBoneIK(upperBone, lowerBone, upperCal, lowerCal, targetPos,
             robot.worldPos.x = nx; robot.worldPos.z = nz; robot.phys.velX = pullDirX * stepSpd; robot.phys.velZ = pullDirZ * stepSpd;
             robot.spring.torsoVel.x += _v2.dot(_bodyFwd) * 13.0 * dt;
             robot.spring.torsoVel.z += _v2.dot(_bodyRight) * 13.0 * dt;
-            if (bg.part.includes('shoulder')) { const lever = bg.part === 'left_shoulder' ? 1 : -1, dHand = _v4.subVectors(gp, bg.prevHandW); void 0; }
-            else if (hLen > 0.12) void 0;
+            // Preserve facing during torso/shoulder manipulation; body drag is not a turn command.
           }
         }
         bg.prevHandW.copy(gp);
@@ -2784,7 +2793,7 @@ function solveLimbTwoBoneIK(upperBone, lowerBone, upperCal, lowerCal, targetPos,
         setRobotMode('physics_action', 0.16); if (targetObj?.id) robot.lookTargetName = targetObj.id; else setLookTarget([curPos.x, curPos.y, curPos.z], true); robot.lookUserForced = true;
       };
       if (dist > maxDistNoWalk && !robot.mountTask) { walkTo(targetObj?.id || targetLabel, null, beginReach); return { status: 'started', walking_to: targetLabel, hand: graspPlan.twoHanded ? 'both' : chosenSide }; }
-      if (angToTarget > 1.1 && !robot.mountTask) { turnInPlace(Math.atan2(targetWorld.x - robot.worldPos.x, targetWorld.z - robot.worldPos.z), beginReach); return { status: 'started', turning_to_face: targetLabel, hand: graspPlan.twoHanded ? 'both' : chosenSide }; }
+      if (angToTarget > 0.52 && !robot.mountTask) { turnInPlace(Math.atan2(targetWorld.x - robot.worldPos.x, targetWorld.z - robot.worldPos.z), beginReach); return { status: 'started', turning_to_face: targetLabel, hand: graspPlan.twoHanded ? 'both' : chosenSide }; }
       beginReach(); return { status: 'started', action: act, object: targetLabel, hand: graspPlan.twoHanded ? 'both' : chosenSide };
     }
     if (act === 'shake') { const s = getAnyHeldSide(hand, objectId); if (!s) return { status: 'error', error: 'Not holding anything to shake.' }; const epoch = bumpActionEpoch(true, !_preserveQueue); robot.handTasks[s] = { action: 'shake', phase: 'shake', timer: 0, phaseTimer: 0 }; setRobotMode('physics_action', 0.16); robot.activeGoal = { type: 'shake', epoch, retryCount: _retryNum }; return { status: 'started', shaking: s }; }
@@ -3097,16 +3106,11 @@ function solveLimbTwoBoneIK(upperBone, lowerBone, upperCal, lowerCal, targetPos,
       if (tH) { worldToRobotLocal(tH.activePinchPos.x, tH.activePinchPos.y, tH.activePinchPos.z, armTarget); armTarget.z = THREE.MathUtils.clamp(armTarget.z, 0.2, 0.65); } else armTarget.set(isLeft ? 0.16 : -0.16, 1.18, 0.52);
       reachBodyAssist(side, armTarget, tgtState); applyPalmPresetLocal('up', side, handFwdLocal, handPalmLocal);
       const heldObj = robot.held[side].obj, heldRoot = getEntRoot(heldObj);
-      const uSide = obsHandState.right.isTracked ? 'right' : 'left';
-      const uHand = APP.hands?.[uSide];
-      const uGrip = Math.max(Number(uHand?.grip) || 0, uHand?.trigger ? 1 : 0);
-      const uNear = !!(tH && heldRoot && tH.activePinchPos.distanceTo(heldRoot.position) < 0.22);
-      const nowT = performance.now();
-      if (uNear && uGrip > 0.6) {
-        task.userGripSince = task.userGripSince ?? nowT;
-        if (nowT - task.userGripSince > 150) { releaseSide(side, false, true); robot.handTasks[side] = null; return; }
-      } else task.userGripSince = null;
-      if (task.timer > 15) { releaseSide(side, false, false); robot.handTasks[side] = null; }
+      const userOwnsObject = heldObj && (APP.hands?.left?.heldEntity === heldObj || APP.hands?.right?.heldEntity === heldObj || (heldObj.isHeld && heldObj.heldBy && !String(heldObj.heldBy).startsWith('robot')));
+      const handContactsObject = tH && heldRoot && tH.activePinchPos.distanceTo(heldRoot.position) < 0.34;
+      if (userOwnsObject || (tH && tH.isPinching && handContactsObject)) { releaseSide(side, false, true); robot.handTasks[side] = null; }
+      // Never auto-drop an offered object on a timer. Keep a stable offer pose until
+      // the user's tracked hand actually takes it or the user explicitly cancels.
       return;
     }
     if (act === 'toss_to_teacher') {
@@ -3205,48 +3209,17 @@ function solveLimbTwoBoneIK(upperBone, lowerBone, upperCal, lowerCal, targetPos,
   // ====================================================================
   // 6. MAIN BIOMECHANICAL FRAME SOLVER
   // ====================================================================
-  let _bargeAnalyser = null, _bargeBuf = null, _bargeHoldMs = 0, _lastBargeMs = 0;
-  function startBargeInDetector(stream) {
-    try {
-      const ctx = new (window.AudioContext || window.webkitAudioContext)();
-      const src = ctx.createMediaStreamSource(stream);
-      _bargeAnalyser = ctx.createAnalyser();
-      _bargeAnalyser.fftSize = 512;
-      _bargeBuf = new Float32Array(_bargeAnalyser.fftSize);
-      src.connect(_bargeAnalyser);
-    } catch (_) {}
-  }
-  function stopAllBotSpeech() {
-    try { window.speechSynthesis?.cancel?.(); } catch (_) {}
-    try { stopLiveAudioPlayback(); } catch (_) {}
-    APP.botSpeaking = false;
-  }
-  function bargeInTick(dt) {
-    if (!_bargeAnalyser) return;
-    const talking = APP.botSpeaking || window.speechSynthesis?.speaking;
-    if (!talking) { _bargeHoldMs = 0; return; }
-    _bargeAnalyser.getFloatTimeDomainData(_bargeBuf);
-    let s = 0; for (let i = 0; i < _bargeBuf.length; i++) s += _bargeBuf[i] * _bargeBuf[i];
-    const rms = Math.sqrt(s / _bargeBuf.length);
-    _bargeHoldMs = rms > 0.035 ? _bargeHoldMs + dt * 1000 : Math.max(0, _bargeHoldMs - dt * 1000);
-    if (_bargeHoldMs > 180 && performance.now() - _lastBargeMs > 400) {
-      _lastBargeMs = performance.now(); _bargeHoldMs = 0;
-      stopAllBotSpeech();
-    }
-  }
   function updateIKFrame(dt, nowMs) {
     if (!robot.ready || !botEnabled) return;
     const b = robot.bones, elapsedSec = nowMs * 0.001;
-    bargeInTick(dt);
     robot.modeBlendTimer = Math.min(robot.modeBlendDur, robot.modeBlendTimer + dt);
     updateMagicAura(elapsedSec);
 
     if (handlesGroup.visible && APP.xrMode !== 'none') {
       for (const side of ['left', 'right']) {
         const hs = APP.hands?.[side]; if (!hs?.active) continue;
-        const g = Math.max(Number(hs.grip) || 0, hs.trigger ? 1 : 0);
-        if (!hs._ikHandle && g > 0.62) hs._ikHandle = tryGrabHandle(hs.pos, hs.quat);
-        if (hs._ikHandle && g > 0.35) moveHandle(hs._ikHandle, hs.pos, hs.quat);
+        if (hs.justPinched && !hs._ikHandle) hs._ikHandle = tryGrabHandle(hs.pos, hs.quat);
+        if (hs._ikHandle && (hs.pinching || hs.trigger)) moveHandle(hs._ikHandle, hs.pos, hs.quat);
         else if (hs._ikHandle) { releaseHandle(hs._ikHandle); hs._ikHandle = null; }
       }
     }
@@ -3398,7 +3371,7 @@ function solveLimbTwoBoneIK(upperBone, lowerBone, upperCal, lowerCal, targetPos,
 
     if (robot.generatingActive) robot.lookTargetPos.lerp(robot.generatingPos, dt * 5.0); else resolveLookTarget();
     const ldx = robot.lookTargetPos.x - robot.worldPos.x, ldy = robot.lookTargetPos.y - (1.62 - robot.curHipCrouch), ldz = robot.lookTargetPos.z - robot.worldPos.z;
-    let tgtYaw = THREE.MathUtils.clamp(normalizeAngle(Math.atan2(ldx, ldz) - robot.bodyYaw) + facialState.gazeOffsetYaw, -0.30, 0.30);
+    let tgtYaw = THREE.MathUtils.clamp(normalizeAngle(Math.atan2(ldx, ldz) - robot.bodyYaw) + facialState.gazeOffsetYaw, -0.78, 0.78);
     if (Math.abs(turnDelta) > 0.20 && !robot.lookUserForced) tgtYaw = THREE.MathUtils.clamp(tgtYaw + turnDelta * 0.25, -0.78, 0.78);
     let tgtPitch = THREE.MathUtils.clamp(-Math.atan2(ldy, Math.max(0.25, Math.hypot(ldx, ldz))) + facialState.gazeOffsetPitch, -0.50, 0.55);
     let tgtRoll = (isSpeakingNow && speechState.intent === 'question') ? 0.14 : (embodiedSelf.affect.thinking > 0.35 ? -0.10 : (embodiedSelf.affect.curiosity > 0.65 && robot.mode === 'idle' ? 0.10 : 0));
@@ -3795,11 +3768,11 @@ function turnTo(target, relative) {
   // 7. SPEECH INTENT + MUST-FACE-USER RULE + DEDUPED TTS + PERCEPTION
   // ====================================================================
   const speechState = { intent: 'neutral', semanticGesture: 'none', emotionalTone: 'neutral', magnitude: null, until: 0, startedAt: 0, lastNotifiedNorm: '', lastNotifiedMs: 0, lastSpokenNorm: '', lastSpokenMs: 0 };
+  let speechPlaybackHandle = null;
 
   function ensureFacingUserForSpeech() {
-    if (!robot.ready || robot.mountTask || robot.hangTask || robot.walkTarget.active || isActionBusy() || !APP.headPos) return;
-    const angToUser = normalizeAngle(Math.atan2(APP.headPos.x - robot.worldPos.x, APP.headPos.z - robot.worldPos.z) - robot.bodyYaw);
-    if (Math.abs(angToUser) > 0.44) turnInPlace(Math.atan2(APP.headPos.x - robot.worldPos.x, APP.headPos.z - robot.worldPos.z));
+    if (!robot.ready || !APP.headPos) return;
+    // Speech uses eye/head tracking only. Do not pivot the whole body just to talk.
     if (!robot.lookUserForced) setLookTarget('teacher', false);
   }
 
@@ -3862,15 +3835,26 @@ function turnTo(target, relative) {
     }
   }
 
+  function cancelLocalSpeech() {
+    try { window.speechSynthesis?.cancel?.(); } catch (_) {}
+    const handle = speechPlaybackHandle; speechPlaybackHandle = null;
+    try { handle?.stop?.(); } catch (_) {}
+    try { handle?.cancel?.(); } catch (_) {}
+    speechState.until = 0;
+  }
+
   function speakWithExpression(text) {
     const clean = String(text || '').trim(); if (!clean) return;
     const now = performance.now(), norm = clean.toLowerCase().replace(/[^a-z0-9\u0600-\u06FF]+/g, ' ').trim();
     if (norm && norm === speechState.lastSpokenNorm && now - speechState.lastSpokenMs < 4500) return;
+    cancelLocalSpeech();
     speechState.lastSpokenNorm = norm; speechState.lastSpokenMs = now;
     notifySpeech(clean);
     if (liveConnected && APP.botSpeaking) return;
-    try { window.speechSynthesis?.cancel?.(); } catch (_) {}
-    if (typeof APP.speakTTS === 'function') { try { APP.speakTTS(clean, { pitch: personality.ttsPitch, rate: personality.ttsRate }); } catch (_) { APP.speakTTS(clean); } }
+    if (typeof APP.speakTTS === 'function') {
+      try { speechPlaybackHandle = APP.speakTTS(clean, { pitch: personality.ttsPitch, rate: personality.ttsRate }) || null; }
+      catch (_) { try { speechPlaybackHandle = APP.speakTTS(clean) || null; } catch (err) { console.warn('Robot speech failed', err); } }
+    }
   }
 
   function buildWorldPerceptionSnapshot() {
@@ -4172,9 +4156,10 @@ function turnTo(target, relative) {
     if (!navigator.mediaDevices?.getUserMedia) return;
     const ctx = ensureUnlockedAudioContext(); stopMicStreamingForLive();
     micStream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 } });
-    startBargeInDetector(micStream);
     const source = ctx.createMediaStreamSource(micStream), muteGain = ctx.createGain(); muteGain.gain.value = 0; muteGain.connect(ctx.destination);
-    const shouldGateMic = () => (!liveWS || liveWS.readyState !== 1 || APP.botSpeaking || (performance.now() - lastPlayEndedAt < 480));
+    // Keep the microphone open during playback so the live model can hear a
+    // barge-in. The browser echo-cancellation stream suppresses speaker bleed.
+    const shouldGateMic = () => (!liveWS || liveWS.readyState !== 1);
     let usedWorklet = false;
     if (ctx.audioWorklet && typeof Blob !== 'undefined') {
       try {
@@ -4270,6 +4255,8 @@ function turnTo(target, relative) {
     if (!liveConnected || !liveWS || liveWS.readyState !== 1 || livePureAIMode !== wantPure || liveScopeCache !== wantScope) { const res = await connectLive(!!APP.micActive); if (!res.ok) throw new Error(res.error); }
     const b64 = APP.captureVisionFrame(true), parts = [{ text: String(text || '') }];
     if (b64) parts.push({ inlineData: { mimeType: 'image/jpeg', data: b64 } });
+    // Cut queued audio immediately when the user starts a new turn.
+    stopLiveAudioPlayback();
     liveWS.send(JSON.stringify({ clientContent: { turns: [{ role: 'user', parts }], turnComplete: true } }));
   }
 
@@ -4277,13 +4264,16 @@ function turnTo(target, relative) {
   // 10. EPISODIC TURN HANDLER & FAST LOCAL SHORTCUTS
   // ====================================================================
   const chatHistory = [];
-  let handleTurnLock = false, lastHandledNorm = '', lastHandledAt = 0;
+  let handleTurnLock = false, activeTurnId = 0, lastHandledNorm = '', lastHandledAt = 0;
 
   async function handleCommand(userText, opts = {}) {
     const clean = String(userText || '').trim(), low = clean.toLowerCase(), nowMs = Date.now();
     if (!clean) return { ok: false };
-    if (handleTurnLock) return { ok: false, error: 'Processing previous command.' };
     if (low === lastHandledNorm && nowMs - lastHandledAt < 2800) return { ok: true, deduped: true };
+    // A new user turn cuts speech instantly and invalidates any older reply.
+    cancelLocalSpeech();
+    if (liveConnected) stopLiveAudioPlayback();
+    const turnId = ++activeTurnId;
     lastHandledNorm = low; lastHandledAt = nowMs;
     const pureAI = opts.ignoreInstructions !== undefined ? !!opts.ignoreInstructions : (APP.instWeight <= 0);
 
@@ -4318,14 +4308,16 @@ function turnTo(target, relative) {
       const res = await APP.ai.chat({
         ignoreInstructions: pureAI, instWeight: opts.instWeight,
         systemPrompt: buildSystemPrompt(pureAI, opts.instWeight, false),
-        messages: chatHistory, tools: getActiveBotTools(pureAI, false), imageB64: visionB64, onToolCall: executeToolCall, maxSteps: 6
+        messages: chatHistory.map((message) => ({ ...message })), tools: getActiveBotTools(pureAI, false), imageB64: visionB64,
+        onToolCall: (...args) => turnId === activeTurnId ? executeToolCall(...args) : { ok: false, cancelled: true }, maxSteps: 4
       });
+      if (turnId !== activeTurnId) return { ok: false, cancelled: true };
       if (!res.ok) { APP.ui?.setStatus?.('AI Error', 'err'); APP.ui?.toast?.(res.error, 6000); return res; }
       const toolSummary = (res.toolTrace || []).map((t) => `[${t.name}: ${JSON.stringify(t.result)}]`).join(' '), replyText = res.text || (toolSummary ? 'Done!' : 'Ready.');
       chatHistory.push({ role: 'assistant', content: toolSummary ? `${replyText}\n(Executed: ${toolSummary})` : replyText });
       APP.ui?.setStatus?.('Ready', 'ok'); APP.ui?.toast?.(`${personality.name}: ` + replyText); speakWithExpression(replyText); return res;
     } finally {
-      handleTurnLock = false; stopMagicGenerationPose();
+      if (turnId === activeTurnId) { handleTurnLock = false; stopMagicGenerationPose(); }
     }
   }
 
@@ -4345,7 +4337,7 @@ function turnTo(target, relative) {
   function setEnabled(val) {
     botEnabled = !!val;
     if (APP.robotModel) APP.robotModel.visible = botEnabled;
-    if (!botEnabled) { handlesGroup.visible = false; magicGroup.visible = false; disconnectLive(); }
+    if (!botEnabled) { handlesGroup.visible = false; magicGroup.visible = false; cancelLocalSpeech(); disconnectLive(); }
     APP.emit?.('bot:state_changed', botEnabled); APP.toolbar?.syncState?.(); return botEnabled;
   }
 
@@ -4370,7 +4362,7 @@ function turnTo(target, relative) {
     window.removeEventListener('pointermove', onDeskHandleMove, true);
     window.removeEventListener('pointerup', onDeskHandleUp, true);
     topBarRobotBtn?.remove(); document.getElementById('modal-robot-picker')?.remove();
-    disconnectLive();
+    cancelLocalSpeech(); disconnectLive();
     if (handlesGroup.parent) handlesGroup.parent.remove(handlesGroup);
     if (magicGroup.parent) magicGroup.parent.remove(magicGroup);
     visionRT.dispose();
