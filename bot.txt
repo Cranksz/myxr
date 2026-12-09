@@ -789,6 +789,8 @@
   const visionCanvas = document.createElement('canvas'); visionCanvas.width = VIS_W; visionCanvas.height = VIS_H;
   const visionCtx = visionCanvas.getContext('2d');
   const visionImgData = visionCtx.createImageData(VIS_W, VIS_H);
+  const GAMMA_LUT = new Uint8Array(256);
+  for (let i = 0; i < 256; i++) GAMMA_LUT[i] = Math.round(255 * Math.pow(i / 255, 1 / 2.2));
   const visionFallbackBg = new THREE.Color(0x141d2e);
   const _visClearColor = new THREE.Color();
   let lastVisionCaptureMs = 0;
@@ -846,9 +848,9 @@
     for (let y = 0; y < VIS_H; y++) {
       const s = (VIS_H - 1 - y) * VIS_W * 4, d = y * VIS_W * 4;
       for (let x = 0; x < VIS_W * 4; x += 4) {
-        dst[d + x] = visionPixels[s + x];
-        dst[d + x + 1] = visionPixels[s + x + 1];
-        dst[d + x + 2] = visionPixels[s + x + 2];
+        dst[d + x] = GAMMA_LUT[visionPixels[s + x]];
+        dst[d + x + 1] = GAMMA_LUT[visionPixels[s + x + 1]];
+        dst[d + x + 2] = GAMMA_LUT[visionPixels[s + x + 2]];
         dst[d + x + 3] = 255;
       }
     }
@@ -2316,7 +2318,7 @@
       for (let j = 0; j < list.length; j++) {
         const item = list[j], maxA = item.maxAng || 1.40, startA = startMatrix ? Math.max(0.02, Math.min(maxA, startMatrix[f][j] || 0.02)) : 0.04;
         let bestAng = parentHit ? Math.min(maxA, 0.36) : Math.min(maxA * 0.82, startA + 0.75);
-        for (let a = 0.02; a <= maxA; a += 0.05) { _ikQ1.setFromAxisAngle(item.curlAxis, a * item.curlSign); item.bone.quaternion.copy(item.restQuat).multiply(_ikQ1); item.bone.updateMatrixWorld(true); item.bone.getWorldPosition(_fPA); item.child.getWorldPosition(_fPB); _fSegDir.subVectors(_fPB, _fPA); const sLen = Math.max(0.012, _fSegDir.length()); _fSegDir.divideScalar(sLen); if (APP.bvh.testSegmentAgainstEntities(_fPA, _fSegDir, sLen, 0.0085, [targetEnt], _robHit, null, null)) { bestAng = Math.max(0.04, a - 0.01); parentHit = true; break; } }
+        for (let a = 0.02; a <= maxA; a += 0.05) { _ikQ1.setFromAxisAngle(item.curlAxis, a * item.curlSign); item.bone.quaternion.copy(item.restQuat).multiply(_ikQ1); item.bone.updateMatrixWorld(true); item.bone.getWorldPosition(_fPA); item.child.getWorldPosition(_fPB); _fSegDir.subVectors(_fPB, _fPA); const sLen = Math.max(0.012, _fSegDir.length()); _fSegDir.divideScalar(sLen); if (APP.bvh.testSegmentAgainstEntities(_fPA, _fSegDir, sLen, 0.012, [targetEnt], _robHit, null, null)) { bestAng = Math.max(0.04, a - 0.01); parentHit = true; break; } }
         _ikQ1.setFromAxisAngle(item.curlAxis, bestAng * item.curlSign); item.bone.quaternion.copy(item.restQuat).multiply(_ikQ1); item.bone.updateMatrixWorld(true); out[f][j] = bestAng;
       }
     }
@@ -2656,7 +2658,7 @@
         if (applyMomentum && slot.history.length >= 2) { const first = slot.history[0], last = slot.history[slot.history.length - 1], dtSpan = Math.max(0.02, (last.t - first.t) * 0.001); obj.physics.vel.copy(last.p).sub(first.p).divideScalar(dtSpan); if (obj.physics.vel.length() > 8.5) obj.physics.vel.setLength(8.5); }
         else { obj.physics.vel.set(0, 0, 0); obj.physics.angVel?.set?.(0, 0, 0); }
       }
-      obj._robReleaseMs = nowMs; parseFingerShapeToTargets('relaxed', side); slot.obj = null; slot._sObj = null;
+      obj._robReleaseMs = nowMs; parseFingerShapeToTargets('relaxed', side); slot.obj = null; slot._sObj = null; slot.gripActive = false;
       if (robot.held[otherSide].sharedObj === obj) { robot.held[otherSide].sharedObj = null; parseFingerShapeToTargets('relaxed', otherSide); }
     }
     if (slot.sharedObj) { slot.sharedObj = null; parseFingerShapeToTargets('relaxed', side); }
@@ -2679,8 +2681,13 @@
     if (objWorldPos) { worldToRobotLocal(objWorldPos.x, objWorldPos.y, objWorldPos.z, _v1); return _v1.x >= 0 ? 'left' : 'right'; }
     return 'right';
   }
+  function objRadiusFromBounds(targetObj) {
+    const bd = APP.bvh?.getEntityBoundsWorld?.(targetObj);
+    if (bd && bd.size) return THREE.MathUtils.clamp(Math.max(bd.size[0], bd.size[1], bd.size[2]) * 0.5, 0.02, 0.09);
+    return THREE.MathUtils.clamp((targetObj.halfExtent || 0.04) * 0.85, 0.022, 0.062);
+  }
   function computeSeatedPalmLocalPos(side, targetObj, handBone, outLocal) {
-    const pFwd = robot.handGeom[side].palmFwd * 0.78, objR = Math.min(0.062, Math.max(0.022, (targetObj.halfExtent || 0.04) * 0.85)), cal = robot.handCal?.[side];
+    const pFwd = robot.handGeom[side].palmFwd * 0.78, objR = objRadiusFromBounds(targetObj), cal = robot.handCal?.[side];
     if (cal) return outLocal.copy(cal.fwdLocal).multiplyScalar(pFwd).addScaledVector(cal.palmLocal, objR + 0.012);
     return outLocal.set(0, 0, 0);
   }
@@ -2696,7 +2703,7 @@
       targetObj.physics.enabled = false; targetObj.physics.vel.set(0, 0, 0); targetObj.physics.angVel?.set?.(0, 0, 0);
       slot.obj = targetObj; slot.fingerAngles = wrapMatrix || fitPerPhalanxToBVH(side, targetObj, robot.curFingerAngles[side]);
       for (let f = 0; f < 5; f++) for (let j = 0; j < 3; j++) { robot.targetFingerAngles[side][f][j] = slot.fingerAngles[f][j]; robot.curFingerAngles[side][f][j] = slot.fingerAngles[f][j]; }
-      if (handBone) { handBone.updateMatrixWorld(true); handBone.getWorldQuaternion(_q1).invert(); handBone.getWorldPosition(_v1); slot.relPos.copy(targetObj.mesh.position).sub(_v1).applyQuaternion(_q1); slot.relQuat.copy(_q1).multiply(targetObj.mesh.quaternion); computeSeatedPalmLocalPos(side, targetObj, handBone, slot.targetRelPos); if (slot.relPos.distanceTo(slot.targetRelPos) > 0.09) slot.relPos.lerp(slot.targetRelPos, 0.45); slot.seatTimer = 0; slot._sObj = targetObj; slot._sPos = (slot._sPos || new THREE.Vector3()).copy(targetObj.mesh.position); slot._sQuat = (slot._sQuat || new THREE.Quaternion()).copy(targetObj.mesh.quaternion); }
+      if (handBone) { handBone.updateMatrixWorld(true); handBone.getWorldQuaternion(_q1).invert(); handBone.getWorldPosition(_v1); slot.relPos.copy(targetObj.mesh.position).sub(_v1).applyQuaternion(_q1); slot.relQuat.copy(_q1).multiply(targetObj.mesh.quaternion); computeSeatedPalmLocalPos(side, targetObj, handBone, slot.targetRelPos); slot.relPos.copy(slot.targetRelPos); slot.seatTimer = 0; slot.gripActive = true; slot._sObj = targetObj; slot._sPos = (slot._sPos || new THREE.Vector3()).copy(targetObj.mesh.position); slot._sQuat = (slot._sQuat || new THREE.Quaternion()).copy(targetObj.mesh.quaternion); }
       if (twoHanded && !robot.held[otherSide].obj) { const os = otherSide === 'left' ? 1 : -1; robot.held[otherSide].sharedObj = targetObj; robot.held[otherSide].sharedOffsetL.set(os * 0.09, 0, 0); parseFingerShapeToTargets('grip', otherSide); }
       robot.tactile.lastObjectTouched = targetObj.name || targetObj.id; robot.tactile.lastTouchSide = side; robot.tactile.lastTouchMs = performance.now();
     }
@@ -3154,12 +3161,19 @@
         _tgtArmL.set(0.20, 1.28, 0.38); _tgtArmR.set(-0.20, 1.28, 0.38); parseFingerShapeToTargets('open', 'left'); parseFingerShapeToTargets('open', 'right'); return;
       }
     }
-    if (!robot.lookUserForced && nowMs - robot.initiative.glanceTimer > 3800) {
+    if (!robot.lookUserForced && nowMs - robot.initiative.glanceTimer > (3000 + Math.random() * 3200)) {
       robot.initiative.glanceTimer = nowMs;
       const heldId = robot.held.left.obj?.id || robot.held.right.obj?.id;
-      if (heldId && Math.random() < 0.35) robot.lookTargetName = heldId;
-      else if (Math.random() < 0.30 && rigids.length) { const pick = rigids[Math.floor(Math.random() * rigids.length)]; if (pick) robot.lookTargetName = pick.id; }
-      else robot.lookTargetName = 'teacher';
+      const newest = (APP.lastEntityId && nowMs - embodiedSelf.intention.lastEnvironmentChangeMs < 20000) ? APP.lastEntityId : null;
+      const userTalking = nowMs - initiation.lastUserSpeechMs < 3000;
+      const cands = [{ id: 'teacher', w: 0.55 + 0.45 * embodiedSelf.affect.listening + (userTalking ? 0.8 : 0) }];
+      if (heldId) cands.push({ id: heldId, w: embodiedSelf.social.userBusy ? 0.9 : 0.45 });
+      if (newest) cands.push({ id: newest, w: 0.7 });
+      for (const r of rigids.slice(0, 4)) if (r.id !== heldId && r.id !== newest) cands.push({ id: r.id, w: 0.18 });
+      let pick = Math.random() * cands.reduce((s, c) => s + c.w, 0), chosen = 'teacher';
+      for (const c of cands) { pick -= c.w; if (pick <= 0) { chosen = c.id; break; } }
+      robot.lookTargetName = chosen;
+      embodiedSelf.affect.attention = embodiedClamp01(0.45 + 0.55 * embodiedSelf.affect.listening);
     }
   }
 
@@ -3467,7 +3481,9 @@
     const hipY = (robot.hangTask || robot.mountTask || isFloorBodyPose) ? Math.max(0.11, robot.hipsRestWorldY - robot.curHipCrouch) : Math.min(robot.hipsRestWorldY - robot.curHipCrouch, Math.min(robot.feet.left.cur.y, robot.feet.right.cur.y) + maxLegReach);
 
     if (b.hips && b.hips.parent) {
-      b.hips.parent.updateMatrixWorld(true); robotLocalToWorld(robot.curHipLateral, hipY, robot.curHipFore, _tmpWorld);
+      const idleSway = (robot.mode === 'idle' && !robot.walkTarget.active && !robot.mountTask && !robot.hangTask)
+        ? Math.sin(elapsedSec * 0.31) * 0.012 + Math.sin(elapsedSec * 0.173 + 1.7) * 0.006 : 0;
+      b.hips.parent.updateMatrixWorld(true); robotLocalToWorld(robot.curHipLateral + idleSway, hipY, robot.curHipFore, _tmpWorld);
       if (!robot.hangTask && !robot.mountTask) {
         pushPointHorizOutsideObstacles(_tmpWorld, 0.18);
         if (!isFloorBodyPose) { const fmx = (robot.feet.left.cur.x + robot.feet.right.cur.x) * 0.5, fmz = (robot.feet.left.cur.z + robot.feet.right.cur.z) * 0.5, dxF = _tmpWorld.x - fmx, dzF = _tmpWorld.z - fmz, horizF = Math.hypot(dxF, dzF); if (horizF > 0.34) { _tmpWorld.x = fmx + (dxF / horizF) * 0.34; _tmpWorld.z = fmz + (dzF / horizF) * 0.34; } }
@@ -3484,7 +3500,8 @@
     aimChainBone('spine', baseP + robot.curTorsoLean.x * 0.52, robot.curTorsoLean.y * 0.32, robot.curTorsoLean.z * 0.40);
     aimChainBone('spine1', baseP + robot.curTorsoLean.x * 0.80 + breath * 0.6, robot.curTorsoLean.y * 0.65, robot.curTorsoLean.z * 0.72);
     aimChainBone('spine2', spine2Pitch, spine2Yaw, spine2Roll);
-    const speakNod = isSpeakingNow ? Math.sin(elapsedSec * 11) * (0.02 + speechAmp * 0.06) : 0;
+    const listenNod = (!isSpeakingNow && nowMs - initiation.lastUserSpeechMs < 2500) ? Math.sin(elapsedSec * 3.2) * 0.025 : 0;
+    const speakNod = isSpeakingNow ? Math.sin(elapsedSec * 11) * (0.02 + speechAmp * 0.06) : listenNod;
     const clampedHeadPitch = THREE.MathUtils.clamp((baseP * 0.65) + robot.curPitch + speakNod, spine2Pitch - 0.85, spine2Pitch + 0.85), clampedHeadYaw = THREE.MathUtils.clamp(robot.curYaw, spine2Yaw - 0.92, spine2Yaw + 0.92), clampedHeadRoll = THREE.MathUtils.clamp(robot.curRoll, spine2Roll - 0.45, spine2Roll + 0.45);
     aimChainBone('neck', THREE.MathUtils.lerp(spine2Pitch, clampedHeadPitch, 0.45), THREE.MathUtils.lerp(spine2Yaw, clampedHeadYaw, 0.45), THREE.MathUtils.lerp(spine2Roll, clampedHeadRoll, 0.45));
     aimChainBone('head', clampedHeadPitch, clampedHeadYaw, clampedHeadRoll);
@@ -4003,6 +4020,7 @@
       '- SPATIAL SAFETY: Route around reported walls, tables and objects; keep a comfortable ~0.8m social distance unless invited closer. Do not approach, touch, grasp, throw, or move a user/object without clear intent or consent. If tracking is lost, pause safely. Never imply physical contact with the real user: interactions are virtual and depend on available XR tracking.',
       '- NATURAL LOCOMOTION & CONTACT: Use `walk_to` for grounded travel, `turn_to` for facing, and `set_posture` for supported postures. Use `interact_physics` only for reachable grabbable entities. Verify reach and object state first; use controlled speed, support the object, and confirm release/placement afterward. Do not claim full articulated rigid-body simulation, real-world colliders, finger contact, or haptic feedback unless the current runtime explicitly reports it.',
       '- SEMANTIC BODY LANGUAGE: Let the meaning and emotional tone of your actual words drive coordinated gaze, head, torso, hands and posture. Use a size gesture for size, indicate a verified location for spatial references, and use restrained open gestures while explaining. Match excitement, uncertainty, listening and surprise with proportionate movement; keep gestures varied, brief, asymmetric and comfortable. Never select a random gesture that contradicts what you are saying.',
+      '- INTERNAL OBSERVATIONS: Messages starting with "[Internal observation" are sensed by you, not said by the user. Speak only if it is worth saying now; otherwise say nothing.',
       '- CONVERSATION & INITIATIVE: Listen for user activity and tracked cues (`user.left_hand`, `user.right_hand`, `user.looking_at`, `user.current_activity`, recent actions). Acknowledge a clear wave/beckon/point or newly created object when relevant; look toward the actual pointed target when known. Offer an occasional concise observation or question only when a new event is salient and the user appears available. Never repeatedly interrupt, fabricate curiosity, or run up to the user uninvited; silence is a valid response.',
       '- ACTION VOCABULARY: Use only registered tools that are available in this session: `walk_to`, `turn_to`, `set_posture`, `improvise_motion`, `interact_physics`, `perform_sequence`, `point_at`, `look_at`, `mount_on`, `copy_teacher`, `perceive_world`, and the relevant creation tools. A custom `.glb` can be changed via `change_robot_model` or the picker; a model is visual geometry, not proof of human biomechanics.',
       '- MEMORY & ADAPTATION: Use relevant supplied memory; when taught or corrected, call `train_and_remember` or `record_user_feedback`. Remember preferences only through the supported memory system, honor corrections, and do not claim persistent memory if it was not saved.'
@@ -4083,6 +4101,7 @@
     APP.micLevel = 0;
   }
 
+  let liveTurnText = '';
   async function connectLive(enableMicStream) {
     ensureUnlockedAudioContext(); await loadPersonalityFile();
     if (!APP.ai) return { ok: false, error: 'APP.ai unavailable.' };
@@ -4111,13 +4130,20 @@
           if (!settled) { settled = true; resolve({ ok: true }); } return;
         }
         if (msg.serverContent) {
-          if (msg.serverContent.interrupted) stopLiveAudioPlayback();
-          const turn = msg.serverContent.modelTurn;
-          if (turn?.parts) for (const part of turn.parts) {
+          const sc = msg.serverContent;
+          if (sc.inputTranscription?.text) initiation.lastUserSpeechMs = performance.now();
+          if (sc.interrupted) { stopLiveAudioPlayback(); liveTurnText = ''; }
+          const parts = sc.modelTurn?.parts || [];
+          for (const part of parts) {
             if (part.inlineData?.data && (!part.inlineData.mimeType || part.inlineData.mimeType.includes('pcm') || part.inlineData.mimeType.startsWith('audio/'))) playPCM24kBase64(part.inlineData.data);
-            if (part.text) { notifySpeech(part.text); APP.ui?.toast?.(`${personality.name}: ` + part.text.slice(0, 140)); }
           }
-          if (msg.serverContent.outputTranscription?.text) { notifySpeech(msg.serverContent.outputTranscription.text); APP.ui?.toast?.(`${personality.name}: ` + msg.serverContent.outputTranscription.text.slice(0, 140)); }
+          // One text source per turn: transcription when present, otherwise model text.
+          const fragment = sc.outputTranscription?.text || parts.map((p) => p.text || '').join('');
+          if (fragment) { liveTurnText += fragment; notifySpeech(liveTurnText); }
+          if (sc.turnComplete && liveTurnText) {
+            APP.ui?.toast?.(`${personality.name}: ` + liveTurnText.slice(0, 280));
+            liveTurnText = '';
+          }
         }
         if (msg.toolCall?.functionCalls) {
           const responses = [];
@@ -4218,10 +4244,53 @@
     APP.emit?.('bot:state_changed', botEnabled); APP.toolbar?.syncState?.(); return botEnabled;
   }
 
+  const _slipV = new THREE.Vector3();
+  const initiation = { lastMs: 0, lastUserSpeechMs: 0, lastEnvSeenMs: 0, gapMs: 75000 };
+  // Autonomous initiative: speaks only when something new is worth noticing, the user is
+  // available, the interruption budget allows it, and back-off rules permit. Otherwise silent.
+  function maybeInitiate(nowMs) {
+    if (!botEnabled || !robot.ready || !liveConnected || !liveWS || liveWS.readyState !== 1) return;
+    if (!initiation.lastMs) { initiation.lastMs = nowMs; return; }
+    if (APP.botSpeaking || nowMs < speechState.until || robot.mountTask || robot.hangTask) return;
+    if (embodiedSelf.social.userBusy || embodiedSelf.social.interruptionBudget < 0.45) return;
+    const env = embodiedSelf.intention.lastEnvironmentChangeMs;
+    const newEnv = env > initiation.lastEnvSeenMs && nowMs - env < 30000;
+    const answered = initiation.lastUserSpeechMs > initiation.lastMs;
+    if (answered) initiation.gapMs = 75000;
+    const idleLong = nowMs - Math.max(initiation.lastMs, initiation.lastUserSpeechMs) > initiation.gapMs;
+    if (!newEnv && !idleLong) return;
+    if (!newEnv && !embodiedSelf.social.userAvailable) return;
+    if (nowMs - initiation.lastMs < (newEnv ? 20000 : initiation.gapMs)) return;
+    if (!answered) initiation.gapMs = Math.min(600000, initiation.gapMs * 2);   // back off if ignored
+    initiation.lastMs = nowMs;
+    if (newEnv) initiation.lastEnvSeenMs = env;
+    const note = newEnv
+      ? `A new object appeared in the scene${APP.lastEntityId ? ' (id: ' + APP.lastEntityId + ')' : ''}.`
+      : 'The user has been quiet for a while and seems available.';
+    liveWS.send(JSON.stringify({ clientContent: { turns: [{ role: 'user', parts: [{ text: `[Internal observation, not spoken by the user] ${note} Speak only if it is genuinely worth saying now, briefly and naturally; otherwise say nothing.` }] }], turnComplete: true } }));
+  }
+
   const unsubUpdate = APP.onUpdate((dt) => {
     const safeDt = Math.min(0.04, dt || 0.016), nowMs = performance.now();
+    for (const side of ['left', 'right']) {
+      const s = robot.held[side];
+      if (s.obj && !s.obj.isHeld) releaseSide(side, false);
+      if (s.obj && s.obj.mesh) {
+        const hb = side === 'left' ? robot.bones.lefthand : robot.bones.righthand;
+        if (hb) {
+          hb.getWorldPosition(_slipV);
+          s._slipT = _slipV.distanceTo(s.obj.mesh.position) > 0.42 ? (s._slipT || 0) + safeDt : 0;
+          if (s._slipT > 0.5) { s._slipT = 0; robot.tactile.lastFailNote = 'Object slipped out of hand.'; releaseSide(side, false); continue; }
+        }
+      }
+      if (s.gripActive && !s.obj && !s.sharedObj && s.ropeIdx === -1 && !s.cloth) {
+        s.gripActive = false;
+        parseFingerShapeToTargets('relaxed', side);
+      }
+    }
     if (!APP.handPhysicsActive) stepEntityRotations(safeDt);
     observeUserHandsAndActivity(safeDt, nowMs);
+    maybeInitiate(nowMs);
     updateIKFrame(safeDt, nowMs);
     for (let i = 0; i < fbxState.spawned.length; i++) if (fbxState.spawned[i].mixer) fbxState.spawned[i].mixer.update(safeDt);
   });
