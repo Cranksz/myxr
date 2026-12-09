@@ -1,12 +1,10 @@
-
-
 # ======================================================================
 # bot.txt — Embodied Mixed Reality Being (Core Hub, BVH & Lifecycle)
 # ======================================================================
 
 @ability: robot_companion_sphere
 @autorun
-@desc: Core hub for Embodied Mixed Reality character (shared continuous state, somatic self-model, BVH geometry & grasp-surface analyzer, adaptive learner store, model loader, unified frame loop, and public APIs).
+@desc: Core hub for Embodied Mixed Reality character (shared state, somatic self-model, BVH geometry analyzer, model loader, unified frame loop, and public APIs).
 @match: robot | xbot | change robot | choose robot | load robot | walk | turn around | turn left | turn right | come here | come close | follow | stop following | handshake | shake hands | lean | sit | crouch | kneel | lay down | stand up | point | show me | wave | dance | grab | pick up | take | put down | hand me | give me | toss | throw | kick | release | drop | relax | reset robot | ik handles | copy me | hang | mount | rotate | wheel | swap | inspect | الروبوت | امش | تعال | اتبعني | صافحني | استدر | اجلس | استلق | أشر | لوح | امسك | خذ | اعطني | اترك | اركل | غير الروبوت
 @code:
 (function () {
@@ -22,26 +20,24 @@
   const DEFAULT_XBOT_URL = 'https://cdn.jsdelivr.net/gh/mrdoob/three.js@master/examples/models/gltf/Xbot.glb';
   const CLIPS_LS_KEY = 'wxrmr_humanoid_clips_v1';
   const ROBOT_URL_LS_KEY = 'wxrmr_robot_model_url_v1';
-  const LEARNER_LS_KEY = 'wxrmr_embodied_learner_v1';
 
   function getEntRoot(ent) {
     return ent?.group || ent?.mesh || null;
   }
 
   // ====================================================================
-  // 0. PERSONALITY, SOMATIC SELF-MODEL, SOCIAL, LEARNER & SPATIAL MEMORY
+  // 0. PERSONALITY, SOMATIC SELF-MODEL, SPATIAL MEMORY & FAST VISION
   // ====================================================================
   const personality = { raw: '', name: 'Atlas', liveVoice: 'Puck', ttsPitch: 1.0, ttsRate: 1.06 };
 
   const embodiedSelf = {
-    version: 'embodied-being-v7.0.0',
+    version: 'embodied-being-v6.0.0',
     initialized: false,
     lastUpdateMs: 0,
     body: {
       centerOfMass: new THREE.Vector3(), supportCenter: new THREE.Vector3(), balanceOffset: new THREE.Vector3(),
       leftFootContact: false, rightFootContact: false, grounded: false, stable: true, balanceRisk: 0,
-      supportMarginM: 0.16, occupiedRadius: 0.30, estimatedHeight: 1.70, movementEnergy: 0,
-      carriedMassKg: 0, carriedTorqueNm: 0, hasFacialMorphs: false, posture: 'standing'
+      occupiedRadius: 0.30, estimatedHeight: 1.70, movementEnergy: 0, carriedMassKg: 0, hasFacialMorphs: false, posture: 'standing'
     },
     proprioception: {
       head: new THREE.Vector3(), chest: new THREE.Vector3(), hips: new THREE.Vector3(),
@@ -67,134 +63,53 @@
       comfortableStepM: 0.34, maximumStepM: 0.62,
       normalUserDistanceM: 1.40, invitedUserDistanceM: 1.08, handPrecisionM: 0.015
     },
-    affect: {
-      valence: 0.18, arousal: 0.20, certainty: 0.78, attention: 0.76, warmth: 0.68,
-      surprise: 0, thinking: 0, curiosity: 0.36, listening: 0.68, playfulness: 0.32, caution: 0.22
-    },
-    intention: {
-      current: 'quiet_presence', previous: '', sinceMs: 0, confidence: 0.75, urgency: 0.10,
-      lastAutonomousActionMs: 0, lastEnvironmentChangeMs: 0, lastObservedEntityId: null,
-      silenceUntilMs: 0, strategy: 'observe', targetId: null
-    },
-    social: {
-      distanceToUserM: Infinity, userAvailable: true, userBusy: false,
-      personalSpacePressure: 0, interruptionBudget: 0.55, followingUser: false,
-      userSideDwellMs: 0, lastBodyTurnMs: 0
-    },
+    affect: { valence: 0.16, arousal: 0.20, certainty: 0.76, attention: 0.75, warmth: 0.68, surprise: 0, thinking: 0, curiosity: 0.35, listening: 0.65 },
+    intention: { current: 'quiet_presence', previous: '', sinceMs: 0, confidence: 0.75, urgency: 0.10, lastAutonomousActionMs: 0, lastEnvironmentChangeMs: 0, lastObservedEntityId: null, silenceUntilMs: 0 },
+    social: { distanceToUserM: Infinity, userAvailable: true, userBusy: false, personalSpacePressure: 0, interruptionBudget: 0.55, followingUser: false, userSideDwellMs: 0, lastBodyTurnMs: 0 },
     contacts: { lastBodyContact: null, lastObjectContact: null, recent: [] }
-  };
-
-  // Continuous rich perception of user kinematics, social signals & demonstrations
-  const userSocial = {
-    headPos: new THREE.Vector3(0, 1.55, 0.2),
-    prevHeadPos: new THREE.Vector3(0, 1.55, 0.2),
-    headVel: new THREE.Vector3(),
-    approachSpeed: 0,
-    facingRobotScore: 0,
-    isApproaching: false,
-    isMovingAway: false,
-    handsDist: 0.6,
-    prevHandsDist: 0.6,
-    handsClosingSpeed: 0,
-    clapState: {
-      lastClapMs: 0, count: 0, windowStartMs: 0, rhythmic: false,
-      lastInterpretedMs: 0, contextTag: null, peakApproachVel: 0, wasApart: true
-    },
-    offering: {
-      active: false, entity: null, handSide: null, pos: new THREE.Vector3(),
-      towardRobotDot: 0, dwellMs: 0, confidence: 0
-    },
-    demonstration: {
-      active: false, entityId: null, entityShape: null, actions: [],
-      lastSampleMs: 0, lastActionType: null, startPos: new THREE.Vector3()
-    },
-    lastSignal: null,
-    lastSignalMs: 0
-  };
-
-  // Persistent adaptive learning engine (learns meanings, preferences & routines, not raw keyframe replay)
-  const learnerState = {
-    version: 1,
-    stats: {
-      handoversCompleted: 0, handoversAborted: 0, clapsObserved: 0,
-      positiveReinforcements: 0, correctionsReceived: 0, explorationsCompleted: 0
-    },
-    preferences: {
-      preferredUserDistanceM: 1.32,
-      preferredHandoverHeightM: 1.12,
-      preferredPace: 1.0, // <1 gentler/deliberate, >1 brisk/energetic
-      preferredSide: 'auto',
-      explorationAppetite: 0.55,
-      socialReciprocity: 0.72
-    },
-    strategyWeights: {
-      inspect_before_grab: 0.52,
-      touch_or_nudge: 0.44,
-      pick_and_examine: 0.56,
-      bring_to_user: 0.42,
-      place_neatly: 0.50,
-      mirror_social_energy: 0.62
-    },
-    // Learned contextual routines: [{ id, trigger, shape, category, steps: ['inspect','rotate','place_on_table'], confidence, hits, lastUsedMs }]
-    routines: [],
-    // Gesture-meaning associations: { clap_after_action: {...}, wave_greeting: {...}, point_inspect: {...} }
-    gestureMeanings: {
-      clap: { approvalWeight: 0.65, attentionWeight: 0.35, observations: 0 },
-      wave: { greetingWeight: 0.80, followWeight: 0.20, observations: 0 },
-      point: { lookWeight: 0.55, approachWeight: 0.45, observations: 0 },
-      offer_object: { acceptWeight: 0.75, inspectWeight: 0.25, observations: 0 }
-    },
-    recentOutcomeHistory: []
-  };
-
-  try {
-    const savedLearner = JSON.parse(localStorage.getItem(LEARNER_LS_KEY) || 'null');
-    if (savedLearner && typeof savedLearner === 'object') {
-      if (savedLearner.stats) Object.assign(learnerState.stats, savedLearner.stats);
-      if (savedLearner.preferences) Object.assign(learnerState.preferences, savedLearner.preferences);
-      if (savedLearner.strategyWeights) Object.assign(learnerState.strategyWeights, savedLearner.strategyWeights);
-      if (Array.isArray(savedLearner.routines)) learnerState.routines = savedLearner.routines.slice(-24);
-      if (savedLearner.gestureMeanings) {
-        for (const k of Object.keys(savedLearner.gestureMeanings)) {
-          if (learnerState.gestureMeanings[k]) Object.assign(learnerState.gestureMeanings[k], savedLearner.gestureMeanings[k]);
-        }
-      }
-    }
-  } catch (_) {}
-
-  function saveLearnerState() {
-    try {
-      localStorage.setItem(LEARNER_LS_KEY, JSON.stringify({
-        version: learnerState.version,
-        stats: learnerState.stats,
-        preferences: learnerState.preferences,
-        strategyWeights: learnerState.strategyWeights,
-        routines: learnerState.routines.slice(-24),
-        gestureMeanings: learnerState.gestureMeanings
-      }));
-    } catch (_) {}
-  }
-
-  // Unified continuous behavioral planner state (replaces canned exploration/initiative timers)
-  const plannerState = {
-    activePlan: null, // { id, kind, goal, targetId, targetObj, phase, phases, startedMs, phaseStartedMs, urgency, interruptible, context }
-    lastEvalMs: 0,
-    lastAutonomousOutcome: null,
-    cooldowns: new Map(),
-    attentionInterests: [] // [{ id, pos, salience, reason, expiresMs }]
   };
 
   const spatialMemory = {
     entities: new Map(), movedEvents: [], pointedSpots: [], inspectedEntities: new Map(),
     lastUserAckMs: 0, lastRearLookMs: 0, lastCuriousMs: 0, lastPointAckMs: 0,
-    lastObservedUserHeldId: null, lastObservedPointKey: ''
+    lastObservedUserHeldId: null, lastObservedPointKey: '', lastScanMs: 0
   };
-
+  // Small, outcome-based adaptation only: store aggregate success counts, never motion traces.
+  const INTERACTION_LEARNING_KEY = 'wxrmr_embodied_interaction_model_v1';
+  const interactionLearning = { version: 1, profiles: Object.create(null), samples: 0 };
+  try {
+    const saved = JSON.parse(localStorage.getItem(INTERACTION_LEARNING_KEY) || 'null');
+    if (saved?.version === 1 && saved.profiles && typeof saved.profiles === 'object') {
+      interactionLearning.profiles = saved.profiles;
+      interactionLearning.samples = Math.max(0, Number(saved.samples) || 0);
+    }
+  } catch (_) {}
+  function normalizeLearningShape(shape) { return String(shape || 'unknown').toLowerCase().replace(/[^a-z0-9_-]/g, '').slice(0, 24) || 'unknown'; }
+  function recordGraspOutcome(shape, side, success) {
+    if (side !== 'left' && side !== 'right') return false;
+    const key = normalizeLearningShape(shape), profile = interactionLearning.profiles[key] || (interactionLearning.profiles[key] = { left: { attempts: 0, successes: 0 }, right: { attempts: 0, successes: 0 } });
+    const stat = profile[side]; stat.attempts = Math.min(500, (Number(stat.attempts) || 0) + 1);
+    if (success) stat.successes = Math.min(stat.attempts, (Number(stat.successes) || 0) + 1);
+    interactionLearning.samples = Math.min(5000, interactionLearning.samples + 1);
+    const keys = Object.keys(interactionLearning.profiles);
+    if (keys.length > 24) delete interactionLearning.profiles[keys[0]];
+    try { localStorage.setItem(INTERACTION_LEARNING_KEY, JSON.stringify(interactionLearning)); } catch (_) {}
+    return true;
+  }
+  function getLearnedGraspHand(shape) {
+    const p = interactionLearning.profiles[normalizeLearningShape(shape)];
+    if (!p) return null;
+    const l = p.left || {}, r = p.right || {}, n = (Number(l.attempts) || 0) + (Number(r.attempts) || 0);
+    if (n < 4) return null;
+    const lr = ((Number(l.successes) || 0) + 1) / ((Number(l.attempts) || 0) + 2);
+    const rr = ((Number(r.successes) || 0) + 1) / ((Number(r.attempts) || 0) + 2);
+    return Math.abs(lr - rr) >= 0.16 ? (lr > rr ? 'left' : 'right') : null;
+  }
   const _embodiedTempA = new THREE.Vector3();
   const _embodiedTempB = new THREE.Vector3();
 
   function embodiedClamp01(v) { return THREE.MathUtils.clamp(Number(v) || 0, 0, 1); }
-  function embodiedSetIntention(name, confidence = 0.7, urgency = 0.2, extra = {}) {
+  function embodiedSetIntention(name, confidence = 0.7, urgency = 0.2) {
     const next = String(name || 'quiet_presence');
     if (embodiedSelf.intention.current !== next) {
       embodiedSelf.intention.previous = embodiedSelf.intention.current;
@@ -203,8 +118,6 @@
     }
     embodiedSelf.intention.confidence = embodiedClamp01(confidence);
     embodiedSelf.intention.urgency = embodiedClamp01(urgency);
-    if (extra.strategy !== undefined) embodiedSelf.intention.strategy = extra.strategy;
-    if (extra.targetId !== undefined) embodiedSelf.intention.targetId = extra.targetId;
     return { intention: embodiedSelf.intention.current, confidence: embodiedSelf.intention.confidence, urgency: embodiedSelf.intention.urgency };
   }
 
@@ -289,8 +202,8 @@
     const grabR = (robot.bodyGrabs?.left?.part?.startsWith('right') || robot.bodyGrabs?.right?.part?.startsWith('right'));
     embodiedSelf.limbStates.leftArm = grabL ? 'grabbed_by_user' : (robot.held?.left?.obj ? `holding_${robot.held.left.obj.id}` : (robot.held?.left?.sharedObj ? `holding_2h_${robot.held.left.sharedObj.id}` : (robot.handTasks?.left ? robot.handTasks.left.action : (robot.pointTask?.side === 'left' ? 'pointing' : 'idle'))));
     embodiedSelf.limbStates.rightArm = grabR ? 'grabbed_by_user' : (robot.held?.right?.obj ? `holding_${robot.held.right.obj.id}` : (robot.held?.right?.sharedObj ? `holding_2h_${robot.held.right.sharedObj.id}` : (robot.handTasks?.right ? robot.handTasks.right.action : (robot.pointTask?.side === 'right' ? 'pointing' : 'idle'))));
-    embodiedSelf.limbStates.leftLeg = (robot.bodyGrabs?.left?.part?.endsWith('_thigh') || robot.bodyGrabs?.left?.part?.endsWith('_shin') || robot.bodyGrabs?.left?.part?.endsWith('_foot') || robot.legGrabOverride?.left) ? 'grabbed_by_user' : (robot.feet?.left?.stepping ? 'stepping' : 'planted');
-    embodiedSelf.limbStates.rightLeg = (robot.bodyGrabs?.right?.part?.endsWith('_thigh') || robot.bodyGrabs?.right?.part?.endsWith('_shin') || robot.bodyGrabs?.right?.part?.endsWith('_foot') || robot.legGrabOverride?.right) ? 'grabbed_by_user' : (robot.feet?.right?.stepping ? 'stepping' : 'planted');
+    embodiedSelf.limbStates.leftLeg = (robot.bodyGrabs?.left?.part === 'left_leg' || robot.bodyGrabs?.right?.part === 'left_leg' || robot.legGrabOverride?.left) ? 'grabbed_by_user' : (robot.feet?.left?.stepping ? 'stepping' : 'planted');
+    embodiedSelf.limbStates.rightLeg = (robot.bodyGrabs?.left?.part === 'right_leg' || robot.bodyGrabs?.right?.part === 'right_leg' || robot.legGrabOverride?.right) ? 'grabbed_by_user' : (robot.feet?.right?.stepping ? 'stepping' : 'planted');
 
     b.estimatedHeight = Math.max(0.9, p.head.y - Math.min(p.leftFoot.y, p.rightFoot.y));
     const supTol = Math.max(0.08, Math.min(0.16, b.estimatedHeight * 0.075));
@@ -312,23 +225,12 @@
     const massL = robot.held?.left?.obj ? (robot.held.left.mass || 0.8) : 0;
     const massR = robot.held?.right?.obj ? (robot.held.right.mass || 0.8) : 0;
     b.carriedMassKg = Number((massL + massR).toFixed(2));
-    let torqueMag = 0;
-    if (massL > 0) {
-      _embodiedTempA.copy(p.leftHand).sub(b.centerOfMass);
-      torqueMag += massL * Math.hypot(_embodiedTempA.x, _embodiedTempA.z) * 9.81;
-      b.centerOfMass.addScaledVector(_embodiedTempA, THREE.MathUtils.clamp(0.08 + massL * 0.025, 0.08, 0.26));
-    }
-    if (massR > 0) {
-      _embodiedTempA.copy(p.rightHand).sub(b.centerOfMass);
-      torqueMag += massR * Math.hypot(_embodiedTempA.x, _embodiedTempA.z) * 9.81;
-      b.centerOfMass.addScaledVector(_embodiedTempA, THREE.MathUtils.clamp(0.08 + massR * 0.025, 0.08, 0.26));
-    }
-    b.carriedTorqueNm = Number(torqueMag.toFixed(2));
+    if (massL > 0) { _embodiedTempA.copy(p.leftHand).sub(b.centerOfMass); b.centerOfMass.addScaledVector(_embodiedTempA, THREE.MathUtils.clamp(0.08 + massL * 0.02, 0.08, 0.24)); }
+    if (massR > 0) { _embodiedTempA.copy(p.rightHand).sub(b.centerOfMass); b.centerOfMass.addScaledVector(_embodiedTempA, THREE.MathUtils.clamp(0.08 + massR * 0.02, 0.08, 0.24)); }
 
     b.balanceOffset.copy(b.centerOfMass).sub(b.supportCenter); b.balanceOffset.y = 0;
     const footSep = Math.hypot(p.leftFoot.x - p.rightFoot.x, p.leftFoot.z - p.rightFoot.z);
     const supRad = THREE.MathUtils.clamp(0.11 + footSep * 0.52, 0.14, 0.36);
-    b.supportMarginM = Number((supRad - b.balanceOffset.length()).toFixed(3));
     b.balanceRisk = embodiedClamp01((b.balanceOffset.length() - supRad * 0.44) / Math.max(0.08, supRad * 0.72));
     b.stable = b.balanceRisk < 0.80 || robot.mode === 'mounted' || robot.mode === 'bar_hang' || robot.mode === 'wall_lean';
 
@@ -349,18 +251,18 @@
     embodiedSelf.social.userAvailable = !embodiedSelf.social.userBusy && embodiedSelf.social.distanceToUserM < 4.5;
     embodiedSelf.social.personalSpacePressure = embodiedClamp01((0.92 - embodiedSelf.social.distanceToUserM) / 0.45);
     embodiedSelf.social.interruptionBudget = THREE.MathUtils.lerp(embodiedSelf.social.interruptionBudget, embodiedSelf.social.userBusy ? 0.14 : 0.65, 1 - Math.exp(-1.8 * safeDt));
-    embodiedSelf.affect.listening = THREE.MathUtils.lerp(embodiedSelf.affect.listening, robot.mode === 'idle' && !robot.walkTarget?.active ? 0.76 : 0.34, 1 - Math.exp(-2.2 * safeDt));
-    embodiedSelf.affect.surprise = Math.max(0, embodiedSelf.affect.surprise - safeDt * 0.55);
-    embodiedSelf.affect.thinking = Math.max(0, embodiedSelf.affect.thinking - safeDt * 0.20);
-    embodiedSelf.affect.curiosity = THREE.MathUtils.lerp(embodiedSelf.affect.curiosity, embodiedSelf.social.userBusy ? 0.82 : 0.34, 1 - Math.exp(-1.4 * safeDt));
-    embodiedSelf.affect.caution = THREE.MathUtils.lerp(embodiedSelf.affect.caution, b.balanceRisk * 0.6 + (b.carriedMassKg > 2.5 ? 0.35 : 0.10), 1 - Math.exp(-2.0 * safeDt));
+    embodiedSelf.affect.listening = THREE.MathUtils.lerp(embodiedSelf.affect.listening, robot.mode === 'idle' && !robot.walkTarget?.active ? 0.76 : 0.30, 1 - Math.exp(-2.2 * safeDt));
+    embodiedSelf.affect.surprise = Math.max(0, embodiedSelf.affect.surprise - safeDt * 0.65);
+    embodiedSelf.affect.thinking = Math.max(0, embodiedSelf.affect.thinking - safeDt * 0.22);
+    embodiedSelf.affect.curiosity = THREE.MathUtils.lerp(embodiedSelf.affect.curiosity, embodiedSelf.social.userBusy ? 0.85 : 0.30, 1 - Math.exp(-1.4 * safeDt));
     embodiedSelf.initialized = true;
     embodiedSelf.lastUpdateMs = nowMs;
     return embodiedSelf;
   }
 
   function updateSpatialMemoryAndRearAwareness(nowMs) {
-    if (!robot.ready) return;
+    if (!robot.ready || nowMs - spatialMemory.lastScanMs < 100) return;
+    spatialMemory.lastScanMs = nowMs;
     const rigids = getSceneRigidEntities(), seenIds = new Set();
     for (let i = 0; i < rigids.length; i++) {
       const ent = rigids[i]; seenIds.add(ent.id);
@@ -369,17 +271,18 @@
         spatialMemory.entities.set(ent.id, { id: ent.id, name: ent.name || ent.id, lastPos: pos.clone(), lastSeenMs: nowMs, movedDist: 0 });
       } else {
         const d = pos.distanceTo(mem.lastPos);
-        if (d > 0.16 && !isEntityHeldByRobot(ent)) {
+        if (d > 0.18 && !isEntityHeldByRobot(ent)) {
           mem.movedDist = Number(d.toFixed(2)); mem.lastPos.copy(pos); mem.lastSeenMs = nowMs;
           spatialMemory.movedEvents.push({ id: ent.id, name: mem.name, moved_m: mem.movedDist, t: nowMs });
-          if (spatialMemory.movedEvents.length > 12) spatialMemory.movedEvents.shift();
-          C.fn.registerAttentionInterest?.(ent.id, pos, 0.72, 'object_moved', 3200);
-          if (!robot.lookUserForced && nowMs - spatialMemory.lastRearLookMs > 3800) {
+          if (spatialMemory.movedEvents.length > 10) spatialMemory.movedEvents.shift();
+          if (!robot.lookUserForced && nowMs - spatialMemory.lastRearLookMs > 4200) {
             worldToRobotLocal(pos.x, pos.y, pos.z, _v6);
-            if (_v6.z < -0.18 && Math.hypot(_v6.x, _v6.z) < 4.5) {
+            if (_v6.z < -0.20 && Math.hypot(_v6.x, _v6.z) < 4.5) {
               spatialMemory.lastRearLookMs = nowMs;
-              embodiedSelf.affect.surprise = Math.min(1, embodiedSelf.affect.surprise + 0.32);
-              embodiedSetIntention('notice_moved_object', 0.86, 0.68, { targetId: ent.id });
+              embodiedSelf.affect.surprise = Math.min(1, embodiedSelf.affect.surprise + 0.35);
+              embodiedSetIntention('glance_at_moved_object', 0.86, 0.68);
+              C.fn.setLookTarget?.(ent.id, false);
+              setTimeout(() => { if (!robot.lookUserForced && robot.lookTargetName === ent.id) C.fn.setLookTarget?.('teacher', false); }, 2000);
             }
           }
         } else if (d > 0.02) { mem.lastPos.lerp(pos, 0.25); mem.lastSeenMs = nowMs; }
@@ -402,13 +305,15 @@
     const vec = (v) => [Number(v.x.toFixed(3)), Number(v.y.toFixed(3)), Number(v.z.toFixed(3))];
     return {
       version: embodiedSelf.version, initialized: embodiedSelf.initialized,
+      current_intention: embodiedSelf.intention.current,
+      intention_confidence: Number(embodiedSelf.intention.confidence.toFixed(2)),
+      intention_urgency: Number(embodiedSelf.intention.urgency.toFixed(2)),
+      adaptation: { outcome_samples: interactionLearning.samples, learned_grasp_hand_for_shape: Object.fromEntries(Object.keys(interactionLearning.profiles).map((shape) => [shape, getLearnedGraspHand(shape)])) },
       body_awareness: {
-        posture: b.posture, grounded: b.grounded, stable: b.stable,
-        balance_risk: Number(b.balanceRisk.toFixed(3)), support_margin_m: b.supportMarginM,
+        posture: b.posture, grounded: b.grounded, stable: b.stable, balance_risk: Number(b.balanceRisk.toFixed(3)),
         center_of_mass: vec(b.centerOfMass), support_center: vec(b.supportCenter), balance_offset: vec(b.balanceOffset),
         left_foot_contact: b.leftFootContact, right_foot_contact: b.rightFootContact, estimated_height_m: Number(b.estimatedHeight.toFixed(2)),
-        occupied_radius_m: b.occupiedRadius, carried_mass_kg: b.carriedMassKg, carried_torque_nm: b.carriedTorqueNm,
-        has_facial_morphs: b.hasFacialMorphs, movement_energy: Number(b.movementEnergy.toFixed(3))
+        occupied_radius_m: b.occupiedRadius, carried_mass_kg: b.carriedMassKg, has_facial_morphs: b.hasFacialMorphs, movement_energy: Number(b.movementEnergy.toFixed(3))
       },
       proprioception: {
         head: vec(p.head), chest: vec(p.chest), hips: vec(p.hips),
@@ -436,29 +341,13 @@
         certainty: Number(embodiedSelf.affect.certainty.toFixed(2)), attention: Number(embodiedSelf.affect.attention.toFixed(2)),
         warmth: Number(embodiedSelf.affect.warmth.toFixed(2)), surprise: Number(embodiedSelf.affect.surprise.toFixed(2)),
         thinking: Number(embodiedSelf.affect.thinking.toFixed(2)), curiosity: Number(embodiedSelf.affect.curiosity.toFixed(2)),
-        listening: Number(embodiedSelf.affect.listening.toFixed(2)), caution: Number(embodiedSelf.affect.caution.toFixed(2))
+        listening: Number(embodiedSelf.affect.listening.toFixed(2))
       },
-      intention: {
-        current: embodiedSelf.intention.current, previous: embodiedSelf.intention.previous,
-        strategy: embodiedSelf.intention.strategy, target_id: embodiedSelf.intention.targetId,
-        confidence: Number(embodiedSelf.intention.confidence.toFixed(2)), urgency: Number(embodiedSelf.intention.urgency.toFixed(2))
-      },
+      intention: { current: embodiedSelf.intention.current, previous: embodiedSelf.intention.previous, confidence: Number(embodiedSelf.intention.confidence.toFixed(2)), urgency: Number(embodiedSelf.intention.urgency.toFixed(2)) },
       social_awareness: {
         distance_to_user_m: Number.isFinite(embodiedSelf.social.distanceToUserM) ? Number(embodiedSelf.social.distanceToUserM.toFixed(2)) : null,
         following_user: embodiedSelf.social.followingUser, user_busy: embodiedSelf.social.userBusy, user_available: embodiedSelf.social.userAvailable,
-        user_approaching: userSocial.isApproaching, user_facing_robot: userSocial.facingRobotScore > 0.5,
-        user_clapping: (performance.now() - userSocial.clapState.lastClapMs) < 1800,
-        user_offering: userSocial.offering.active ? (userSocial.offering.entity?.name || userSocial.offering.entity?.id || true) : false,
-        user_demonstrating: userSocial.demonstration.active,
-        personal_space_pressure: Number(embodiedSelf.social.personalSpacePressure.toFixed(2)),
-        interruption_budget: Number(embodiedSelf.social.interruptionBudget.toFixed(2))
-      },
-      learned_adaptation: {
-        preferred_pace: Number(learnerState.preferences.preferredPace.toFixed(2)),
-        preferred_distance_m: Number(learnerState.preferences.preferredUserDistanceM.toFixed(2)),
-        routines_count: learnerState.routines.length,
-        handovers_completed: learnerState.stats.handoversCompleted,
-        claps_observed: learnerState.stats.clapsObserved
+        personal_space_pressure: Number(embodiedSelf.social.personalSpacePressure.toFixed(2)), interruption_budget: Number(embodiedSelf.social.interruptionBudget.toFixed(2))
       }
     };
   }
@@ -604,7 +493,7 @@
   APP.isHeldByRobot = isEntityHeldByRobot;
 
   // ====================================================================
-  // 1. BVH COLLIDER & FULL GEOMETRY / GRASP-SURFACE ANALYZER
+  // 1. BVH COLLIDER & FULL GEOMETRY / CORNER / EDGE / SURFACE ANALYZER
   // ====================================================================
   const BVH_MAX_TRIS = 250000, BVH_LEAF_SIZE = 8, spinningEnts = new Set();
   function buildGeometryBVH(geo) {
@@ -889,13 +778,10 @@
     const minHoriz = Math.min(sx, sz), maxDim = Math.max(sx, sy, sz);
     const isWheel = local.shape === 'wheel_ring';
     const isTray = local.shape === 'flat_board_or_tray' && maxDim > 0.22;
-    const isPole = local.shape === 'tall_pole_or_rod' && maxDim > 0.38;
-    const isBigOrHeavy = isWheel || isTray || isPole || (minHoriz > 0.16 && maxDim > 0.21) || maxDim > 0.34 || local.mass >= 2.2;
+    const isPole = local.shape === 'tall_pole_or_rod' && maxDim > 0.40;
+    const isBigOrHeavy = isWheel || isTray || isPole || (minHoriz > 0.16 && maxDim > 0.21) || maxDim > 0.36 || local.mass >= 2.5;
 
-    let style = 'one_hand', fingerPreset = 'grip';
-    if (local.shape === 'sphere') fingerPreset = 'claw';
-    else if (local.shape === 'cylinder_or_bottle') fingerPreset = 'grip';
-    else if (local.shape === 'flat_board_or_tray') fingerPreset = 'flat';
+    let style = 'one_hand';
     if (isBigOrHeavy) {
       if (isWheel) style = 'wheel_rim';
       else if (isTray) style = 'tray_edges';
@@ -908,109 +794,7 @@
       id: ent.id, name: ent.name || ent.id, shape: local.shape, wheelAxis: local.wheelAxis,
       longAxisLocal: local.longAxisLocal, canPlaceOnTop: local.canPlaceOnTop,
       bounds, size: bounds.size, mass: local.mass, local, corners, edges, surfaces,
-      graspPlan: { twoHanded: isBigOrHeavy, style, fingerPreset, mass: local.mass, bounds }
-    };
-  }
-
-  // Exact BVH surface-pair sampler for one-hand or coupled two-hand grasping
-  const _pairHitL = { point: new THREE.Vector3(), normal: new THREE.Vector3(), pen: 0, dist: 0 };
-  const _pairHitR = { point: new THREE.Vector3(), normal: new THREE.Vector3(), pen: 0, dist: 0 };
-  function computeGraspContactTargets(ent, bodyFwdW, bodyRightW, twoHanded = false) {
-    const geo = analyzeEntityGeometry(ent);
-    if (!geo) return null;
-    const objCenter = new THREE.Vector3(geo.bounds.center[0], geo.bounds.center[1], geo.bounds.center[2]);
-    const sx = geo.size[0], sy = geo.size[1], sz = geo.size[2];
-    const style = geo.graspPlan.style;
-    const rootObj = getEntRoot(ent);
-    const qObj = rootObj ? rootObj.getWorldQuaternion(new THREE.Quaternion()) : new THREE.Quaternion();
-    const upW = new THREE.Vector3(0, 1, 0);
-
-    if (!twoHanded) {
-      // Choose surface facing user/robot side or top depending on size/height
-      const isFlatSmall = (objCenter.y < 0.44 || (sy < 0.048 && objCenter.y < 0.95));
-      let qPt = objCenter.clone().addScaledVector(isFlatSmall ? upW : bodyFwdW.clone().negate(), Math.max(sx, sy, sz) * 0.5 + 0.14);
-      if (!isFlatSmall) qPt.addScaledVector(bodyRightW, -0.06);
-      if (getClosestSurfacePoint(qPt, 1.2, ent, _pairHitL)) {
-        return {
-          twoHanded: false, style: 'one_hand', shape: geo.shape, fingerPreset: geo.graspPlan.fingerPreset,
-          mass: geo.mass, centerW: objCenter,
-          pointL: _pairHitL.point.clone(), normalL: _pairHitL.normal.clone(),
-          wheelAxisW: null
-        };
-      }
-      return {
-        twoHanded: false, style: 'one_hand', shape: geo.shape, fingerPreset: geo.graspPlan.fingerPreset,
-        mass: geo.mass, centerW: objCenter,
-        pointL: objCenter.clone(), normalL: upW.clone(), wheelAxisW: null
-      };
-    }
-
-    let qL, qR, wheelAxisW = bodyFwdW.clone(), palmBiasY = 0;
-    if (style === 'wheel_rim') {
-      const axLocal = geo.wheelAxis === 'x' ? new THREE.Vector3(1, 0, 0) : (geo.wheelAxis === 'y' ? new THREE.Vector3(0, 1, 0) : new THREE.Vector3(0, 0, 1));
-      wheelAxisW.copy(axLocal).applyQuaternion(qObj).normalize();
-      let rimR = new THREE.Vector3().crossVectors(upW, wheelAxisW);
-      if (rimR.lengthSq() < 0.04) rimR.crossVectors(bodyFwdW, wheelAxisW);
-      rimR.normalize();
-      if (rimR.dot(bodyRightW) < 0) rimR.negate();
-      const rad = Math.max(sx, sy, sz) * 0.5 + 0.14;
-      qL = objCenter.clone().addScaledVector(rimR, rad);
-      qR = objCenter.clone().addScaledVector(rimR, -rad);
-    } else if (style === 'tray_edges') {
-      const span = Math.max(sx, sz) * 0.5 + 0.15;
-      qL = objCenter.clone().addScaledVector(bodyRightW, span).addScaledVector(upW, -0.01);
-      qR = objCenter.clone().addScaledVector(bodyRightW, -span).addScaledVector(upW, -0.01);
-      palmBiasY = 0.25;
-    } else if (style === 'pole_stacked') {
-      const axLocal = geo.longAxisLocal === 'x' ? new THREE.Vector3(1, 0, 0) : (geo.longAxisLocal === 'z' ? new THREE.Vector3(0, 0, 1) : new THREE.Vector3(0, 1, 0));
-      const poleDirW = axLocal.applyQuaternion(qObj).normalize();
-      if (poleDirW.y < 0) poleDirW.negate();
-      const off = THREE.MathUtils.clamp(Math.max(sx, sy, sz) * 0.20, 0.08, 0.22);
-      const sideR = Math.min(sx, sy, sz) * 0.5 + 0.14;
-      qL = objCenter.clone().addScaledVector(poleDirW, off).addScaledVector(bodyRightW, sideR).addScaledVector(bodyFwdW, -0.08);
-      qR = objCenter.clone().addScaledVector(poleDirW, -off).addScaledVector(bodyRightW, -sideR).addScaledVector(bodyFwdW, -0.08);
-    } else if (style === 'sphere_cradle') {
-      const r = Math.max(sx, sy, sz) * 0.5 + 0.14;
-      qL = objCenter.clone().addScaledVector(bodyRightW, r * 0.90).addScaledVector(upW, -r * 0.35);
-      qR = objCenter.clone().addScaledVector(bodyRightW, -r * 0.90).addScaledVector(upW, -r * 0.35);
-    } else {
-      let sL = null, sR = null, dLMax = -Infinity, dRMax = -Infinity;
-      for (const sf of geo.surfaces) {
-        if (Math.abs(sf.normal.y) > 0.72) continue;
-        const dotL = sf.normal.dot(bodyRightW), dotR = -dotL;
-        if (dotL > dLMax) { dLMax = dotL; sL = sf; }
-        if (dotR > dRMax) { dRMax = dotR; sR = sf; }
-      }
-      if (sL && sR && sL !== sR) {
-        qL = sL.center.clone().addScaledVector(sL.normal, 0.14);
-        qR = sR.center.clone().addScaledVector(sR.normal, 0.14);
-      } else {
-        qL = objCenter.clone().addScaledVector(bodyRightW, sx * 0.5 + 0.14);
-        qR = objCenter.clone().addScaledVector(bodyRightW, -(sx * 0.5 + 0.14));
-      }
-    }
-
-    const hitL = getClosestSurfacePoint(qL, 1.2, ent, _pairHitL);
-    const hitR = getClosestSurfacePoint(qR, 1.2, ent, _pairHitR);
-    const pointL = hitL ? _pairHitL.point.clone() : qL.clone();
-    const normalL = hitL && _pairHitL.normal.lengthSq() > 1e-4 ? _pairHitL.normal.clone().normalize() : bodyRightW.clone();
-    const pointR = hitR ? _pairHitR.point.clone() : qR.clone();
-    const normalR = hitR && _pairHitR.normal.lengthSq() > 1e-4 ? _pairHitR.normal.clone().normalize() : bodyRightW.clone().negate();
-
-    // Ensure opposing force-closure normals for bimanual hold
-    if (normalL.dot(normalR) > 0.25) {
-      const spanDir = pointL.clone().sub(pointR);
-      if (spanDir.lengthSq() > 1e-4) {
-        spanDir.normalize();
-        normalL.lerp(spanDir, 0.75).normalize();
-        normalR.lerp(spanDir.clone().negate(), 0.75).normalize();
-      }
-    }
-
-    return {
-      twoHanded: true, style, shape: geo.shape, fingerPreset: geo.graspPlan.fingerPreset,
-      mass: geo.mass, centerW: objCenter, palmBiasY,
-      pointL, normalL, pointR, normalR, wheelAxisW
+      graspPlan: { twoHanded: isBigOrHeavy, style, mass: local.mass, bounds }
     };
   }
 
@@ -1215,24 +999,23 @@
   function testRobotHandContact(palmPtW, thumbPts, fingerGroups, ent) {
     if (!ent) return { canGrasp: false, palmHit: false, thumbHit: false, fingerTouches: 0, score: 0 };
     const hit = { point: new THREE.Vector3(), normal: new THREE.Vector3(), pen: 0, dist: 0 };
-    const palmN = palmPtW && testMeshContactFast(palmPtW, 0.036, ent, hit, true) ? hit.normal.clone() : null;
+    const palmN = palmPtW && testMeshContactFast(palmPtW, 0.034, ent, hit, true) ? hit.normal.clone() : null;
     const testPts = (pts, rad) => { if (!pts) return null; for (let i = pts.length - 1; i >= 0; i--) if (testMeshContactFast(pts[i], rad, ent, hit, true)) return hit.normal.clone(); return null; };
-    const thumbN = testPts(thumbPts, 0.024); let fingerTouches = 0, minThumbDot = 1.0, minPalmDot = 1.0;
-    for (let fi = 0; fi < fingerGroups.length; fi++) { const fn = testPts(fingerGroups[fi], 0.022); if (fn) { fingerTouches++; if (thumbN) minThumbDot = Math.min(minThumbDot, thumbN.dot(fn)); if (palmN) minPalmDot = Math.min(minPalmDot, palmN.dot(fn)); } }
-    const canGrasp = !!(thumbN && fingerTouches >= 1 && minThumbDot < 0.52) || !!(palmN && fingerTouches >= 2 && minPalmDot < 0.72) || !!(thumbN && palmN && fingerTouches >= 1);
+    const thumbN = testPts(thumbPts, 0.022); let fingerTouches = 0, minThumbDot = 1.0, minPalmDot = 1.0;
+    for (let fi = 0; fi < fingerGroups.length; fi++) { const fn = testPts(fingerGroups[fi], 0.020); if (fn) { fingerTouches++; if (thumbN) minThumbDot = Math.min(minThumbDot, thumbN.dot(fn)); if (palmN) minPalmDot = Math.min(minPalmDot, palmN.dot(fn)); } }
+    const canGrasp = !!(thumbN && fingerTouches >= 1 && minThumbDot < 0.48) || !!(palmN && fingerTouches >= 2 && minPalmDot < 0.68) || !!(thumbN && palmN && fingerTouches >= 1);
     return { canGrasp, palmHit: !!palmN, thumbHit: !!thumbN, fingerTouches, minThumbDot, minPalmDot, score: (palmN ? 1.5 : 0) + (thumbN ? 2.0 : 0) + fingerTouches };
   }
 
   APP.bvh = {
-    testMeshContactFast, getClosestSurfacePoint, getEntityBoundsWorld, analyzeEntityGeometry,
-    computeGraspContactTargets, inspectEntityDetailed,
+    testMeshContactFast, getClosestSurfacePoint, getEntityBoundsWorld, analyzeEntityGeometry, inspectEntityDetailed,
     testSegmentAgainstEntities, testRobotHandContact, getEntityCollider, getEntityWorldCenter, getEntityMinY,
     resolveEntityWorldCollisions, getInteractiveEntities, addEntitySpin, applyContactPhysics, resolveProbeSetAgainstEntities,
     clearCache: () => { spinningEnts.clear(); for (const ent of APP.entities || []) if (ent?.group?.userData) { delete ent.group.userData._handCol; delete ent.group.userData._geoLocal; delete ent.group.userData._boundsCache; } }
   };
 
   // ====================================================================
-  // 2. SHARED CONTINUOUS MOTOR, BIMANUAL, GAZE & ROBOT STATE
+  // 2. SHARED ROBOT STATE, MATH HELPERS & SUBSYSTEM HUB
   // ====================================================================
   const makeHeldSlot = () => ({
     obj: null, sharedObj: null, sharedOffsetL: new THREE.Vector3(), sharedRelPos: new THREE.Vector3(),
@@ -1270,11 +1053,6 @@
       lastMoved: 'right'
     },
     lookTargetName: 'teacher', lookTargetPos: new THREE.Vector3(0, 1.55, 0.2), lookTargetCustom: null, lookUserForced: false,
-    gaze: {
-      focusKind: 'user', focusId: 'teacher', focusPos: new THREE.Vector3(0, 1.55, 0.2),
-      aversionTimer: 3.2, aversionActive: false, aversionYaw: 0, aversionPitch: 0,
-      lastShiftMs: 0, blinkSuppressUntilMs: 0
-    },
     curYaw: 0, curPitch: 0, curRoll: 0, isSpeaking: false, audioLevel: 0,
     actionEpoch: 0, activeGoal: null, lastActionResult: null, actionQueue: [],
     mode: 'idle', prevMode: 'idle', modeBlendTimer: 1, modeBlendDur: 0.22,
@@ -1285,30 +1063,10 @@
     fbxName: '', fbxTracks: null, fbxTime: 0, fbxSpeed: 1, fbxAmp: 1, fbxMirror: false, fbxLoop: false, fbxUpperOnly: false,
     hangTask: null, propTask: null, mountTask: null, wallLeanTask: null, handshakeTask: null, pointTask: null, pendingUseTask: null, pendingPullTask: null,
     handTasks: { left: null, right: null }, dualTask: null, kickTask: null, rotateTask: null,
-    // Unified coupled bimanual grasp plan & live contact frame
-    bimanual: {
-      active: false, obj: null, phase: 'idle', style: 'box_sides', fingerPreset: 'grip',
-      leftReady: false, rightReady: false, timer: 0, phaseTimer: 0,
-      plan: null, walkedCloser: false
-    },
-    // Continuous critically-damped motor velocity states (eliminates choppy mode transitions & snapping)
-    motor: {
-      hipVelY: 0, hipVelLat: 0, hipVelFore: 0, bodyPitchVel: 0,
-      lArmVel: new THREE.Vector3(), rArmVel: new THREE.Vector3(),
-      lFwdVel: new THREE.Vector3(), lPalmVel: new THREE.Vector3(),
-      rFwdVel: new THREE.Vector3(), rPalmVel: new THREE.Vector3(),
-      expressiveOverlay: {
-        untilMs: 0, intensity: 0,
-        crouchBias: 0, leanXBias: 0, leanZBias: 0, leanYawBias: 0,
-        headYawBias: 0, headPitchBias: 0, headRollBias: 0,
-        lArmOffset: new THREE.Vector3(), rArmOffset: new THREE.Vector3(),
-        lFingers: null, rFingers: null
-      }
-    },
     held: { left: makeHeldSlot(), right: makeHeldSlot() }, lastHeldSide: 'left',
     handoffHoverEnts: new Map(),
     droppedTrack: null,
-    exploration: { active: null, lastMs: 0, cooldownMs: 9000 },
+    exploration: { active: null, lastMs: 0, cooldownMs: 11500 },
     motionHistory: { gestureVar: 0, lastWaveSide: 'right', lastWaveTime: 0, idleShiftPhase: 0, idleNextShiftMs: 0, idleWeightBias: 0.015 },
     initiative: { lastActMs: 0, offerObjId: null, offerStartMs: 0, waveStartMs: 0, lastWaveMs: 0, lastBeckonMs: 0, lastPointKey: '', pointStartMs: 0, lastSpaceStepMs: 0, emptyHandOfferStartMs: 0, lastAutoHandshakeMs: 0 },
     curHipCrouch: 0, curHipLateral: 0, curHipFore: 0, curTorsoLean: new THREE.Vector3(),
@@ -1335,8 +1093,8 @@
 
   const teacherObserver = {
     events: [], currentActivity: 'standing_idle', lastPosture: 'standing', lastEventMs: 0,
-    recordEvent(summary, meta = {}) { const now = performance.now(), last = this.events[this.events.length - 1]; if (last && last.summary === summary && now - last.t < 1800) return; this.events.push(Object.assign({ t: now, summary }, meta)); if (this.events.length > 20) this.events.shift(); this.lastEventMs = now; },
-    getRecentEvents() { const now = performance.now(); return this.events.slice(-8).map((e) => ({ age_s: Number(((now - e.t) * 0.001).toFixed(1)), summary: e.summary, action: e.action || null, object_id: e.object_id || null, target: e.target || null })); }
+    recordEvent(summary, meta = {}) { const now = performance.now(), last = this.events[this.events.length - 1]; if (last && last.summary === summary && now - last.t < 2000) return; this.events.push(Object.assign({ t: now, summary }, meta)); if (this.events.length > 15) this.events.shift(); this.lastEventMs = now; },
+    getRecentEvents() { const now = performance.now(); return this.events.slice(-6).map((e) => ({ age_s: Number(((now - e.t) * 0.001).toFixed(1)), summary: e.summary, action: e.action || null, object_id: e.object_id || null, target: e.target || null })); }
   };
 
   const facialState = { morphMeshes: [], blinkTimer: 2.8, blinkAmount: 0, jawOpen: 0, smile: 0.16, browUp: 0, browFurrow: 0, eyeWide: 0, gazeOffsetYaw: 0, gazeOffsetPitch: 0, saccadeTimer: 1.5 };
@@ -1349,7 +1107,7 @@
   function robotDirToWorld(lx, ly, lz, outVec) { const s = Math.sin(robot.bodyYaw), c = Math.cos(robot.bodyYaw); return outVec.set(lx * c + lz * s, ly, -lx * s + lz * c).normalize(); }
   function worldToRobotLocal(wx, wy, wz, outVec) { const dx = wx - robot.worldPos.x, dz = wz - robot.worldPos.z, s = Math.sin(robot.bodyYaw), c = Math.cos(robot.bodyYaw); return outVec.set(dx * c - dz * s, wy, dx * s + dz * c); }
   function worldDirToRobotLocal(dx, dy, dz, outVec) { const s = Math.sin(robot.bodyYaw), c = Math.cos(robot.bodyYaw); return outVec.set(dx * c - dz * s, dy, dx * s + dz * c).normalize(); }
-  function setRobotMode(nextMode, blendDur = 0.24) { if (robot.mode !== nextMode) { robot.prevMode = robot.mode; robot.mode = nextMode; robot.modeBlendTimer = 0; robot.modeBlendDur = Math.max(0.08, blendDur); } }
+  function setRobotMode(nextMode, blendDur = 0.22) { if (robot.mode !== nextMode) { robot.prevMode = robot.mode; robot.mode = nextMode; robot.modeBlendTimer = 0; robot.modeBlendDur = Math.max(0.06, blendDur); } }
   function getRoomBounds() { return APP.ROOM_BOUNDS || { minX: -5.5, maxX: 5.5, minZ: -5.5, maxZ: 5.5 }; }
   function getSupportTable() {
     if (APP.TABLE) return APP.TABLE;
@@ -1479,9 +1237,8 @@
   const partCleanups = new Map();
   const C = {
     readyToBind: true,
-    THREE, scene, DEFAULT_XBOT_URL, ROBOT_URL_LS_KEY, CLIPS_LS_KEY, LEARNER_LS_KEY,
-    personality, embodiedSelf, userSocial, learnerState, plannerState, spatialMemory,
-    robot, obsHandState, teacherObserver, facialState, speechState, fbxState,
+    THREE, scene, DEFAULT_XBOT_URL, ROBOT_URL_LS_KEY, CLIPS_LS_KEY,
+    personality, embodiedSelf, spatialMemory, robot, obsHandState, teacherObserver, facialState, speechState, fbxState,
     pointerState: { lastWorldPos: null, lastEntityId: null, lastTimeMs: 0 },
     isEnabled: () => botEnabled,
     setEnabled: (v) => setEnabled(v),
@@ -1495,7 +1252,8 @@
     getEntityCollider, getEntityBoundsWorld, getEntityWorldCenter, getEntityMinY,
     resolveEntityWorldCollisions, addEntitySpin, applyContactPhysics, resolveProbeSetAgainstEntities,
     embodiedClamp01, embodiedSetIntention, updateEmbodiedSelf, updateSpatialMemoryAndRearAwareness,
-    compensateEmbodiedReach, getEmbodiedSelfSnapshot, saveLearnerState,
+    recordGraspOutcome, getLearnedGraspHand,
+    compensateEmbodiedReach, getEmbodiedSelfSnapshot,
     parsePersonalityText, loadPersonalityFile,
     normalizeAngle, robotLocalToWorld, robotDirToWorld, worldToRobotLocal, worldDirToRobotLocal,
     setRobotMode, getRoomBounds, getSupportTable, tokenizeQuery, scoreNameMatch, resolveSceneTarget, listAvailableTargetsSummary,
@@ -1581,7 +1339,7 @@
   };
 
   // ====================================================================
-  // 5. TOP-BAR BUTTON, UNIFIED FRAME PIPELINE, CLEANUP & APP.BOT
+  // 5. TOP-BAR BUTTON, SINGLE FRAME LOOP, CLEANUP & APP.BOT
   // ====================================================================
   let topBarRobotBtn = null;
   (function attachTopBarButton() {
@@ -1600,23 +1358,11 @@
     APP.emit?.('bot:state_changed', botEnabled); APP.toolbar?.syncState?.(); return botEnabled;
   }
 
-  // Coherent, conflict-free frame order:
-  // 1) Perception (user hands, claps, approach, demonstrations, offerings)
-  // 2) Somatic self-model + Spatial memory + Adaptive learner update
-  // 3) Cognitive-behavioral planner (chooses/adapts/interrupts intentions cleanly BEFORE kinematics)
-  // 4) Continuous whole-body IK, locomotion & BVH physics
   const unsubUpdate = APP.onUpdate((dt) => {
     clearFrameCaches();
     const safeDt = Math.min(0.04, dt || 0.016), nowMs = performance.now();
     if (!APP.handPhysicsActive) stepEntityRotations(safeDt);
     C.fn.observeUserHandsAndActivity?.(safeDt, nowMs);
-    if (robot.ready && botEnabled) {
-      updateEmbodiedSelf(safeDt, nowMs);
-      updateSpatialMemoryAndRearAwareness(nowMs);
-      C.fn.updateLearnerAndSocialContext?.(safeDt, nowMs);
-      C.fn.stepEmbodiedAutonomy?.(nowMs);
-      C.fn.stepPhysicalInitiative?.(nowMs);
-    }
     C.fn.updateIKFrame?.(safeDt, nowMs);
     for (let i = 0; i < fbxState.spawned.length; i++) if (fbxState.spawned[i].mixer) fbxState.spawned[i].mixer.update(safeDt);
   });
@@ -1628,7 +1374,6 @@
   const unsubMicSpeak = APP.on?.('mic:speech_start', () => C.fn.interruptRobotSpeech?.());
 
   APP._botCleanup = function () {
-    saveLearnerState();
     if (typeof unsubUpdate === 'function') unsubUpdate();
     if (typeof unsubBotToggle === 'function') unsubBotToggle();
     if (typeof unsubWeightChange === 'function') unsubWeightChange();
@@ -1671,17 +1416,12 @@
       if (!ent) return;
       embodiedSelf.intention.lastEnvironmentChangeMs = performance.now();
       embodiedSelf.affect.attention = Math.min(1, embodiedSelf.affect.attention + 0.25);
-      embodiedSelf.affect.surprise = Math.min(1, embodiedSelf.affect.surprise + 0.28);
-      embodiedSetIntention('notice_new_environment_entity', 0.84, 0.52, { targetId: ent.id });
+      embodiedSelf.affect.surprise = Math.min(1, embodiedSelf.affect.surprise + 0.30);
+      embodiedSetIntention('notice_new_environment_entity', 0.82, 0.48);
       ensureEntityProps(ent); APP.lastEntityId = ent.id; APP.bvh?.clearCache?.();
-      if (botEnabled && robot.ready) {
-        const p = getEntityWorldCenter(ent, _v1);
-        C.fn.registerAttentionInterest?.(ent.id, p, 0.90, 'new_entity', 4500);
-        C.fn.setLookTarget?.(ent.id, false);
-      }
+      if (botEnabled && robot.ready) C.fn.setLookTarget?.(ent.id, false);
     },
     getEmbodiedState: () => getEmbodiedSelfSnapshot(), setEmbodiedIntention: embodiedSetIntention,
-    getLearnerState: () => learnerState,
     setLiveMic: (e) => C.fn.setLiveMic?.(e),
     connectLive: (e) => C.fn.connectLive?.(e),
     disconnectLive: () => C.fn.disconnectLive?.(),
