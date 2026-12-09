@@ -1503,15 +1503,22 @@
       if (!last) return null; const b = APP.bvh?.getEntityBoundsWorld?.(last);
       return { kind: last.grabbable === false ? 'static' : 'rigid', id: last.id, name: last.name, obj: last, worldPos: b ? new THREE.Vector3(b.center[0], b.center[1], b.center[2]) : getEntRoot(last).getWorldPosition(new THREE.Vector3()) };
     }
+    const wantsLow = /\b(floor|ground|low)\b/.test(q), STOPW = /\b(the|a|an|on|in|my|that|this|one|please|over|there|floor|ground)\b/g;
     let best = null, bestScore = 0;
     for (const o of allRigids) {
       if (opts.grabbableOnly && o.grabbable === false) continue;
       let sc = Math.max(scoreNameMatch(q, o.id, [o.type, o.category, o.affordance?.kind]), scoreNameMatch(q, o.name || '', [o.type, o.category, o.affordance?.kind]));
       const b = APP.bvh?.getEntityBoundsWorld?.(o), wp = b ? new THREE.Vector3(b.center[0], b.center[1], b.center[2]) : getEntRoot(o).getWorldPosition(new THREE.Vector3());
       if (sc > 0 && opts.preferCloser) sc += Math.max(0, 4 - Math.hypot(wp.x - robot.worldPos.x, wp.z - robot.worldPos.z));
+      if (sc > 0 && wantsLow) sc += wp.y < 0.35 ? 12 : -4;
       if (sc > bestScore) { bestScore = sc; best = { kind: o.grabbable === false ? 'static' : 'rigid', id: o.id, name: o.name || o.id, obj: o, worldPos: wp }; }
     }
-    return bestScore >= 38 ? best : null;
+    const threshold = opts.minScore ?? 38;
+    if (bestScore < threshold && !opts._loose) {
+      const core = q.replace(STOPW, ' ').replace(/\s+/g, ' ').trim();
+      if (core && core !== q) return resolveSceneTarget(core, { ...opts, _loose: true, minScore: 20 });
+    }
+    return bestScore >= threshold ? best : null;
   }
   function listAvailableTargetsSummary() { return getSceneRigidEntities().map((o) => `${o.name || o.id} (${o.id})`); }
 
@@ -2346,6 +2353,11 @@ function solveLimbTwoBoneIK(upperBone, lowerBone, upperCal, lowerCal, targetPos,
     return walkTo(tx, tz, null, keepFacing);
   }
 
+  function standUpWhenFree(tries = 0) {
+    if (!(robot.posture === 'crouch' || robot.posture === 'kneel')) return;
+    if (!isActionBusy() && robot.mode === 'idle') { setPosture('stand'); return; }
+    if (tries < 25) setTimeout(() => standUpWhenFree(tries + 1), 400);
+  }
   function setPosture(posture) {
     releaseBarHang(); robot.wallLeanTask = null; const p = String(posture || 'stand').toLowerCase();
     if (p.includes('stand') || p.includes('up') || p.includes('rise') || p.includes('get_up')) { robot.posture = 'standing'; robot.bodyPitch = 0; relaxPose(); return { status: 'ok', posture: 'standing' }; }
@@ -2660,9 +2672,12 @@ function solveLimbTwoBoneIK(upperBone, lowerBone, upperCal, lowerCal, targetPos,
       const res = improviseMotion(`point_at_self_${rawTarget}`, [{ duration: 0.34, [armKey]: { target_pos: wristLocal, palm: 'inward', fingers: 'point', elbow_out: 0.38 } }], false, true);
       robot.improvSelfContact[side] = true; return Object.assign({}, res, { hand: side });
     } else if (!resolveNamedWorldPoint(target, wp)) {
-      const fallbackHit = resolveSceneTarget('latest');
-      if (fallbackHit) wp.copy(fallbackHit.worldPos);
-      else robotLocalToWorld(0, 1.25, 2.0, wp);
+      if (rawTarget === 'forward' || rawTarget === '') robotLocalToWorld(0, 1.25, 2.0, wp);
+      else {
+        const hit = resolveSceneTarget(rawTarget);
+        if (!hit) return { status: 'error', error: `Could not find "${target}" to point at.`, available_objects: listAvailableTargetsSummary() };
+        wp.copy(hit.worldPos);
+      }
     }
 
     setLookTarget([wp.x, wp.y, wp.z], true); worldToRobotLocal(wp.x, wp.y, wp.z, _v2);
@@ -2672,6 +2687,8 @@ function solveLimbTwoBoneIK(upperBone, lowerBone, upperCal, lowerCal, targetPos,
     }
     const side = chooseHandForObject(hand, wp), s = side === 'left' ? 1 : -1;
     const shY = Math.max(0.45, 1.38 - robot.curHipCrouch), shoulderL = new THREE.Vector3(s * robot.shoulderHalfW, shY, 0.02);
+    const shBone = side === 'left' ? robot.bones?.leftarm : robot.bones?.rightarm;
+    if (shBone) { const shW = new THREE.Vector3(); shBone.getWorldPosition(shW); worldToRobotLocal(shW.x, shW.y, shW.z, shoulderL); }
     const dir = _v2.clone().sub(shoulderL); if (dir.lengthSq() < 1e-5) dir.set(0, 0, 1); dir.normalize();
     const reachDist = Math.min((side === 'left' ? robot.lengths.lUpper + robot.lengths.lFore : robot.lengths.rUpper + robot.lengths.rFore) * 0.92, Math.max(0.36, _v2.distanceTo(shoulderL) * 0.85));
     const reachPt = shoulderL.clone().addScaledVector(dir, reachDist), armKey = side === 'left' ? 'left_arm' : 'right_arm';
@@ -2760,6 +2777,12 @@ function solveLimbTwoBoneIK(upperBone, lowerBone, upperCal, lowerCal, targetPos,
       };
       if (dist > maxDistNoWalk && !robot.mountTask) { walkTo(targetObj?.id || targetLabel, null, beginReach); return { status: 'started', walking_to: targetLabel, hand: graspPlan.twoHanded ? 'both' : chosenSide }; }
       if (angToTarget > 0.45 && !robot.mountTask) { turnInPlace(Math.atan2(targetWorld.x - robot.worldPos.x, targetWorld.z - robot.worldPos.z), beginReach); return { status: 'started', turning_to_face: targetLabel, hand: graspPlan.twoHanded ? 'both' : chosenSide }; }
+      if (act === 'pick_up' && targetWorld.y < 0.45 && (robot.curHipCrouch || 0) < 0.3 && !robot.mountTask && !robot.crouchPrepDone) {
+        // setPosture bumps the action epoch, so the pick-up is re-entered after the bend completes
+        setPosture(targetWorld.y < 0.22 ? 'kneel' : 'crouch');
+        setTimeout(() => { robot.crouchPrepDone = true; try { interactPhysics('pick_up', targetObj?.id || targetLabel, null, speed, hand, null, true, _retryNum); } finally { robot.crouchPrepDone = false; } }, 900);
+        return { status: 'started', action: act, object: targetLabel, hand: graspPlan.twoHanded ? 'both' : chosenSide, bending_down_first: true };
+      }
       beginReach(); return { status: 'started', action: act, object: targetLabel, hand: graspPlan.twoHanded ? 'both' : chosenSide };
     }
     if (act === 'shake') { const s = getAnyHeldSide(hand, objectId); if (!s) return { status: 'error', error: 'Not holding anything to shake.' }; const epoch = bumpActionEpoch(true, !_preserveQueue); robot.handTasks[s] = { action: 'shake', phase: 'shake', timer: 0, phaseTimer: 0 }; setRobotMode('physics_action', 0.18); robot.activeGoal = { type: 'shake', epoch, retryCount: _retryNum }; return { status: 'started', shaking: s }; }
@@ -3032,10 +3055,21 @@ function solveLimbTwoBoneIK(upperBone, lowerBone, upperCal, lowerCal, targetPos,
           otherReady = robot.handTasks.right.phase === 'wrap' && robot.handTasks.right.phaseTimer > 0.12;
         }
 
-        const readyToLock = (contact.canGrasp && task.phaseTimer >= 0.08 && otherReady) || (task.phaseTimer >= 0.42 && (contact.fingerTouches >= 1 || contact.palmHit || task.phaseTimer >= 0.50) && otherReady);
+        const hasContact = !!(contact.canGrasp || contact.fingerTouches >= 2 || (contact.palmHit && contact.fingerTouches >= 1));
+        const readyToLock = hasContact && task.phaseTimer >= 0.08 && otherReady;
         if (readyToLock) {
           lockGraspAtCurrentContact(side, task.targetObj, -1, null, null, -1, !!task.twoHanded);
           task.phase = 'lift'; task.phaseTimer = 0;
+          if (act === 'pick_up') setTimeout(() => standUpWhenFree(0), 1200);
+        } else if (task.phaseTimer > 1.4) {
+          // No real finger contact: retry the approach once, then report a clean miss instead of snapping into a gap
+          task.grabRetries = (task.grabRetries || 0) + 1;
+          if (task.grabRetries <= 1) { task.phase = 'pregrasp'; task.phaseTimer = 0; }
+          else {
+            robot.tactile.lastFailNote = 'missed_grasp';
+            robot.handTasks[side] = null; if (task.twoHanded) robot.handTasks.right = null;
+            if (!robot.handTasks.left && !robot.handTasks.right) setRobotMode('idle', 0.22);
+          }
         }
         return;
       }
@@ -3043,7 +3077,7 @@ function solveLimbTwoBoneIK(upperBone, lowerBone, upperCal, lowerCal, targetPos,
       if (act === 'pick_up') {
         const slot = robot.held[side], mass = slot.mass || 0.6;
         if (task.twoHanded && slot.obj) {
-          armTarget.set(slot.twoHandHalfW || 0.18, slot.twoHandCarryY || 0.96, 0.26 + (slot.twoHandHalfD || 0.10));
+          armTarget.set(THREE.MathUtils.clamp(slot.twoHandHalfW || 0.18, 0.12, 0.26), THREE.MathUtils.clamp(slot.twoHandCarryY || 0.96, 0.80, 1.05), THREE.MathUtils.clamp(0.26 + (slot.twoHandHalfD || 0.10), 0.22, 0.40));
           applyPalmPresetLocal('inward', side, handFwdLocal, handPalmLocal);
         } else {
           armTarget.set(isLeft ? 0.23 : -0.23, mass > 2.0 ? 0.96 : 0.88, 0.22);
@@ -3102,15 +3136,17 @@ function solveLimbTwoBoneIK(upperBone, lowerBone, upperCal, lowerCal, targetPos,
 
   function stepPhysicalInitiative(nowMs) {
     if (robot.mountTask || robot.hangTask || robot.handshakeTask || robot.bodyGrabs.left || robot.bodyGrabs.right) return;
-    if (robot.mode !== 'idle' || isActionBusy() || robot.walkTarget.active) return;
+    const handsFree = !robot.handTasks.left && !robot.handTasks.right && !robot.dualTask && !robot.kickTask && !robot.propTask;
+    if (!handsFree || robot.walkTarget.active || !(robot.mode === 'idle' || robot.mode === 'improvise')) return;
+    const idleMode = robot.mode === 'idle';
     const hR = obsHandState.right, hL = obsHandState.left;
     const distToUser = Math.hypot(robot.worldPos.x - APP.headPos.x, robot.worldPos.z - APP.headPos.z);
 
-    if ((hR.isBeckoning || hL.isBeckoning) && nowMs - robot.initiative.lastBeckonMs > 4500) {
+    if (idleMode && (hR.isBeckoning || hL.isBeckoning) && nowMs - robot.initiative.lastBeckonMs > 4500) {
       if (distToUser > 1.35) { robot.initiative.lastBeckonMs = nowMs; walkTo('come_here'); return; }
     }
 
-    if ((hR.isWaving || hL.isWaving) && nowMs - robot.initiative.lastWaveMs > 8500) {
+    if (idleMode && (hR.isWaving || hL.isWaving) && nowMs - robot.initiative.lastWaveMs > 8500) {
       if (!robot.initiative.waveStartMs) robot.initiative.waveStartMs = nowMs;
       else if (nowMs - robot.initiative.waveStartMs > 320) {
         robot.initiative.waveStartMs = 0; robot.initiative.lastWaveMs = nowMs; robot.initiative.lastActMs = nowMs;
@@ -3142,6 +3178,7 @@ function solveLimbTwoBoneIK(upperBone, lowerBone, upperCal, lowerCal, targetPos,
       } else robot.initiative.offerObjId = null;
     } else robot.initiative.offerObjId = null;
 
+    if (!idleMode) return;
     // React if a fast-moving object flies toward the robot
     const rigids = getSceneRigidEntities();
     for (const o of rigids) {
@@ -4134,7 +4171,12 @@ function turnTo(target, relative) {
             if (!settled) { settled = true; resolve({ ok: true }); } return;
           }
           if (msg.serverContent) {
-            if (msg.serverContent.interrupted) stopLiveAudioPlayback();
+            if (msg.serverContent.interrupted) {
+              stopLiveAudioPlayback();
+              // Barge-in: drop talking gestures, look at the user, keep any physical task (e.g. a hand-off) running
+              if (robot.mode === 'improvise' && !robot.handTasks.left && !robot.handTasks.right) setRobotMode('idle', 0.2);
+              setLookTarget('teacher', true);
+            }
             const turn = msg.serverContent.modelTurn;
             if (turn?.parts) for (const part of turn.parts) {
               if (part.inlineData?.data && (!part.inlineData.mimeType || part.inlineData.mimeType.includes('pcm') || part.inlineData.mimeType.startsWith('audio/'))) playPCM24kBase64(part.inlineData.data);
@@ -4314,36 +4356,39 @@ function turnTo(target, relative) {
 
   APP.registerAbilityHandler?.('robot_companion_sphere', async function (text) {
     const raw = String(text || '').trim(), low = raw.toLowerCase();
+    // Whole-word matching so "understand", "display", "delay", "offer" or "visit" cannot trigger commands
+    const isArabic = (w) => /[\u0600-\u06FF]/.test(w);
+    const has = (...words) => words.some((w) => isArabic(w) ? low.includes(w) : new RegExp('(^|[^a-z])' + w.replace(/\s+/g, '\\s+') + '([^a-z]|$)').test(low));
     if (!botEnabled) setEnabled(true);
-    if (low.includes('choose robot') || low.includes('change robot')) { openRobotPickerModal(); return { ok: true }; }
-    if (low.includes('load robot')) return await loadRobotModel(raw.replace(/.*load\s+robot\s*/i, '').trim() || DEFAULT_XBOT_URL);
-    if (low.includes('ik handles')) { const v = setHandlesVisible(!low.includes('hide') && !low.includes('off')); APP.ui?.toast?.(`IK Handles: ${v ? 'ON' : 'OFF'}`); return { ok: true, visible: v }; }
-    if (low.includes('copy me')) { robot.copyTeacherActive = !low.includes('off') && !low.includes('stop'); if (!robot.copyTeacherActive) relaxPose(); APP.ui?.toast?.(`Copy Me: ${robot.copyTeacherActive ? 'ON' : 'OFF'}`); return { ok: true }; }
-    if (low.includes('reset robot')) { robot.worldPos.set(0.45, 0, -1.65); robot.bodyYaw = -0.25; followUser(false); relaxPose(true); return { ok: true }; }
-    if (low.includes('stop following')) { followUser(false); return { ok: true }; }
-    if (low.includes('follow')) { followUser(true); return { ok: true }; }
-    if (low.includes('handshake') || low.includes('shake hands') || low.includes('صافحني')) return offerHandshake();
-    if (low.includes('lean')) return leanAgainstWall();
-    if (low.includes('relax')) { followUser(false); return relaxPose(true); }
-    if (low.includes('turn around') || low.includes('استدر')) return turnTo('around');
-    if (low.includes('turn left')) return turnTo('left');
-    if (low.includes('turn right')) return turnTo('right');
-    if (low.includes('come here') || low.includes('come close') || low.includes('تعال')) return walkTo('come_here');
-    if (low.includes('sit') || low.includes('اجلس')) return setPosture('sit');
-    if (low.includes('crouch')) return setPosture('crouch');
-    if (low.includes('kneel')) return setPosture('kneel');
-    if (low.includes('lay') || low.includes('lie') || low.includes('استلق')) return setPosture(low.includes('front') || low.includes('chest') ? 'lay_front' : 'lay_back');
-    if (low.includes('stand')) return setPosture('stand');
-    if (low.includes('point') || low.includes('show me') || low.includes('أشر')) {
+    if (has('choose robot') || has('change robot')) { openRobotPickerModal(); return { ok: true }; }
+    if (has('load robot')) return await loadRobotModel(raw.replace(/.*load\s+robot\s*/i, '').trim() || DEFAULT_XBOT_URL);
+    if (has('ik handles')) { const v = setHandlesVisible(!has('hide') && !has('off')); APP.ui?.toast?.(`IK Handles: ${v ? 'ON' : 'OFF'}`); return { ok: true, visible: v }; }
+    if (has('copy me')) { robot.copyTeacherActive = !has('off') && !has('stop'); if (!robot.copyTeacherActive) relaxPose(); APP.ui?.toast?.(`Copy Me: ${robot.copyTeacherActive ? 'ON' : 'OFF'}`); return { ok: true }; }
+    if (has('reset robot')) { robot.worldPos.set(0.45, 0, -1.65); robot.bodyYaw = -0.25; followUser(false); relaxPose(true); return { ok: true }; }
+    if (has('stop following')) { followUser(false); return { ok: true }; }
+    if (has('follow')) { followUser(true); return { ok: true }; }
+    if (has('handshake') || has('shake hands') || low.includes('صافحني')) return offerHandshake();
+    if (has('lean')) return leanAgainstWall();
+    if (has('relax')) { followUser(false); return relaxPose(true); }
+    if (has('turn around') || low.includes('استدر')) return turnTo('around');
+    if (has('turn left')) return turnTo('left');
+    if (has('turn right')) return turnTo('right');
+    if (has('come here') || has('come close') || low.includes('تعال')) return walkTo('come_here');
+    if (has('sit') || low.includes('اجلس')) return setPosture('sit');
+    if (has('crouch')) return setPosture('crouch');
+    if (has('kneel')) return setPosture('kneel');
+    if (has('lay') || has('lie') || low.includes('استلق')) return setPosture(has('front') || has('chest') ? 'lay_front' : 'lay_back');
+    if (has('stand')) return setPosture('stand');
+    if (has('point') || has('show me') || low.includes('أشر')) {
       const cleaned = low.replace(/.*?(point\s*(at|to)?|show\s*me|أشر\s*(الى|إلى)?)\s*/i, '').replace(/\b(to show me|for me|please)\b/gi, '').trim();
       return pointAt(cleaned || 'latest');
     }
-    if (low.includes('pick up') || low.includes('grab') || low.includes('امسك')) return interactPhysics('pick_up', low.replace(/.*?(pick up|grab|امسك)\s*/i, '').trim() || 'latest');
-    if (low.includes('hand me') || low.includes('give me') || low.includes('اعطني')) return interactPhysics('hand_to_teacher', 'latest');
-    if (low.includes('kick') || low.includes('اركل')) return interactPhysics('kick', low.replace(/.*?(kick|اركل)\s*/i, '').trim() || 'latest');
-    if (low.includes('release') || low.includes('drop') || low.includes('اترك')) return interactPhysics('release');
-    if (low.includes('wave') || low.includes('لوح')) return improviseMotion('wave', [{ duration: 0.30, right_arm: { forward: 0.28, side: 0.36, up: 1.54, palm: 'forward', fingers: 'open' } }, { duration: 0.22, right_arm: { forward: 0.28, side: 0.44, up: 1.58, palm: 'forward', fingers: 'open' } }, { duration: 0.22, right_arm: { forward: 0.28, side: 0.28, up: 1.52, palm: 'forward', fingers: 'open' } }], false, false);
-    if (low.includes('off') || low.includes('hide')) { setEnabled(false); return { ok: true }; }
+    if (has('pick up') || has('grab') || low.includes('امسك')) return interactPhysics('pick_up', low.replace(/.*?(pick up|grab|امسك)\s*/i, '').trim() || 'latest');
+    if (has('hand me') || has('give me') || low.includes('اعطني')) return interactPhysics('hand_to_teacher', 'latest');
+    if (has('kick') || low.includes('اركل')) return interactPhysics('kick', low.replace(/.*?(kick|اركل)\s*/i, '').trim() || 'latest');
+    if (has('release') || has('drop') || low.includes('اترك')) return interactPhysics('release');
+    if (has('wave') || low.includes('لوح')) return improviseMotion('wave', [{ duration: 0.30, right_arm: { forward: 0.28, side: 0.36, up: 1.54, palm: 'forward', fingers: 'open' } }, { duration: 0.22, right_arm: { forward: 0.28, side: 0.44, up: 1.58, palm: 'forward', fingers: 'open' } }, { duration: 0.22, right_arm: { forward: 0.28, side: 0.28, up: 1.52, palm: 'forward', fingers: 'open' } }], false, false);
+    if (has('off') || has('hide')) { setEnabled(false); return { ok: true }; }
     return { ok: true, message: 'Humanoid robot active.' };
   });
 
