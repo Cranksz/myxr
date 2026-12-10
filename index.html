@@ -36,8 +36,8 @@
     #hud-root .interactive { pointer-events: auto; }
     .glass {
       background: var(--bg-glass);
-      backdrop-filter: blur(14px);
-      -webkit-backdrop-filter: blur(14px);
+      backdrop-filter: blur(6px);
+      -webkit-backdrop-filter: blur(6px);
       border: 1px solid var(--border-glass);
       border-radius: 14px;
       box-shadow: 0 8px 32px rgba(0,0,0,0.45);
@@ -252,11 +252,11 @@
       preserveDrawingBuffer: true,
       powerPreference: 'high-performance'
     });
-    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.5));
     renderer.setSize(window.innerWidth, window.innerHeight);
     renderer.outputColorSpace = THREE.SRGBColorSpace;
     renderer.shadowMap.enabled = true;
-    renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    renderer.shadowMap.type = THREE.PCFShadowMap;
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
     renderer.toneMappingExposure = 1.08;
     renderer.xr.enabled = true;
@@ -319,8 +319,11 @@
     });
     physicsWorld.broadphase = new CANNON.SAPBroadphase(physicsWorld);
     physicsWorld.allowSleep = true;
-    physicsWorld.solver.iterations = 12;
-    physicsWorld.solver.tolerance = 0.001;
+    // Split solver resolves resting piles island-by-island: steadier stacks and less work per step
+    const gsSolver = new CANNON.GSSolver();
+    gsSolver.iterations = 12;
+    gsSolver.tolerance = 0.001;
+    physicsWorld.solver = new CANNON.SplitSolver(gsSolver);
 
     const physDefaultMat = new CANNON.Material('default');
     const physFloorMat = new CANNON.Material('floor');
@@ -337,6 +340,11 @@
       contactEquationRelaxation: 4
     }));
 
+    // Physics always advances in fixed 60 Hz steps; meshes are drawn between the last two physics states (interpolation),
+    // so motion stays smooth whatever the headset/display refresh rate is.
+    const PHYS_DT = 1 / 60;
+    let physAcc = 0;
+    let physAlpha = 1;
     const floorBody = new CANNON.Body({ mass: 0, material: physFloorMat });
     floorBody.addShape(new CANNON.Plane());
     floorBody.quaternion.setFromEuler(-Math.PI / 2, 0, 0);
@@ -769,7 +777,8 @@
         body.addShape(new CANNON.Sphere(Math.max(0.025, maxD * 0.5)));
       } else if (isCylinder) {
         const r = Math.max(0.02, Math.max(sx, sz) * 0.5);
-        body.addShape(new CANNON.Cylinder(r, r, sy, 12));
+        // cannon-es cylinders run along local Z; rotate so they stand upright like the mesh (was lying on their side)
+        body.addShape(new CANNON.Cylinder(r, r, sy, 12), new CANNON.Vec3(0, 0, 0), new CANNON.Quaternion().setFromEuler(Math.PI / 2, 0, 0));
       } else {
         body.addShape(new CANNON.Box(new CANNON.Vec3(sx * 0.5, sy * 0.5, sz * 0.5)));
       }
@@ -787,6 +796,8 @@
       ent.physics._lastSyncedPos = ent.group.position.clone();
       ent.physics._lastSyncedQuat = ent.group.quaternion.clone();
       ent.physics._lastSyncedVel = ent.physics.vel.clone();
+      ent.physics._prevPos = new THREE.Vector3(body.position.x, body.position.y, body.position.z);
+      ent.physics._prevQuat = new THREE.Quaternion(body.quaternion.x, body.quaternion.y, body.quaternion.z, body.quaternion.w);
       ent.physics._wasHeld = false;
       ent.physics.body = body;
 
@@ -805,21 +816,36 @@
         ent.group.position.z + _rbOffTmp.z
       );
       body.quaternion.set(ent.group.quaternion.x, ent.group.quaternion.y, ent.group.quaternion.z, ent.group.quaternion.w);
+      if (ent.physics._prevPos) {
+        ent.physics._prevPos.set(body.position.x, body.position.y, body.position.z);
+        ent.physics._prevQuat.set(body.quaternion.x, body.quaternion.y, body.quaternion.z, body.quaternion.w);
+      }
       if (wake && body.type === CANNON.Body.DYNAMIC) body.wakeUp();
       ent.physics._lastSyncedPos.copy(ent.group.position);
       ent.physics._lastSyncedQuat.copy(ent.group.quaternion);
     }
 
+    const _rbIPos = new THREE.Vector3(), _rbIQuat = new THREE.Quaternion(), _rbCurQuat = new THREE.Quaternion();
     function syncCannonBodyToGroup(ent) {
       const body = ent?.physics?.body;
       if (!body) return;
-      ent.group.quaternion.set(body.quaternion.x, body.quaternion.y, body.quaternion.z, body.quaternion.w);
+      // Interpolate between the last two physics states so motion is smooth between 60 Hz steps
+      const pp = ent.physics._prevPos, pq = ent.physics._prevQuat;
+      const cp = body.position, cq = body.quaternion;
+      if (pp && pq && physAlpha < 1) {
+        _rbIPos.set(pp.x + (cp.x - pp.x) * physAlpha, pp.y + (cp.y - pp.y) * physAlpha, pp.z + (cp.z - pp.z) * physAlpha);
+        _rbIQuat.copy(pq).slerp(_rbCurQuat.set(cq.x, cq.y, cq.z, cq.w), physAlpha);
+      } else {
+        _rbIPos.set(cp.x, cp.y, cp.z);
+        _rbIQuat.set(cq.x, cq.y, cq.z, cq.w);
+      }
+      ent.group.quaternion.copy(_rbIQuat);
       const lc = ent.meta?.localCenter || _rbSizeTmp.set(0, 0, 0);
       _rbOffTmp.copy(lc).applyQuaternion(ent.group.quaternion);
       ent.group.position.set(
-        body.position.x - _rbOffTmp.x,
-        body.position.y - _rbOffTmp.y,
-        body.position.z - _rbOffTmp.z
+        _rbIPos.x - _rbOffTmp.x,
+        _rbIPos.y - _rbOffTmp.y,
+        _rbIPos.z - _rbOffTmp.z
       );
       ent.group.updateMatrixWorld(true);
       ent.physics.vel.set(body.velocity.x, body.velocity.y, body.velocity.z);
@@ -3127,16 +3153,24 @@
         slot.justGripped = slot.gripping && !prevGrip;
 
         if (slot.active && (entry.ctrl?.visible || !slot.isHand)) {
-          let beamLen = 3.0, hitPoint = null;
-          xrRaycaster.set(slot.rayOrigin, slot.rayDir);
-          const targets = [
-            ...Array.from(APP.pokeTargets).filter(isObjVisible),
-            ...APP.entities.filter(e => e && e.group?.parent && e.grabbable && !e._drawingInProgress && !e._drawingLocked && isObjVisible(e.group)).map(e => e.group)
-          ];
-          if (targets.length) {
-            const hits = xrRaycaster.intersectObjects(targets, true).filter(h => h.object !== slot.rayLine && h.object !== slot.hitDot);
-            if (hits.length && hits[0].distance < 5.0) { beamLen = Math.max(0.05, hits[0].distance); hitPoint = hits[0].point; }
+          // Recursive cast runs every other frame per hand (alternating) and reuses the last hit in between
+          const castNow = slot._beamLen === undefined || ((APP._frameNo || 0) % 2) === (slot === APP.hands.left ? 0 : 1);
+          if (castNow) {
+            xrRaycaster.set(slot.rayOrigin, slot.rayDir);
+            const targets = [
+              ...Array.from(APP.pokeTargets).filter(isObjVisible),
+              ...APP.entities.filter(e => e && e.group?.parent && e.grabbable && !e._drawingInProgress && !e._drawingLocked && isObjVisible(e.group)).map(e => e.group)
+            ];
+            let hit = null;
+            if (targets.length) {
+              const hits = xrRaycaster.intersectObjects(targets, true).filter(h => h.object !== slot.rayLine && h.object !== slot.hitDot);
+              if (hits.length && hits[0].distance < 5.0) hit = hits[0];
+            }
+            slot._beamLen = hit ? Math.max(0.05, hit.distance) : 3.0;
+            slot._beamHit = hit ? (slot._beamHit || new THREE.Vector3()).copy(hit.point) : null;
           }
+          beamLen = slot._beamLen;
+          hitPoint = slot._beamHit;
 
           slot.rayLine.visible = true;
           slot.rayLine.position.copy(slot.rayOrigin); slot.rayLine.quaternion.copy(slot.rayQuat); slot.rayLine.scale.set(1, 1, beamLen);
@@ -3249,15 +3283,19 @@
           if (ent.physics?.grounded && _capToC.y < 0) _capToC.y = 0;
           if (_capToC.lengthSq() > 1e-8) _capToC.normalize();
           const pen = minR - Math.sqrt(dSq);
-          ent.group.position.addScaledVector(_capToC, pen);
+          const pbody = ent.physics.body;
+          if (pbody && pbody.type === CANNON.Body.DYNAMIC) {
+            const sp = Math.min(1.5, pen * 6);
+            pbody.velocity.x += _capToC.x * sp;
+            pbody.velocity.y += _capToC.y * sp;
+            pbody.velocity.z += _capToC.z * sp;
+            pbody.wakeUp();
+          }
           _objCenter.addScaledVector(_capToC, pen);
           pushed = true;
         }
       }
-      if (pushed) {
-        ent.group.updateMatrixWorld(true);
-        syncGroupToCannonBody(ent, true);
-      }
+      // pushed bodies are moved by physics on the next step; no direct mesh teleport
     }
 
     function stepPhysics(dt) {
@@ -3371,7 +3409,22 @@
       }
 
       // 3. Step real physics world (fixed 60Hz substeps for rock-solid stacking & collisions)
-      physicsWorld.step(1 / 60, Math.min(dt, 0.05), 4);
+      physAcc = Math.min(physAcc + Math.min(dt, 0.1), PHYS_DT * 5);
+      let physSteps = 0;
+      while (physAcc >= PHYS_DT && physSteps < 4) {
+        for (let i = 0; i < APP.entities.length; i++) {
+          const pe = APP.entities[i];
+          const pb = pe.physics?.body;
+          if (pb && pe.physics._prevPos) {
+            pe.physics._prevPos.set(pb.position.x, pb.position.y, pb.position.z);
+            pe.physics._prevQuat.set(pb.quaternion.x, pb.quaternion.y, pb.quaternion.z, pb.quaternion.w);
+          }
+        }
+        physicsWorld.step(PHYS_DT);
+        physAcc -= PHYS_DT;
+        physSteps++;
+      }
+      physAlpha = Math.min(1, physAcc / PHYS_DT);
 
       // 4. Sync Cannon -> Three.js & check robot torso/leg capsules
       for (let i = 0; i < APP.entities.length; i++) {
@@ -3538,6 +3591,7 @@
     const clock = new THREE.Clock();
     renderer.setAnimationLoop((time, frame) => {
       const dt = Math.min(clock.getDelta(), 0.05);
+      APP._frameNo = (APP._frameNo || 0) + 1;
       APP.updateHeadPose();
 
       const refSpace = renderer.xr.isPresenting ? renderer.xr.getReferenceSpace() : null;
@@ -3552,7 +3606,7 @@
 
       if (renderer.xr.isPresenting) {
         const nowMs = performance.now();
-        const periodicLive = APP.bot?.isLiveConnected?.() && !APP.botSpeaking && (nowMs - _lastVisionRenderMs > 1800);
+        const periodicLive = APP.bot?.isLiveConnected?.() && !APP.botSpeaking && (nowMs - _lastVisionRenderMs > 4000);
         if (APP._visionCaptureWanted || periodicLive) {
           APP._visionCaptureWanted = false;
           const b64 = _renderVisionPass(APP._visionFromRobotEye);
