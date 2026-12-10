@@ -313,27 +313,27 @@
       });
     } catch (_) {}
 
-    // Real RigidBody Physics World (cannon-es)
+    // Real RigidBody Physics World (cannon-es tuned for small-object & compound-tube stability)
     const physicsWorld = new CANNON.World({
       gravity: new CANNON.Vec3(0, -9.81, 0)
     });
     physicsWorld.broadphase = new CANNON.SAPBroadphase(physicsWorld);
     physicsWorld.allowSleep = true;
-    physicsWorld.solver.iterations = 12;
-    physicsWorld.solver.tolerance = 0.001;
+    physicsWorld.solver.iterations = 18;
+    physicsWorld.solver.tolerance = 0.0008;
 
     const physDefaultMat = new CANNON.Material('default');
     const physFloorMat = new CANNON.Material('floor');
     physicsWorld.defaultContactMaterial = new CANNON.ContactMaterial(physDefaultMat, physDefaultMat, {
-      friction: 0.55,
-      restitution: 0.22,
-      contactEquationStiffness: 1e7,
+      friction: 0.62,
+      restitution: 0.18,
+      contactEquationStiffness: 2e6,
       contactEquationRelaxation: 4
     });
     physicsWorld.addContactMaterial(new CANNON.ContactMaterial(physFloorMat, physDefaultMat, {
-      friction: 0.68,
-      restitution: 0.24,
-      contactEquationStiffness: 1e7,
+      friction: 0.72,
+      restitution: 0.20,
+      contactEquationStiffness: 2e6,
       contactEquationRelaxation: 4
     }));
 
@@ -691,6 +691,12 @@
     const _rbQuatTmp = new THREE.Quaternion();
     const _rbOffTmp = new THREE.Vector3();
     const _rbSizeTmp = new THREE.Vector3();
+    const _tubeYUp = new THREE.Vector3(0, 1, 0);
+    const _tubePtA = new THREE.Vector3();
+    const _tubePtB = new THREE.Vector3();
+    const _tubeDir = new THREE.Vector3();
+    const _tubeMid = new THREE.Vector3();
+    const _tubeQuat = new THREE.Quaternion();
 
     function computeLocalGeometryMetrics(group) {
       _rbPosTmp.copy(group.position);
@@ -743,9 +749,13 @@
       ent.meta.halfHeight = sy * 0.5;
       ent.physics.radius = Math.max(0.04, Math.min(sx, sz) * 0.45);
 
+      const tubePts = ent.meta?.tubePointsLocal;
+      const isTubeCompound = Array.isArray(tubePts) && tubePts.length >= 2;
+      const isSmallObj = isTubeCompound || Math.min(sx, sy, sz) < 0.095;
+
       const isStatic = !!ent.meta?.isStatic;
       const vol = sx * sy * sz;
-      const massVal = isStatic ? 0 : (Number.isFinite(ent.physics.mass) ? Math.max(0.15, ent.physics.mass) : Math.max(0.25, Math.min(18, 0.35 + vol * 16.0)));
+      const massVal = isStatic ? 0 : (Number.isFinite(ent.physics.mass) && ent.physics.mass > 0 ? Math.max(0.20, ent.physics.mass) : Math.max(0.28, Math.min(18, 0.35 + vol * 16.0)));
       ent.physics._mass = massVal;
       ent.physics.mass = massVal;
 
@@ -753,25 +763,70 @@
         mass: massVal,
         type: isStatic ? CANNON.Body.STATIC : CANNON.Body.DYNAMIC,
         material: physDefaultMat,
-        linearDamping: ent.physics.gravity ? 0.08 : 0.65,
-        angularDamping: ent.physics.gravity ? 0.18 : 0.65,
+        linearDamping: ent.physics.gravity ? (isSmallObj ? 0.16 : 0.08) : 0.65,
+        angularDamping: ent.physics.gravity ? (isSmallObj ? 0.28 : 0.18) : 0.65,
         allowSleep: !isStatic,
-        sleepSpeedLimit: 0.12,
-        sleepTimeLimit: 0.45
+        sleepSpeedLimit: isSmallObj ? 0.16 : 0.12,
+        sleepTimeLimit: isSmallObj ? 0.35 : 0.45
       });
 
-      const nameLow = `${ent.name || ''} ${ent.category || ''}`.toLowerCase();
-      const minD = Math.min(sx, sy, sz), maxD = Math.max(sx, sy, sz);
-      const isSphere = (m.hasSphereGeo || /\b(ball|sphere|orb)\b/.test(nameLow)) && (minD / maxD > 0.76);
-      const isCylinder = !isSphere && (m.hasCylinderGeo || /\b(cup|mug|bottle|can|barrel|cylinder|jar)\b/.test(nameLow)) && (Math.abs(sx - sz) / Math.max(sx, sz) < 0.22);
+      if (isTubeCompound) {
+        const tubeRad = Math.max(0.008, Number(ent.meta?.brushRadius) || 0.012);
+        const minSeg = Math.max(0.018, tubeRad * 1.65);
+        const simp = [tubePts[0]];
+        for (let i = 1; i < tubePts.length - 1; i++) {
+          const prev = simp[simp.length - 1];
+          const dx = tubePts[i].x - prev.x, dy = tubePts[i].y - prev.y, dz = tubePts[i].z - prev.z;
+          if (dx * dx + dy * dy + dz * dz >= minSeg * minSeg) simp.push(tubePts[i]);
+        }
+        simp.push(tubePts[tubePts.length - 1]);
 
-      if (isSphere) {
-        body.addShape(new CANNON.Sphere(Math.max(0.025, maxD * 0.5)));
-      } else if (isCylinder) {
-        const r = Math.max(0.02, Math.max(sx, sz) * 0.5);
-        body.addShape(new CANNON.Cylinder(r, r, sy, 12));
+        let finalPts = simp;
+        if (simp.length > 28) {
+          finalPts = [simp[0]];
+          const stride = (simp.length - 1) / 26;
+          for (let k = 1; k < 26; k++) finalPts.push(simp[Math.round(k * stride)]);
+          finalPts.push(simp[simp.length - 1]);
+        }
+
+        for (let i = 0; i < finalPts.length; i++) {
+          const p = finalPts[i];
+          body.addShape(
+            new CANNON.Sphere(tubeRad),
+            new CANNON.Vec3(p.x - m.localCenter.x, p.y - m.localCenter.y, p.z - m.localCenter.z)
+          );
+          if (i < finalPts.length - 1) {
+            _tubePtA.set(p.x, p.y, p.z);
+            _tubePtB.set(finalPts[i + 1].x, finalPts[i + 1].y, finalPts[i + 1].z);
+            _tubeDir.subVectors(_tubePtB, _tubePtA);
+            const segLen = _tubeDir.length();
+            if (segLen > tubeRad * 0.45) {
+              _tubeDir.divideScalar(segLen);
+              _tubeQuat.setFromUnitVectors(_tubeYUp, _tubeDir);
+              _tubeMid.addVectors(_tubePtA, _tubePtB).multiplyScalar(0.5).sub(m.localCenter);
+              const boxHalf = tubeRad * 0.88;
+              body.addShape(
+                new CANNON.Box(new CANNON.Vec3(boxHalf, segLen * 0.5, boxHalf)),
+                new CANNON.Vec3(_tubeMid.x, _tubeMid.y, _tubeMid.z),
+                new CANNON.Quaternion(_tubeQuat.x, _tubeQuat.y, _tubeQuat.z, _tubeQuat.w)
+              );
+            }
+          }
+        }
       } else {
-        body.addShape(new CANNON.Box(new CANNON.Vec3(sx * 0.5, sy * 0.5, sz * 0.5)));
+        const nameLow = `${ent.name || ''} ${ent.category || ''}`.toLowerCase();
+        const minD = Math.min(sx, sy, sz), maxD = Math.max(sx, sy, sz);
+        const isSphere = (m.hasSphereGeo || /\b(ball|sphere|orb)\b/.test(nameLow)) && (minD / maxD > 0.76);
+        const isCylinder = !isSphere && (m.hasCylinderGeo || /\b(cup|mug|bottle|can|barrel|cylinder|jar)\b/.test(nameLow)) && (Math.abs(sx - sz) / Math.max(sx, sz) < 0.22);
+
+        if (isSphere) {
+          body.addShape(new CANNON.Sphere(Math.max(0.025, maxD * 0.5)));
+        } else if (isCylinder) {
+          const r = Math.max(0.02, Math.max(sx, sz) * 0.5);
+          body.addShape(new CANNON.Cylinder(r, r, sy, 12));
+        } else {
+          body.addShape(new CANNON.Box(new CANNON.Vec3(sx * 0.5, sy * 0.5, sz * 0.5)));
+        }
       }
 
       // Sync initial world center of mass from Three.js group
@@ -786,7 +841,7 @@
 
       ent.physics._lastSyncedPos = ent.group.position.clone();
       ent.physics._lastSyncedQuat = ent.group.quaternion.clone();
-      ent.physics._lastSyncedVel = ent.physics.vel.clone();
+      ent.physics._lastSyncedVel = ent.physics.vel ? ent.physics.vel.clone() : new THREE.Vector3();
       ent.physics._wasHeld = false;
       ent.physics.body = body;
 
@@ -865,7 +920,7 @@
           gravity: resolvedGrav,
           vel: opts.velocity ? opts.velocity.clone() : new THREE.Vector3(),
           angVel: new THREE.Vector3(),
-          bounce: opts.restitution ?? 0.24,
+          bounce: opts.restitution ?? 0.22,
           friction: 0.65,
           mass: opts.mass ?? undefined,
           radius: 0.12,
@@ -1084,7 +1139,6 @@
         if (opts.position) group.position.copy(opts.position);
         else if (group.position.lengthSq() < 0.0001) {
           group.position.copy(APP.getSpawnPosition(opts.distance || 1.1, !isFloating));
-          // Slight drop height if dynamic gravity is active so you see natural settling unless positioned explicitly
           if (hasDynamicGrav && !skipGround && !isStaticFlag) group.position.y = Math.max(group.position.y, 0.05);
         }
 
@@ -1097,7 +1151,7 @@
           physics: {
             gravity: isStaticFlag ? false : hasDynamicGrav,
             enabled: physEnabled,
-            bounce: udPhys.bounce ?? opts.bounce ?? 0.24,
+            bounce: udPhys.bounce ?? opts.bounce ?? 0.22,
             friction: udPhys.friction ?? opts.friction ?? 0.65,
             mass: udPhys.mass ?? opts.mass
           },
@@ -2365,7 +2419,6 @@
 
     async function discoverInstructionFiles() {
       const found = new Set();
-      // Local parallel HEAD probe first (much faster than unauthenticated GitHub REST API)
       await Promise.all(Array.from({ length: 12 }, (_, idx) => {
         const name = `instruction${idx + 1}.txt`;
         if (typeof APP.sandboxFiles[name] === 'string') { found.add(name); return Promise.resolve(); }
@@ -3189,7 +3242,6 @@
         }
       }
 
-      // Sync horizontal XR planes above floor (e.g. real-world tables/desks in Quest AR)
       if (APP.xrMode !== 'none') {
         const horiz = APP.planes.filter(p => p.orientation === 'horizontal' && p.pos.y > 0.12);
         while (xrPlaneBodies.length > horiz.length) {
@@ -3329,12 +3381,20 @@
             syncGroupToCannonBody(ent, true);
             ent.physics._lastSyncedVel.copy(ent.physics.vel);
             continue;
+          } else {
+            body.type = CANNON.Body.STATIC;
+            body.mass = 0;
+            body.updateMassProperties();
+            body.collisionResponse = true;
+            body.velocity.set(0, 0, 0);
+            body.angularVelocity.set(0, 0, 0);
+            syncGroupToCannonBody(ent, false);
+            continue;
           }
         }
 
         if (ent.meta?.isStatic) continue;
 
-        // Detect if external code (robot hand contact, IK placement, etc.) moved group or modified vel
         const posMoved = ent.group.position.distanceToSquared(ent.physics._lastSyncedPos) > 1e-6;
         const quatDot = Math.abs(ent.group.quaternion.dot(ent.physics._lastSyncedQuat));
         if (posMoved || quatDot < 0.99995) {
@@ -3347,7 +3407,6 @@
           ent.physics._lastSyncedVel.copy(ent.physics.vel);
         }
 
-        // Transfer spin queued by bot.txt BVH contact physics into Cannon angular velocity
         const rotSt = ent.group.userData?._handRotState;
         if (rotSt && rotSt.angVel.lengthSq() > 0.02) {
           body.angularVelocity.x += rotSt.angVel.x;
@@ -3357,7 +3416,7 @@
           body.wakeUp();
         }
 
-        // Respect runtime gravity flag
+        const isSmall = !!(ent.meta?.tubePointsLocal?.length || ent.meta?.halfHeight < 0.05);
         if (!ent.physics.gravity) {
           body.linearDamping = 0.65;
           body.angularDamping = 0.65;
@@ -3365,19 +3424,23 @@
             body.force.y += body.mass * 9.81;
           }
         } else {
-          body.linearDamping = 0.06;
-          body.angularDamping = 0.16;
+          body.linearDamping = isSmall ? 0.16 : 0.06;
+          body.angularDamping = isSmall ? 0.28 : 0.16;
         }
       }
 
-      // 3. Step real physics world (fixed 60Hz substeps for rock-solid stacking & collisions)
-      physicsWorld.step(1 / 60, Math.min(dt, 0.05), 4);
+      // 3. Step real physics world (fixed 60Hz substeps for rock-solid stacking & compound collisions)
+      physicsWorld.step(1 / 60, Math.min(dt, 0.05), 5);
 
       // 4. Sync Cannon -> Three.js & check robot torso/leg capsules
       for (let i = 0; i < APP.entities.length; i++) {
         const ent = APP.entities[i];
         if (ent.isHeld || ent.heldByBot || ent._drawingInProgress || ent._drawingLocked || ent.meta?.verletRope || ent.meta?.isStatic) continue;
         if (!ent.physics.enabled || !ent.physics.body) continue;
+
+        const b = ent.physics.body;
+        if (b.velocity.lengthSquared() > 144) b.velocity.scale(12 / b.velocity.length(), b.velocity);
+        if (b.angularVelocity.lengthSquared() > 400) b.angularVelocity.scale(20 / b.angularVelocity.length(), b.angularVelocity);
 
         syncCannonBodyToGroup(ent);
 
@@ -3582,4 +3645,3 @@
   </script>
 </body>
 </html>
-
