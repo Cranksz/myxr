@@ -1,14 +1,15 @@
+
 # ======================================================================
-# toolbar.txt — Holographic Arabic Main Toolbar + Mini-Toolbars (v3.0)
-#   - High-Tech Holographic 3D Boards + Organized Arabic 2D Dock
-#   - Pinch + Direct Index-Finger Tap Interaction
-#   - 3D Lower-Corner Grab Handles (1-Hand 6DOF & 2-Hand Real-Board Hold)
-#   - VR Joystick Locomotion, Grab Push/Pull & Full GitHub .txt Editor
+# toolbar.txt — Holographic Arabic Main Toolbar + Mini-Toolbars (v4.0)
+#   - Organized Holo 3D Boards + Clean Arabic 2D Dock
+#   - Drawing Brushes: Rusty Steel, Rope (Verlet Physics), Light, Glass, Dense Smoke
+#   - Zero Hand Collision While Still Drawing + Dynamic-vs-Static Physics
+#   - 3D Lower-Corner Grab Handles, VR Locomotion & Full GitHub .txt Editor
 # ======================================================================
 
 @ability: toolbar_hud_and_github
 @autorun
-@desc: Holographic Arabic Main Toolbar & Mini-Toolbars with pinch + index-finger tap, 3D lower-corner board grabbing, VR locomotion, and GitHub .txt editor.
+@desc: Holographic Arabic Main Toolbar & Mini-Toolbars with multi-brush 3D drawing (metal, rope, light, glass, dense smoke), dynamic-vs-static physics, pinch + index-finger tap, 3D corner board grabbing, VR locomotion, and GitHub .txt editor.
 @match: toolbar | vr menu | spatial menu | github editor | edit scripts | open menu | draw tool | القائمة | محرر جيتهب | الشريط
 @code:
 (function () {
@@ -126,8 +127,7 @@
           tmpJoyDir.copy(g.position);
           if (tmpJoyDir.lengthSq() < 0.0001) tmpJoyDir.set(0, 0, -1);
           else tmpJoyDir.normalize();
-          const curDist = g.position.length();
-          const nextDist = clamp(curDist + deltaDist, 0.08, 4.5);
+          const nextDist = clamp(g.position.length() + deltaDist, 0.08, 4.5);
           g.position.copy(tmpJoyDir).multiplyScalar(nextDist);
         } else {
           if (hand.rayDir && hand.rayDir.lengthSq() > 0.01) tmpJoyDir.copy(hand.rayDir).normalize();
@@ -135,12 +135,8 @@
           else tmpJoyDir.set(0, 0, -1);
 
           g.position.addScaledVector(tmpJoyDir, deltaDist);
-          if (typeof heldEnt.grabDistance === 'number') {
-            heldEnt.grabDistance = clamp(heldEnt.grabDistance + deltaDist, 0.12, 4.5);
-          }
-          if (typeof hand.grabDistance === 'number') {
-            hand.grabDistance = clamp(hand.grabDistance + deltaDist, 0.12, 4.5);
-          }
+          if (typeof heldEnt.grabDistance === 'number') heldEnt.grabDistance = clamp(heldEnt.grabDistance + deltaDist, 0.12, 4.5);
+          if (typeof hand.grabDistance === 'number') hand.grabDistance = clamp(hand.grabDistance + deltaDist, 0.12, 4.5);
         }
         continue;
       }
@@ -199,8 +195,7 @@
     if (btns && btns.length > 0) {
       const b0 = btns[0], b1 = btns[1];
       trig = !!(b0 && (b0.pressed || b0.value > 0.35));
-      if (b1) grip = !!(b1.pressed || b1.value > 0.35);
-      else grip = false;
+      grip = b1 ? !!(b1.pressed || b1.value > 0.35) : false;
     }
 
     if (hand.isHand && hand.fingerTips?.index && hand.fingerTips?.thumb) {
@@ -263,196 +258,953 @@
   }
 
   // ====================================================================
-  // 1. NATIVE 3D VR DRAWING TOOL
+  // 1. PROCEDURAL PBR BRUSH TEXTURES & MATERIALS
+  //    Styles: 'metal' (Grey-White Steel + Realistic Rust), 'rope',
+  //            'light' (Neon Plasma), 'glass' (Crystal), 'smoke' (Dense)
   // ====================================================================
-  const DRAW_COLORS = ['#f0f2f4', '#00f0b4', '#38bdf8', '#ef4444', '#f59e0b', '#a855f7'];
-  const DRAW_SIZE_MIN = 0.0015;
+  const DRAW_COLORS = ['#f4f7fa', '#00f0b4', '#38bdf8', '#ef4444', '#f59e0b', '#a855f7'];
+  const BRUSH_STYLES = [
+    { id: 'metal', label: '⚙️ معدن', short: 'معدن' },
+    { id: 'rope',  label: '🪢 حبل',  short: 'حبل' },
+    { id: 'light', label: '💡 ضوء',  short: 'ضوء' },
+    { id: 'glass', label: '💎 زجاج', short: 'زجاج' },
+    { id: 'smoke', label: '💨 دخان', short: 'دخان' }
+  ];
+  const DRAW_SIZE_MIN = 0.002;
   const DRAW_SIZE_MAX = 0.060;
 
-  // Static, physically-scaled weathered steel: grey metal, irregular rust,
-  // fine scratches and shallow pits. Textures are generated once and cloned
-  // per stroke so extending one stroke never changes another stroke's UV scale.
   let DRAW_RUST_TEXTURES = null;
   function getDrawingRustTextures() {
     if (DRAW_RUST_TEXTURES) return DRAW_RUST_TEXTURES;
     const size = 512;
-    const colorCanvas = document.createElement('canvas');
-    const bumpCanvas = document.createElement('canvas');
-    colorCanvas.width = colorCanvas.height = bumpCanvas.width = bumpCanvas.height = size;
-    const colorCtx = colorCanvas.getContext('2d');
-    const bumpCtx = bumpCanvas.getContext('2d');
-    const colorImg = colorCtx.createImageData(size, size);
-    const bumpImg = bumpCtx.createImageData(size, size);
+    const cCan = document.createElement('canvas');
+    const bCan = document.createElement('canvas');
+    const rCan = document.createElement('canvas');
+    const mCan = document.createElement('canvas');
+    cCan.width = cCan.height = bCan.width = bCan.height = rCan.width = rCan.height = mCan.width = mCan.height = size;
+
+    const cCtx = cCan.getContext('2d');
+    const bCtx = bCan.getContext('2d');
+    const rCtx = rCan.getContext('2d');
+    const mCtx = mCan.getContext('2d');
+
+    const cImg = cCtx.createImageData(size, size);
+    const bImg = bCtx.createImageData(size, size);
+    const rImg = rCtx.createImageData(size, size);
+    const mImg = mCtx.createImageData(size, size);
+
     let seed = 0x5f3759df;
     const rand = () => { seed = (seed * 1664525 + 1013904223) >>> 0; return seed / 4294967296; };
+
+    // Multi-scale irregular rust clusters (bright rust core, flaky sienna ring, dark oxide pit centers)
     const rustSpots = [];
-    for (let i = 0; i < 64; i++) rustSpots.push({
-      x: rand() * size, y: rand() * size,
-      rx: 6 + rand() * 29, ry: 4 + rand() * 20,
-      strength: 0.72 + rand() * 0.28
-    });
-    for (let y = 0; y < size; y++) for (let x = 0; x < size; x++) {
-      const i = (y * size + x) * 4;
-      const fine = rand() - 0.5;
-      const grain = (Math.sin(x * 0.31 + Math.sin(y * 0.09) * 1.7) + Math.sin(y * 0.27 + x * 0.045)) * 2.2;
-      let rust = 0;
-      for (let k = 0; k < rustSpots.length; k++) {
-        const a = rustSpots[k], dx = Math.min(Math.abs(x-a.x), size-Math.abs(x-a.x)) / a.rx;
-        const dy = Math.min(Math.abs(y-a.y), size-Math.abs(y-a.y)) / a.ry;
-        const d = Math.sqrt(dx*dx + dy*dy);
-        if (d < 1.25) rust = Math.max(rust, Math.max(0, 1 - d/1.25) * a.strength);
+    for (let i = 0; i < 42; i++) {
+      rustSpots.push({
+        x: rand() * size, y: rand() * size,
+        rx: 12 + rand() * 38, ry: 8 + rand() * 26,
+        freq: 0.14 + rand() * 0.16,
+        phase: rand() * Math.PI * 2,
+        strength: 0.78 + rand() * 0.22
+      });
+    }
+    // Micro rust flecks
+    for (let i = 0; i < 85; i++) {
+      rustSpots.push({
+        x: rand() * size, y: rand() * size,
+        rx: 2.5 + rand() * 7.5, ry: 2.0 + rand() * 6.0,
+        freq: 0.35 + rand() * 0.25,
+        phase: rand() * Math.PI * 2,
+        strength: 0.65 + rand() * 0.35
+      });
+    }
+
+    for (let y = 0; y < size; y++) {
+      const brushRow = Math.sin(y * 0.73) * 4.5 + Math.sin(y * 1.91) * 3.0;
+      for (let x = 0; x < size; x++) {
+        const i = (y * size + x) * 4;
+        const fine = rand() - 0.5;
+        const brushed = brushRow + Math.sin(x * 0.08 + y * 0.35) * 4.2 + fine * 10.0;
+
+        // Steel base stays strictly between bright grey (~212) and crisp white (~250) — NEVER black
+        const steelLum = clamp(232 + brushed, 210, 250);
+        const steelR = clamp(steelLum - 2, 208, 250);
+        const steelG = clamp(steelLum, 210, 252);
+        const steelB = clamp(steelLum + 4, 214, 255);
+
+        // Compute organic jagged rust coverage at (x, y)
+        let rust = 0;
+        for (let k = 0; k < rustSpots.length; k++) {
+          const a = rustSpots[k];
+          let dx = Math.abs(x - a.x); if (dx > size * 0.5) dx = size - dx;
+          let dy = Math.abs(y - a.y); if (dy > size * 0.5) dy = size - dy;
+          const wobble = 1.0 + 0.26 * Math.sin(x * a.freq + a.phase) * Math.cos(y * a.freq - a.phase);
+          const d = Math.hypot(dx / a.rx, dy / a.ry) * wobble;
+          if (d < 1.15) {
+            const localR = clamp(1.0 - d / 1.15, 0, 1);
+            rust = Math.max(rust, Math.pow(localR, 0.65) * a.strength);
+          }
+        }
+        const microSpeckle = 0.5 + 0.5 * Math.sin(x * 0.47 + y * 0.29) * Math.cos(y * 0.53 - x * 0.21);
+        rust = clamp(rust * (0.82 + 0.36 * microSpeckle), 0, 1);
+
+        // Shallow pits on bare metal
+        const pit = Math.max(0, Math.sin(x * 0.61 + y * 0.43) * Math.sin(y * 0.77 - x * 0.31) - 0.62) * 2.6;
+
+        // Distinct vivid iron-oxide palette: burnt orange -> ochre -> deep rust pit
+        const rustEdge = clamp(rust * 1.4, 0, 1);
+        const rustCore = clamp((rust - 0.45) * 1.8, 0, 1);
+        const rOx = 198 - rustCore * 78 + fine * 24;
+        const gOx = 92 - rustCore * 46 + microSpeckle * 22 + fine * 14;
+        const bOx = 32 - rustCore * 14 + fine * 10;
+
+        const mixAmt = rust > 0.14 ? clamp((rust - 0.14) / 0.42, 0, 0.98) : 0;
+        const pitDark = pit * (1 - mixAmt) * 18;
+
+        cImg.data[i]     = Math.round(clamp((steelR - pitDark) * (1 - mixAmt) + rOx * mixAmt, 0, 255));
+        cImg.data[i + 1] = Math.round(clamp((steelG - pitDark) * (1 - mixAmt) + gOx * mixAmt, 0, 255));
+        cImg.data[i + 2] = Math.round(clamp((steelB - pitDark) * (1 - mixAmt) + bOx * mixAmt, 0, 255));
+        cImg.data[i + 3] = 255;
+
+        // Raised crusty rust bumps + metal micro-pits
+        const rustCrustBump = mixAmt * (52 + microSpeckle * 65 + fine * 58);
+        const metalBump = 128 + brushed * 1.6 - pit * 48 + fine * 20;
+        const hVal = Math.round(clamp(metalBump * (1 - mixAmt) + (145 + rustCrustBump) * mixAmt, 10, 255));
+        bImg.data[i] = bImg.data[i + 1] = bImg.data[i + 2] = hVal;
+        bImg.data[i + 3] = 255;
+
+        // Roughness map: clean brushed steel is semi-glossy (0.24..0.34), rust is crusty matte (0.85..0.96)
+        const roughVal = Math.round(clamp(72 + (1 - rustEdge) * 12 + mixAmt * 165 + fine * 18, 45, 250));
+        rImg.data[i] = rImg.data[i + 1] = rImg.data[i + 2] = roughVal;
+        rImg.data[i + 3] = 255;
+
+        // Metalness map: bare steel is metallic (~0.68 -> 175), rust oxide is dielectric (~0.04 -> 10)
+        const metVal = Math.round(clamp(178 * (1 - mixAmt) + 12 * mixAmt, 8, 210));
+        mImg.data[i] = mImg.data[i + 1] = mImg.data[i + 2] = metVal;
+        mImg.data[i + 3] = 255;
       }
-      const pitting = Math.max(0, Math.sin(x * 0.83 + y * 0.57) * Math.sin(y * 0.71 - x * 0.19));
-      const steel = 210 + grain + fine * 18 - pitting * 11;
-      const r = 156 + rust * 82, g = 62 + rust * 74, b = 28 + rust * 38;
-      const mix = Math.min(0.98, rust * 0.96);
-      colorImg.data[i] = Math.round(steel * (1-mix) + r * mix);
-      colorImg.data[i+1] = Math.round((steel+3) * (1-mix) + g * mix);
-      colorImg.data[i+2] = Math.round((steel+7) * (1-mix) + b * mix);
-      colorImg.data[i+3] = 255;
-      const height = Math.max(28, Math.min(238, 132 + grain * 3.2 + fine * 46 + pitting * 34 + rust * 58));
-      bumpImg.data[i] = bumpImg.data[i+1] = bumpImg.data[i+2] = height;
-      bumpImg.data[i+3] = 255;
     }
-    colorCtx.putImageData(colorImg, 0, 0);
-    bumpCtx.putImageData(bumpImg, 0, 0);
-    // Hairline abrasion marks and small impact scratches, baked into the maps.
-    for (let i = 0; i < 260; i++) {
-      const x = rand()*size, y = rand()*size, len = 3 + rand()*34;
-      colorCtx.strokeStyle = rand() > 0.48 ? 'rgba(250,252,255,.88)' : 'rgba(48,43,39,.82)';
-      colorCtx.lineWidth = 0.55 + rand()*1.15;
-      colorCtx.beginPath(); colorCtx.moveTo(x,y); colorCtx.lineTo(x+len,y+(rand()-.5)*2.2); colorCtx.stroke();
-      bumpCtx.strokeStyle = rand() > 0.5 ? 'rgba(255,255,255,.95)' : 'rgba(12,12,12,.95)'; bumpCtx.lineWidth = 1.1 + rand()*1.1;
-      bumpCtx.beginPath(); bumpCtx.moveTo(x,y); bumpCtx.lineTo(x+len,y+(rand()-.5)*2.2); bumpCtx.stroke();
+
+    cCtx.putImageData(cImg, 0, 0);
+    bCtx.putImageData(bImg, 0, 0);
+    rCtx.putImageData(rImg, 0, 0);
+    mCtx.putImageData(mImg, 0, 0);
+
+    // Sharp realistic scratches & micro-gouges (bright silver highlight edge + engraved groove)
+    for (let i = 0; i < 240; i++) {
+      const x = rand() * size, y = rand() * size;
+      const ang = (rand() - 0.5) * 0.45 + (rand() > 0.78 ? (rand() - 0.5) * 1.8 : 0);
+      const len = 6 + rand() * 44;
+      const x2 = x + Math.cos(ang) * len, y2 = y + Math.sin(ang) * len;
+
+      cCtx.strokeStyle = rand() > 0.25 ? 'rgba(255,255,255,0.88)' : 'rgba(150,158,168,0.65)';
+      cCtx.lineWidth = 0.6 + rand() * 1.1;
+      cCtx.beginPath(); cCtx.moveTo(x, y); cCtx.lineTo(x2, y2); cCtx.stroke();
+
+      bCtx.strokeStyle = 'rgba(18,18,18,0.92)';
+      bCtx.lineWidth = 1.1 + rand() * 1.1;
+      bCtx.beginPath(); bCtx.moveTo(x, y); bCtx.lineTo(x2, y2); bCtx.stroke();
+
+      bCtx.strokeStyle = 'rgba(255,255,255,0.75)';
+      bCtx.lineWidth = 0.65;
+      bCtx.beginPath(); bCtx.moveTo(x, y + 1); bCtx.lineTo(x2, y2 + 1); bCtx.stroke();
+
+      rCtx.strokeStyle = 'rgba(42,42,42,0.85)';
+      rCtx.lineWidth = 1.0;
+      rCtx.beginPath(); rCtx.moveTo(x, y); rCtx.lineTo(x2, y2); rCtx.stroke();
+
+      mCtx.strokeStyle = 'rgba(215,215,215,0.85)';
+      mCtx.lineWidth = 1.0;
+      mCtx.beginPath(); mCtx.moveTo(x, y); mCtx.lineTo(x2, y2); mCtx.stroke();
     }
-    const map = new THREE.CanvasTexture(colorCanvas);
-    const bump = new THREE.CanvasTexture(bumpCanvas);
-    for (const tex of [map, bump]) {
-      tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
-      tex.generateMipmaps = true;
-      tex.minFilter = THREE.LinearMipmapLinearFilter;
-      tex.magFilter = THREE.LinearFilter;
-      tex.needsUpdate = true;
-    }
-    map.colorSpace = THREE.SRGBColorSpace;
-    bump.colorSpace = THREE.NoColorSpace;
-    DRAW_RUST_TEXTURES = { map, bump };
+
+    const mkTex = (canvas, isSRGB) => {
+      const t = new THREE.CanvasTexture(canvas);
+      t.wrapS = t.wrapT = THREE.RepeatWrapping;
+      t.generateMipmaps = true;
+      t.minFilter = THREE.LinearMipmapLinearFilter;
+      t.magFilter = THREE.LinearFilter;
+      t.colorSpace = isSRGB ? THREE.SRGBColorSpace : THREE.NoColorSpace;
+      t.needsUpdate = true;
+      return t;
+    };
+
+    DRAW_RUST_TEXTURES = {
+      map: mkTex(cCan, true),
+      bump: mkTex(bCan, false),
+      rough: mkTex(rCan, false),
+      metal: mkTex(mCan, false)
+    };
     return DRAW_RUST_TEXTURES;
   }
 
-  function makeStrokeTextures() {
-    const base = getDrawingRustTextures();
-    const map = base.map.clone(), bump = base.bump.clone();
-    for (const tex of [map, bump]) {
-      tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
-      tex.repeat.set(0.05, 1);
-      tex.needsUpdate = true;
+  let DRAW_ROPE_TEXTURES = null;
+  function getDrawingRopeTextures() {
+    if (DRAW_ROPE_TEXTURES) return DRAW_ROPE_TEXTURES;
+    const size = 256;
+    const cCan = document.createElement('canvas');
+    const bCan = document.createElement('canvas');
+    cCan.width = cCan.height = bCan.width = bCan.height = size;
+    const cCtx = cCan.getContext('2d'), bCtx = bCan.getContext('2d');
+    const cImg = cCtx.createImageData(size, size), bImg = bCtx.createImageData(size, size);
+
+    let seed = 0x1a2b3c4d;
+    const rand = () => { seed = (seed * 1664525 + 1013904223) >>> 0; return seed / 4294967296; };
+
+    for (let y = 0; y < size; y++) {
+      for (let x = 0; x < size; x++) {
+        const i = (y * size + x) * 4;
+        const u = x / size, v = y / size;
+        // 3 diagonal braided strands
+        const strandPhase = (u * 3.0 + v * 3.0) * Math.PI * 2;
+        const strandCrest = Math.pow(0.5 + 0.5 * Math.sin(strandPhase), 0.7);
+        const subYarn = 0.5 + 0.5 * Math.sin((u * 18.0 - v * 6.0) * Math.PI * 2);
+        const fuzz = (rand() - 0.5) * 22;
+
+        const baseShade = 108 + strandCrest * 98 + subYarn * 24 + fuzz;
+        cImg.data[i]     = Math.round(clamp(baseShade * 1.06, 40, 245));
+        cImg.data[i + 1] = Math.round(clamp(baseShade * 0.87, 30, 215));
+        cImg.data[i + 2] = Math.round(clamp(baseShade * 0.58, 20, 165));
+        cImg.data[i + 3] = 255;
+
+        const bumpVal = Math.round(clamp(40 + strandCrest * 170 + subYarn * 32 + fuzz, 0, 255));
+        bImg.data[i] = bImg.data[i + 1] = bImg.data[i + 2] = bumpVal;
+        bImg.data[i + 3] = 255;
+      }
     }
-    return { map, bump };
+    cCtx.putImageData(cImg, 0, 0);
+    bCtx.putImageData(bImg, 0, 0);
+
+    const map = new THREE.CanvasTexture(cCan);
+    const bump = new THREE.CanvasTexture(bCan);
+    for (const t of [map, bump]) {
+      t.wrapS = t.wrapT = THREE.RepeatWrapping;
+      t.generateMipmaps = true;
+      t.minFilter = THREE.LinearMipmapLinearFilter;
+      t.needsUpdate = true;
+    }
+    map.colorSpace = THREE.SRGBColorSpace;
+    bump.colorSpace = THREE.NoColorSpace;
+    DRAW_ROPE_TEXTURES = { map, bump };
+    return DRAW_ROPE_TEXTURES;
   }
 
+  let SMOKE_PUFF_TEX = null;
+  function getSmokePuffTexture() {
+    if (SMOKE_PUFF_TEX) return SMOKE_PUFF_TEX;
+    const size = 128;
+    const cv = document.createElement('canvas');
+    cv.width = cv.height = size;
+    const ctx = cv.getContext('2d');
+    ctx.clearRect(0, 0, size, size);
+
+    // Multi-lobe organic cloud puff for dense volumetric smoke
+    const blobs = [
+      [64, 64, 54, 0.55],
+      [50, 56, 36, 0.35],
+      [78, 58, 34, 0.32],
+      [62, 76, 34, 0.30]
+    ];
+    for (const [bx, by, br, alpha] of blobs) {
+      const g = ctx.createRadialGradient(bx, by, 2, bx, by, br);
+      g.addColorStop(0, `rgba(255,255,255,${alpha})`);
+      g.addColorStop(0.45, `rgba(230,236,245,${alpha * 0.65})`);
+      g.addColorStop(1, 'rgba(200,210,225,0)');
+      ctx.fillStyle = g;
+      ctx.beginPath(); ctx.arc(bx, by, br, 0, Math.PI * 2); ctx.fill();
+    }
+    const tex = new THREE.CanvasTexture(cv);
+    tex.colorSpace = THREE.SRGBColorSpace;
+    SMOKE_PUFF_TEX = tex;
+    return tex;
+  }
+
+  function makeGlassRimMaterial(tintHex) {
+    return new THREE.ShaderMaterial({
+      uniforms: { uColor: { value: new THREE.Color(tintHex || '#e0f7ff') } },
+      transparent: true, depthWrite: false, blending: THREE.AdditiveBlending,
+      vertexShader: 'varying vec3 vN, vV; void main(){ vec4 mv = modelViewMatrix * vec4(position,1.0); vN = normalize(normalMatrix * normal); vV = normalize(-mv.xyz); gl_Position = projectionMatrix * mv; }',
+      fragmentShader: 'uniform vec3 uColor; varying vec3 vN, vV; void main(){ float f = pow(1.0 - abs(dot(normalize(vN), normalize(vV))), 2.6); gl_FragColor = vec4(mix(uColor, vec3(1.0), 0.55), f * 0.72); }'
+    });
+  }
+
+  function buildStrokeVisuals(style, hexColor, radius) {
+    const grp = new THREE.Group();
+    const colorObj = new THREE.Color(hexColor);
+    const disposables = [];
+    const uvTextures = [];
+    let mat = null;
+    let mesh = null;
+    let secondaryMesh = null;
+    let pointLight = null;
+
+    if (style === 'metal') {
+      const base = getDrawingRustTextures();
+      const map = base.map.clone(), bump = base.bump.clone(), rough = base.rough.clone(), metal = base.metal.clone();
+      for (const t of [map, bump, rough, metal]) {
+        t.wrapS = t.wrapT = THREE.RepeatWrapping;
+        t.repeat.set(0.25, 1.0);
+        t.needsUpdate = true;
+        uvTextures.push(t);
+      }
+      // Subtle tint if colored swatch chosen, pure bright white multiplier on swatch 0 so steel stays grey-to-white
+      const isNeutral = hexColor.toLowerCase() === DRAW_COLORS[0].toLowerCase();
+      const tint = isNeutral ? new THREE.Color(0xffffff) : new THREE.Color(0xffffff).lerp(colorObj, 0.38);
+
+      mat = new THREE.MeshPhysicalMaterial({
+        color: tint,
+        map,
+        bumpMap: bump,
+        bumpScale: 0.011,
+        roughnessMap: rough,
+        roughness: 1.0,
+        metalnessMap: metal,
+        metalness: 0.65,
+        clearcoat: 0.22,
+        clearcoatRoughness: 0.28,
+        envMapIntensity: 1.55
+      });
+      mesh = new THREE.Mesh(new THREE.BufferGeometry(), mat);
+      mesh.castShadow = true; mesh.receiveShadow = true;
+      grp.add(mesh);
+      disposables.push(mat, ...uvTextures);
+    } else if (style === 'rope') {
+      const base = getDrawingRopeTextures();
+      const map = base.map.clone(), bump = base.bump.clone();
+      for (const t of [map, bump]) {
+        t.wrapS = t.wrapT = THREE.RepeatWrapping;
+        t.repeat.set(0.5, 1.0);
+        t.needsUpdate = true;
+        uvTextures.push(t);
+      }
+      const isNeutral = hexColor.toLowerCase() === DRAW_COLORS[0].toLowerCase();
+      const tint = isNeutral ? new THREE.Color(0xf6efe4) : new THREE.Color(0xf6efe4).lerp(colorObj, 0.45);
+      mat = new THREE.MeshPhysicalMaterial({
+        color: tint,
+        map,
+        bumpMap: bump,
+        bumpScale: 0.016,
+        roughness: 0.90,
+        metalness: 0.0,
+        sheen: 0.65,
+        sheenRoughness: 0.85,
+        sheenColor: new THREE.Color(0xfff5e4)
+      });
+      mesh = new THREE.Mesh(new THREE.BufferGeometry(), mat);
+      mesh.castShadow = true; mesh.receiveShadow = true;
+      grp.add(mesh);
+      disposables.push(mat, ...uvTextures);
+    } else if (style === 'light') {
+      const coreColor = hexColor.toLowerCase() === DRAW_COLORS[0].toLowerCase() ? new THREE.Color(0x7ef7d4) : colorObj;
+      mat = new THREE.MeshStandardMaterial({
+        color: 0xffffff,
+        emissive: coreColor,
+        emissiveIntensity: 2.6,
+        roughness: 0.14,
+        metalness: 0.05,
+        toneMapped: false
+      });
+      mesh = new THREE.Mesh(new THREE.BufferGeometry(), mat);
+      grp.add(mesh);
+
+      const haloMat = new THREE.MeshBasicMaterial({
+        color: coreColor,
+        transparent: true,
+        opacity: 0.26,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false
+      });
+      secondaryMesh = new THREE.Mesh(new THREE.BufferGeometry(), haloMat);
+      grp.add(secondaryMesh);
+
+      // Cap live PointLights to 3 across the room for mobile/Quest framerate
+      const activeLights = vrDraw.strokes.filter((s) => s.meta?.pointLight).length;
+      if (activeLights < 3) {
+        pointLight = new THREE.PointLight(coreColor, 1.35, 2.6, 1.8);
+        grp.add(pointLight);
+      }
+      disposables.push(mat, haloMat);
+    } else if (style === 'glass') {
+      const glassTint = hexColor.toLowerCase() === DRAW_COLORS[0].toLowerCase() ? new THREE.Color(0xdcf5ff) : colorObj;
+      mat = new THREE.MeshPhysicalMaterial({
+        color: glassTint,
+        transparent: true,
+        opacity: 0.34,
+        roughness: 0.04,
+        metalness: 0.06,
+        clearcoat: 1.0,
+        clearcoatRoughness: 0.02,
+        ior: 1.52,
+        reflectivity: 1.0,
+        envMapIntensity: 2.3,
+        depthWrite: false
+      });
+      mesh = new THREE.Mesh(new THREE.BufferGeometry(), mat);
+      mesh.renderOrder = 4;
+      grp.add(mesh);
+
+      const rimMat = makeGlassRimMaterial(glassTint);
+      secondaryMesh = new THREE.Mesh(new THREE.BufferGeometry(), rimMat);
+      secondaryMesh.renderOrder = 5;
+      grp.add(secondaryMesh);
+      disposables.push(mat, rimMat);
+    } else if (style === 'smoke') {
+      const puffTex = getSmokePuffTexture();
+      const smokeCol = hexColor.toLowerCase() === DRAW_COLORS[0].toLowerCase() ? new THREE.Color(0xdbe3ec) : colorObj.clone().lerp(new THREE.Color(0xdbe3ec), 0.45);
+      const maxPuffs = 900;
+      const geo = new THREE.BufferGeometry();
+      const positions = new Float32Array(maxPuffs * 3);
+      geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+      geo.setDrawRange(0, 0);
+
+      mat = new THREE.PointsMaterial({
+        color: smokeCol,
+        map: puffTex,
+        size: Math.max(0.055, radius * 5.2),
+        sizeAttenuation: true,
+        transparent: true,
+        opacity: 0.68,
+        depthWrite: false
+      });
+      mesh = new THREE.Points(geo, mat);
+      mesh.frustumCulled = false;
+      mesh.renderOrder = 6;
+      grp.add(mesh);
+      disposables.push(mat);
+    }
+
+    return { grp, mesh, secondaryMesh, mat, pointLight, uvTextures, disposables };
+  }
+
+  // ====================================================================
+  // 2. REAL DYNAMIC-VS-STATIC BVH PHYSICS + VERLET ROPE SOLVER
+  // ====================================================================
+  const _pHit = { point: new V3(), normal: new V3(), pen: 0, dist: 0 };
+  const _pTmp = new V3(), _pRel = new V3(), _pVelAt = new V3(), _pTan = new V3(), _pAxis = new V3();
+  const _pQ = new THREE.Quaternion();
+  const _pBox = new THREE.Box3(), _pOtherBox = new THREE.Box3();
+
+  function getStaticColliders(excludeEnt) {
+    const out = [];
+    for (const ent of APP.entities || []) {
+      if (!ent || ent === excludeEnt || !ent.group?.parent || ent.group.visible === false) continue;
+      if (ent._drawingInProgress || ent._drawingLocked || ent.isHeld || ent.heldBy) continue;
+      if (ent.category === 'world_fx' || ent.category === 'portal' || ent.category === 'sign') continue;
+      if (ent.meta?.brushStyle === 'smoke') continue;
+      // Collide against explicitly static meshes, walls/tables, or any non-gravity fixed scene object
+      if (ent.meta?.isStatic || !ent.physics?.gravity) out.push(ent);
+    }
+    return out;
+  }
+
+  function queryStaticSurface(ptW, radius, staticEnts, outHit) {
+    let bestPen = 0;
+    const bestPt = new V3(), bestN = new V3();
+
+    // 1. Floor (y = 0)
+    if (ptW.y < radius) {
+      bestPen = radius - ptW.y;
+      bestPt.set(ptW.x, 0, ptW.z);
+      bestN.set(0, 1, 0);
+    }
+
+    // 2. XR Horizontal Planes
+    for (const pl of APP.planes || []) {
+      if (pl.orientation === 'horizontal' &&
+          ptW.x >= pl.box.min.x && ptW.x <= pl.box.max.x &&
+          ptW.z >= pl.box.min.z && ptW.z <= pl.box.max.z) {
+        const dy = ptW.y - pl.pos.y;
+        if (dy < radius && dy > -0.10) {
+          const pen = radius - dy;
+          if (pen > bestPen) {
+            bestPen = pen;
+            bestPt.set(ptW.x, pl.pos.y, ptW.z);
+            bestN.set(0, 1, 0);
+          }
+        }
+      }
+    }
+
+    // 3. Static Scene Meshes (BVH exact when available, Box3 fallback)
+    for (let i = 0; i < staticEnts.length; i++) {
+      const st = staticEnts[i];
+      if (APP.bvh?.testMeshContactFast) {
+        if (APP.bvh.testMeshContactFast(ptW, radius, st, _pHit, true)) {
+          if (_pHit.pen > bestPen) {
+            bestPen = _pHit.pen;
+            bestPt.copy(_pHit.point);
+            bestN.copy(_pHit.normal);
+          }
+        }
+      } else {
+        _pOtherBox.setFromObject(st.group);
+        if (_pOtherBox.isEmpty()) continue;
+        _pOtherBox.clampPoint(ptW, _pTmp);
+        const distSq = ptW.distanceToSquared(_pTmp);
+        if (distSq < radius * radius) {
+          const dist = Math.sqrt(distSq);
+          const pen = radius - dist;
+          if (pen > bestPen) {
+            bestPen = pen;
+            bestPt.copy(_pTmp);
+            if (dist > 1e-5) bestN.subVectors(ptW, _pTmp).divideScalar(dist);
+            else bestN.set(0, 1, 0);
+          }
+        }
+      }
+    }
+
+    if (bestPen <= 0) return false;
+    outHit.pen = bestPen;
+    outHit.point.copy(bestPt);
+    outHit.normal.copy(bestN);
+    return true;
+  }
+
+  function buildDynamicSamplePoints(ent) {
+    const pts = [];
+    let geo = null;
+    ent.group.traverse((m) => { if (!geo && m.isMesh && m.geometry?.attributes?.position) geo = m.geometry; });
+    if (!geo) return pts;
+    const pos = geo.attributes.position;
+    const stride = Math.max(1, Math.floor(pos.count / 24));
+    for (let i = 0; i < pos.count && pts.length < 24; i += stride) {
+      pts.push(new V3(pos.getX(i), pos.getY(i), pos.getZ(i)));
+    }
+    _pBox.setFromObject(ent.group);
+    const sz = new V3(); _pBox.getSize(sz);
+    ent.meta.inertiaR = clamp(Math.max(sz.x, sz.y, sz.z) * 0.42, 0.04, 0.8);
+    ent.meta.samplePts = pts;
+    return pts;
+  }
+
+  function stepVerletRope(ent, rope, staticEnts, dt) {
+    const nodes = rope.nodes;
+    const n = nodes.length;
+    if (n < 2) return;
+
+    const damp = 0.985;
+    const gravStep = -9.81 * dt * dt;
+
+    // If held by hand, pin the closest node to hand
+    let pinnedIdx = -1;
+    const pinW = new V3();
+    if (ent.isHeld && ent.heldBy?.pos) {
+      pinW.copy(ent.heldBy.pos);
+      let bestD = Infinity;
+      for (let i = 0; i < n; i++) {
+        const d = nodes[i].pos.distanceToSquared(pinW);
+        if (d < bestD) { bestD = d; pinnedIdx = i; }
+      }
+    }
+
+    // 1. Integrate Verlet positions (only while active or held)
+    let maxMoveSq = 0;
+    for (let i = 0; i < n; i++) {
+      const nd = nodes[i];
+      if (i === pinnedIdx) {
+        nd.pos.copy(pinW);
+        nd.prev.copy(pinW);
+        continue;
+      }
+      const vx = (nd.pos.x - nd.prev.x) * damp;
+      const vy = (nd.pos.y - nd.prev.y) * damp;
+      const vz = (nd.pos.z - nd.prev.z) * damp;
+      nd.prev.copy(nd.pos);
+      nd.pos.x += vx;
+      nd.pos.y += vy + gravStep;
+      nd.pos.z += vz;
+      maxMoveSq = Math.max(maxMoveSq, vx * vx + vy * vy + vz * vz);
+    }
+
+    // 2. Distance constraints + static mesh collision
+    const segLens = rope.segLens;
+    const rad = rope.radius;
+    for (let iter = 0; iter < 5; iter++) {
+      for (let i = 0; i < n - 1; i++) {
+        const a = nodes[i].pos, b = nodes[i + 1].pos;
+        const dx = b.x - a.x, dy = b.y - a.y, dz = b.z - a.z;
+        const dist = Math.hypot(dx, dy, dz) || 1e-5;
+        const diff = (dist - segLens[i]) / dist;
+        if (i === pinnedIdx) {
+          b.x -= dx * diff; b.y -= dy * diff; b.z -= dz * diff;
+        } else if (i + 1 === pinnedIdx) {
+          a.x += dx * diff; a.y += dy * diff; a.z += dz * diff;
+        } else {
+          a.x += dx * diff * 0.5; a.y += dy * diff * 0.5; a.z += dz * diff * 0.5;
+          b.x -= dx * diff * 0.5; b.y -= dy * diff * 0.5; b.z -= dz * diff * 0.5;
+        }
+      }
+
+      // Collide nodes on final two constraint iterations
+      if (iter >= 3) {
+        for (let i = 0; i < n; i++) {
+          if (i === pinnedIdx) continue;
+          const nd = nodes[i];
+          if (queryStaticSurface(nd.pos, rad, staticEnts, _pHit)) {
+            nd.pos.addScaledVector(_pHit.normal, _pHit.pen);
+            // Ground/surface friction damping on tangential slide
+            const vx = nd.pos.x - nd.prev.x, vy = nd.pos.y - nd.prev.y, vz = nd.pos.z - nd.prev.z;
+            const vn = vx * _pHit.normal.x + vy * _pHit.normal.y + vz * _pHit.normal.z;
+            const tx = (vx - vn * _pHit.normal.x) * 0.22;
+            const ty = (vy - vn * _pHit.normal.y) * 0.22;
+            const tz = (vz - vn * _pHit.normal.z) * 0.22;
+            nd.prev.set(nd.pos.x - tx, nd.pos.y - ty, nd.pos.z - tz);
+          }
+        }
+      }
+    }
+
+    // 3. Rebuild visual geometry when nodes move appreciably
+    if (maxMoveSq > 1e-7 || pinnedIdx >= 0 || !rope.meshBuiltOnce) {
+      rope.meshBuiltOnce = true;
+      const center = new V3();
+      for (let i = 0; i < n; i++) center.add(nodes[i].pos);
+      center.multiplyScalar(1 / n);
+
+      ent.group.position.copy(center);
+      ent.group.quaternion.identity();
+      const localPts = nodes.map((nd) => nd.pos.clone().sub(center));
+      const curve = new THREE.CatmullRomCurve3(localPts);
+      const segs = Math.min(180, n * 5);
+      const newGeo = new THREE.TubeGeometry(curve, segs, rad, 10, false);
+      rope.mesh.geometry.dispose();
+      rope.mesh.geometry = newGeo;
+
+      const repLen = Math.max(0.2, curve.getLength() / Math.max(0.06, rad * 9.0));
+      for (const t of ent.meta.uvTextures || []) { t.repeat.set(repLen, 2.0); }
+      if (ent.group.userData) {
+        delete ent.group.userData._handCol;
+        delete ent.group.userData._boundsCache;
+      }
+    }
+  }
+
+  function stepDynamicStrokesPhysics(dt) {
+    const safeDt = clamp(dt || 0.016, 0.004, 0.035);
+    let anyDynamic = false;
+    for (const ent of vrDraw.strokes) {
+      if (ent && ent.group?.parent && !ent._drawingInProgress && !ent.meta?.isStatic && (ent.physics?.gravity || ent.meta?.verletRope)) {
+        anyDynamic = true;
+        break;
+      }
+    }
+    if (!anyDynamic) return;
+
+    const staticEnts = getStaticColliders(null);
+
+    for (const ent of vrDraw.strokes) {
+      if (!ent || !ent.group?.parent || ent._drawingInProgress || ent._drawingLocked || ent.meta?.isStatic) continue;
+
+      // Verlet rope simulation
+      if (ent.meta?.verletRope) {
+        stepVerletRope(ent, ent.meta.verletRope, staticEnts, safeDt);
+        continue;
+      }
+
+      if (ent.isHeld || ent.heldByBot || !ent.physics?.enabled || !ent.physics?.gravity) continue;
+
+      // Angular velocity integration
+      if (!ent.physics.angVel) ent.physics.angVel = new V3();
+      const angSpd = ent.physics.angVel.length();
+      if (angSpd > 0.002) {
+        _pAxis.copy(ent.physics.angVel).divideScalar(angSpd);
+        _pQ.setFromAxisAngle(_pAxis, angSpd * safeDt);
+        ent.group.quaternion.premultiply(_pQ).normalize();
+        ent.physics.angVel.multiplyScalar(Math.exp(-safeDt * 2.2));
+      }
+      ent.group.updateMatrixWorld(true);
+
+      const samplePts = ent.meta.samplePts || buildDynamicSamplePoints(ent);
+      const rad = Math.max(0.004, ent.meta.brushRadius || 0.012);
+      const R = ent.meta.inertiaR || 0.14;
+      const bounce = ent.physics.bounce ?? 0.34;
+      const mu = 0.62;
+
+      let hitCount = 0;
+      const avgNormal = new V3();
+      const avgContact = new V3();
+      let maxPen = 0;
+
+      for (let i = 0; i < samplePts.length; i++) {
+        _pTmp.copy(samplePts[i]).applyMatrix4(ent.group.matrixWorld);
+        if (queryStaticSurface(_pTmp, rad, staticEnts, _pHit)) {
+          hitCount++;
+          avgNormal.addScaledVector(_pHit.normal, _pHit.pen);
+          avgContact.add(_pHit.point);
+          if (_pHit.pen > maxPen) {
+            maxPen = _pHit.pen;
+          }
+        }
+      }
+
+      if (hitCount > 0 && avgNormal.lengthSq() > 1e-8) {
+        avgNormal.normalize();
+        avgContact.divideScalar(hitCount);
+        ent.group.position.addScaledVector(avgNormal, maxPen);
+        ent.group.updateMatrixWorld(true);
+
+        _pRel.subVectors(avgContact, ent.group.position);
+        const rotV = new V3().crossVectors(ent.physics.angVel, _pRel);
+        _pVelAt.copy(ent.physics.vel).add(rotV);
+
+        const vN = _pVelAt.dot(avgNormal);
+        if (vN < 0) {
+          const effBounce = Math.abs(vN) > 0.35 ? bounce : 0.0;
+          const jN = -(1 + effBounce) * vN;
+          ent.physics.vel.addScaledVector(avgNormal, jN);
+
+          // Torque from off-center contact
+          const torque = new V3().crossVectors(_pRel, avgNormal).multiplyScalar(jN / (0.65 * R * R));
+          ent.physics.angVel.addScaledVector(torque, 0.45);
+
+          // Tangent friction
+          _pTan.copy(_pVelAt).addScaledVector(avgNormal, -vN);
+          const tanLen = _pTan.length();
+          if (tanLen > 0.01) {
+            const maxF = Math.min(tanLen * 0.7, Math.max(0.08, jN * mu));
+            _pTan.multiplyScalar(-maxF / tanLen);
+            ent.physics.vel.add(_pTan);
+            const fTorque = new V3().crossVectors(_pRel, _pTan).multiplyScalar(0.55 / (0.65 * R * R));
+            ent.physics.angVel.add(fTorque);
+          }
+          if (ent.physics.angVel.length() > 12) ent.physics.angVel.setLength(12);
+        }
+
+        // Sleep damping when resting
+        if (ent.physics.vel.lengthSq() < 0.002 && ent.physics.angVel.lengthSq() < 0.01) {
+          ent.physics.vel.multiplyScalar(0.75);
+          ent.physics.angVel.multiplyScalar(0.75);
+        }
+        ent.physics.grounded = avgNormal.y > 0.5;
+      }
+    }
+  }
+
+  function animateSmokeRibbons(elapsed) {
+    for (const ent of vrDraw.strokes) {
+      const sm = ent?.meta?.smokeData;
+      if (!sm || !ent.group?.parent) continue;
+      const { basePositions, phases, count, geo, riseDrift } = sm;
+      if (!count) continue;
+      const arr = geo.attributes.position.array;
+      const amp = 0.014 + Math.min(0.025, (ent.meta.brushRadius || 0.012) * 1.4);
+      const t = elapsed * 1.85;
+
+      for (let i = 0; i < count; i++) {
+        const i3 = i * 3;
+        const ph = phases[i];
+        const swX = Math.sin(t + ph) * amp + Math.cos(t * 0.7 + ph * 1.7) * amp * 0.5;
+        const swY = Math.cos(t * 1.15 + ph * 1.3) * amp * 0.85 + (APP.drawingGravity ? Math.sin(t * 0.4 + ph) * 0.008 : 0);
+        const swZ = Math.sin(t * 0.92 + ph * 2.1) * amp;
+        arr[i3]     = basePositions[i3]     + swX;
+        arr[i3 + 1] = basePositions[i3 + 1] + swY + riseDrift[i];
+        arr[i3 + 2] = basePositions[i3 + 2] + swZ;
+      }
+      geo.attributes.position.needsUpdate = true;
+    }
+  }
+
+  // ====================================================================
+  // 3. NATIVE 3D VR DRAWING TOOL (Multi-Brush, Zero Hand Hit While Drawing)
+  // ====================================================================
   const vrDraw = {
     enabled: false,
     colorIdx: 0,
+    brushStyle: 'metal',
     brushRadius: 0.011,
     strokes: [],
     activeByHand: new Map(),
     sessionByHand: new Map(),
     sessionEntities: new Map(),
     nextSessionId: 1,
+
     getColor() { return DRAW_COLORS[this.colorIdx % DRAW_COLORS.length]; },
     getRadius() { return this.brushRadius; },
     getSizeLabel() { return (this.brushRadius * 2000).toFixed(1) + ' mm'; },
+    getStyleMeta() { return BRUSH_STYLES.find((s) => s.id === this.brushStyle) || BRUSH_STYLES[0]; },
+
+    setBrushStyle(styleId) {
+      if (BRUSH_STYLES.some((s) => s.id === styleId)) this.brushStyle = styleId;
+    },
+    cycleBrushStyle() {
+      const idx = BRUSH_STYLES.findIndex((s) => s.id === this.brushStyle);
+      this.brushStyle = BRUSH_STYLES[(idx + 1) % BRUSH_STYLES.length].id;
+    },
     setBrushRadius(value) {
-      this.brushRadius = Math.max(DRAW_SIZE_MIN, Math.min(DRAW_SIZE_MAX, Number(value) || 0.011));
+      this.brushRadius = clamp(Number(value) || 0.011, DRAW_SIZE_MIN, DRAW_SIZE_MAX);
     },
     cycleColor() { this.colorIdx = (this.colorIdx + 1) % DRAW_COLORS.length; },
     setColor(idx) { this.colorIdx = ((idx % DRAW_COLORS.length) + DRAW_COLORS.length) % DRAW_COLORS.length; },
     cycleSize() {
-      const presets = [0.003, 0.006, 0.011, 0.022, 0.038, 0.055];
+      const presets = [0.004, 0.008, 0.012, 0.022, 0.036, 0.052];
       let nearest = 0;
       for (let i = 1; i < presets.length; i++) if (Math.abs(presets[i] - this.brushRadius) < Math.abs(presets[nearest] - this.brushRadius)) nearest = i;
       this.setBrushRadius(presets[(nearest + 1) % presets.length]);
     },
     toggle() {
       this.enabled = !this.enabled;
-      if (!this.enabled) for (const hk of Array.from(this.activeByHand.keys())) this.finishStroke(hk);
+      if (!this.enabled) for (const hk of Array.from(this.activeByHand.keys())) this.finishStroke(hk, false);
       if (typeof APP.setDrawingMode === 'function') { try { APP.setDrawingMode(this.enabled); } catch (_) {} }
-      APP.ui?.toast?.('الرسم بالهواء: ' + (this.enabled ? 'مُفعّل (اضغط الزناد أو اقرص للرسم)' : 'متوقف'), 2200);
+      APP.ui?.toast?.('الرسم بالهواء (' + this.getStyleMeta().short + '): ' + (this.enabled ? 'مُفعّل' : 'متوقف'), 2200);
     },
+
     startStroke(handKey, pt, sessionId = null) {
       if (!sessionId) {
         sessionId = 'draw-session-' + this.nextSessionId++;
         this.sessionByHand.set(handKey, sessionId);
         this.sessionEntities.set(sessionId, []);
       }
-      const grp = new THREE.Group();
-      grp.name = 'VR_Stroke_' + (this.strokes.length + 1);
-      const strokeTex = makeStrokeTextures();
-      const mat = new THREE.MeshPhysicalMaterial({
-        color: new THREE.Color(this.getColor()), map: strokeTex.map, bumpMap: strokeTex.bump,
-        bumpScale: 0.0038, roughness: 0.36, metalness: 0.42,
-        clearcoat: 0.34, clearcoatRoughness: 0.22, envMapIntensity: 1.15
-      });
-      const mesh = new THREE.Mesh(new THREE.BufferGeometry(), mat);
-      mesh.castShadow = true; mesh.receiveShadow = true; grp.add(mesh); APP.scene.add(grp);
 
-      // Register the live stroke immediately. The hand collider only scans
-      // APP.entities, so waiting until finishStroke made an active line
-      // invisible to collision and to static scene geometry.
-      const ent = APP.registerEntity ? APP.registerEntity(grp, {
-        name: grp.name, category: 'drawing', isPen: false,
-        grabbable: false, holdable: false, hasGravity: false,
-        physics: { enabled: false, gravity: false }
-      }) : { group: grp, category: 'drawing', grabbable: false, holdable: false };
-      ent.group = ent.group || grp;
-      ent.category = 'drawing'; ent.grabbable = false; ent.holdable = false;
-      ent._drawingLocked = true; ent._drawingInProgress = true;
+      const style = this.brushStyle || 'metal';
+      const radius = this.getRadius();
+      const vis = buildStrokeVisuals(style, this.getColor(), radius);
+      vis.grp.name = `VR_Stroke_${style}_${this.strokes.length + 1}`;
+      APP.scene.add(vis.grp);
+
+      const ent = APP.registerEntity ? APP.registerEntity(vis.grp, {
+        name: vis.grp.name,
+        category: 'drawing',
+        isPen: false,
+        grabbable: false,
+        holdable: false,
+        hasGravity: false,
+        physics: { enabled: false, gravity: false, bounce: 0.34, friction: 0.88 }
+      }) : { group: vis.grp, category: 'drawing', grabbable: false, holdable: false, physics: { enabled: false, gravity: false } };
+
+      ent.group = ent.group || vis.grp;
+      ent.category = 'drawing';
+      ent.grabbable = false;
+      ent.holdable = false;
+      // Strict hand-collision suppression while still drawing
+      ent._drawingInProgress = true;
+      ent._drawingLocked = true;
+      ent._noHandCollision = true;
       ent._drawingSessionId = sessionId;
+      ent.meta = Object.assign(ent.meta || {}, {
+        brushStyle: style,
+        brushRadius: radius,
+        uvTextures: vis.uvTextures,
+        pointLight: vis.pointLight,
+        isStatic: false
+      });
+
+      if (style === 'smoke') {
+        const geo = vis.mesh.geometry;
+        ent.meta.smokeData = {
+          geo,
+          basePositions: new Float32Array(900 * 3),
+          phases: new Float32Array(900),
+          riseDrift: new Float32Array(900),
+          count: 0,
+          max: 900
+        };
+      }
+
       if (Array.isArray(APP.entities) && !APP.entities.includes(ent)) APP.entities.push(ent);
       if (!this.sessionEntities.has(sessionId)) this.sessionEntities.set(sessionId, []);
       this.sessionEntities.get(sessionId).push(ent);
 
-      this.activeByHand.set(handKey, { group: grp, mesh, mat, ent, mapTex: strokeTex.map, bumpTex: strokeTex.bump, radius: this.getRadius(), points: [pt.clone()], sessionId });
+      this.activeByHand.set(handKey, {
+        style,
+        group: vis.grp,
+        mesh: vis.mesh,
+        secondaryMesh: vis.secondaryMesh,
+        mat: vis.mat,
+        pointLight: vis.pointLight,
+        uvTextures: vis.uvTextures,
+        ent,
+        radius,
+        points: [pt.clone()],
+        sessionId
+      });
+
+      if (style === 'smoke') this._appendSmokePuffs(this.activeByHand.get(handKey), pt, radius);
     },
+
+    _appendSmokePuffs(st, pt, radius) {
+      const sm = st.ent?.meta?.smokeData;
+      if (!sm || sm.count >= sm.max) return;
+      const puffsPerStep = 7;
+      const spread = Math.max(0.015, radius * 1.45);
+      for (let k = 0; k < puffsPerStep && sm.count < sm.max; k++) {
+        const idx = sm.count++;
+        const i3 = idx * 3;
+        sm.basePositions[i3]     = pt.x + (Math.random() - 0.5) * spread;
+        sm.basePositions[i3 + 1] = pt.y + (Math.random() - 0.5) * spread;
+        sm.basePositions[i3 + 2] = pt.z + (Math.random() - 0.5) * spread;
+        sm.phases[idx] = Math.random() * Math.PI * 2;
+        sm.riseDrift[idx] = 0;
+        sm.geo.attributes.position.array[i3]     = sm.basePositions[i3];
+        sm.geo.attributes.position.array[i3 + 1] = sm.basePositions[i3 + 1];
+        sm.geo.attributes.position.array[i3 + 2] = sm.basePositions[i3 + 2];
+      }
+      sm.geo.setDrawRange(0, sm.count);
+      sm.geo.attributes.position.needsUpdate = true;
+    },
+
     extendStroke(handKey, pt) {
       const st = this.activeByHand.get(handKey);
       if (!st) return;
       const last = st.points[st.points.length - 1];
-      if (last.distanceTo(pt) < Math.max(0.004, st.radius * 0.65)) return;
+      const minStep = st.style === 'smoke' ? Math.max(0.008, st.radius * 0.8) : Math.max(0.0045, st.radius * 0.65);
+      if (last.distanceTo(pt) < minStep) return;
       st.points.push(pt.clone());
+
+      if (st.style === 'smoke') {
+        this._appendSmokePuffs(st, pt, st.radius);
+        if (st.points.length >= 115) {
+          const tail = pt.clone(), sessionId = st.sessionId;
+          this.finishStroke(handKey, true);
+          this.startStroke(handKey, tail, sessionId);
+        }
+        return;
+      }
+
       if (st.points.length >= 2) {
         const curve = new THREE.CatmullRomCurve3(st.points);
-        const newGeo = new THREE.TubeGeometry(curve, Math.min(220, st.points.length * 4), st.radius, 12, false);
-        st.mesh.geometry.dispose(); st.mesh.geometry = newGeo;
-        // The hand BVH cache is per entity; explicitly invalidate it whenever
-        // the live TubeGeometry is replaced so collision follows the growing line.
-        if (st.ent?.group?.userData) st.ent.group.userData._handCol = null;
-        // TubeGeometry's longitudinal UV runs 0..1; scale repeat with real
-        // stroke length so each point keeps the same physical texture location.
-        const texRepeat = Math.max(0.05, curve.getLength() / 0.18);
-        st.mapTex.repeat.set(texRepeat, 1);
-        st.bumpTex.repeat.set(texRepeat, 1);
+        const segs = Math.min(200, st.points.length * 4);
+        const newGeo = new THREE.TubeGeometry(curve, segs, st.radius, 12, false);
+        st.mesh.geometry.dispose();
+        st.mesh.geometry = newGeo;
+
+        if (st.secondaryMesh) {
+          const haloRad = st.style === 'light' ? st.radius * 2.15 : st.radius * 1.04;
+          const haloGeo = new THREE.TubeGeometry(curve, segs, haloRad, 10, false);
+          st.secondaryMesh.geometry.dispose();
+          st.secondaryMesh.geometry = haloGeo;
+        }
+        if (st.pointLight) st.pointLight.position.copy(st.points[Math.floor(st.points.length * 0.5)]);
+
+        // Scale UV repeat evenly along both stroke length and circumference so rust/rope never look stretched
+        const len = curve.getLength();
+        const circ = Math.max(0.03, 2 * Math.PI * st.radius);
+        const scaleUnit = st.style === 'rope' ? Math.max(0.05, st.radius * 8.5) : 0.16;
+        const repU = Math.max(0.06, len / scaleUnit);
+        const repV = clamp(circ / scaleUnit, 0.35, 3.0);
+        for (const t of st.uvTextures || []) { t.repeat.set(repU, repV); }
+
+        if (st.ent?.group?.userData) delete st.ent.group.userData._handCol;
       }
-      // Keep every auto-split segment locked to the same drawing session.
+
       if (st.points.length >= 140) {
         const tail = pt.clone(), sessionId = st.sessionId;
         this.finishStroke(handKey, true);
         this.startStroke(handKey, tail, sessionId);
       }
     },
+
     finishStroke(handKey, keepSession = false) {
       const st = this.activeByHand.get(handKey);
       this.activeByHand.delete(handKey);
       const sessionId = st?.sessionId || this.sessionByHand.get(handKey);
+
       if (st) {
         if (st.points.length < 2) {
-          // A one-point stroke was already registered at start; remove that
-          // placeholder entity as well as its scene object to avoid stale
-          // empty colliders accumulating in APP.entities.
           if (APP.removeEntity && st.ent?.id) APP.removeEntity(st.ent, false);
           else {
-            st.mesh.geometry.dispose(); st.mat.dispose(); st.mapTex?.dispose(); st.bumpTex?.dispose();
+            st.mesh.geometry?.dispose();
+            st.secondaryMesh?.geometry?.dispose();
+            st.mat?.dispose();
             if (st.group.parent) st.group.parent.remove(st.group);
           }
           const list = this.sessionEntities.get(sessionId);
@@ -461,33 +1213,109 @@
             if (idx >= 0) list.splice(idx, 1);
           }
         } else {
-          const box = new THREE.Box3().setFromObject(st.group), center = new V3();
-          box.getCenter(center); st.mesh.geometry.translate(-center.x, -center.y, -center.z);
-          st.group.position.copy(center);
-          st.group.updateMatrixWorld(true);
-          const ent = st.ent;
-          // Keep the same entity that was collidable during the live stroke;
-          // do not register a duplicate when the user releases the input.
-          ent.category = 'drawing'; ent.grabbable = false; ent.holdable = false;
-          ent._drawingInProgress = false; ent._drawingLocked = true;
-          ent._drawingSessionId = sessionId;
-          ent.hasGravity = !!APP.drawingGravity;
-          if (ent.physics) { ent.physics.enabled = !!APP.drawingGravity; ent.physics.gravity = !!APP.drawingGravity; }
-          if (ent.group?.userData) ent.group.userData._handCol = null;
-          APP.vrArms?.resolveDrawingCollision?.(ent);
-          if (!this.strokes.includes(ent)) this.strokes.push(ent);
+          if (st.style !== 'smoke') {
+            const box = new THREE.Box3().setFromObject(st.group);
+            const center = new V3();
+            box.getCenter(center);
+            st.mesh.geometry.translate(-center.x, -center.y, -center.z);
+            if (st.secondaryMesh) st.secondaryMesh.geometry.translate(-center.x, -center.y, -center.z);
+            if (st.pointLight) st.pointLight.position.sub(center);
+            st.group.position.copy(center);
+            st.group.updateMatrixWorld(true);
+            st.ent.meta.worldPoints = st.points.map((p) => p.clone());
+          } else {
+            const sm = st.ent.meta.smokeData;
+            if (sm && sm.count > 0) {
+              const center = new V3();
+              for (let i = 0; i < sm.count; i++) {
+                center.x += sm.basePositions[i * 3];
+                center.y += sm.basePositions[i * 3 + 1];
+                center.z += sm.basePositions[i * 3 + 2];
+              }
+              center.divideScalar(sm.count);
+              for (let i = 0; i < sm.count; i++) {
+                sm.basePositions[i * 3]     -= center.x;
+                sm.basePositions[i * 3 + 1] -= center.y;
+                sm.basePositions[i * 3 + 2] -= center.z;
+                sm.geo.attributes.position.array[i * 3]     = sm.basePositions[i * 3];
+                sm.geo.attributes.position.array[i * 3 + 1] = sm.basePositions[i * 3 + 1];
+                sm.geo.attributes.position.array[i * 3 + 2] = sm.basePositions[i * 3 + 2];
+              }
+              sm.geo.attributes.position.needsUpdate = true;
+              st.group.position.copy(center);
+              st.group.updateMatrixWorld(true);
+            }
+          }
+
+          if (st.ent.group?.userData) {
+            delete st.ent.group.userData._handCol;
+            delete st.ent.group.userData._geoLocal;
+            delete st.ent.group.userData._boundsCache;
+          }
+          if (!this.strokes.includes(st.ent)) this.strokes.push(st.ent);
         }
       }
+
+      // Only unlock collision & activate real physics AFTER the user releases drawing input
       if (!keepSession && sessionId) {
-        // Unlock only after the input has been released; block same-frame reacquisition.
+        const makeDynamic = !!APP.drawingGravity;
         for (const ent of this.sessionEntities.get(sessionId) || []) {
-          ent._drawingLocked = false; ent._drawingInProgress = false; ent.grabbable = true; ent.holdable = true;
+          const style = ent.meta?.brushStyle || 'metal';
+          ent._drawingInProgress = false;
+          ent._drawingLocked = false;
+          ent._noHandCollision = false;
+
+          if (style === 'smoke') {
+            ent.grabbable = false;
+            ent.holdable = false;
+            ent.meta.isStatic = false;
+            if (ent.physics) { ent.physics.enabled = false; ent.physics.gravity = false; }
+            continue;
+          }
+
+          ent.grabbable = true;
+          ent.holdable = true;
+          ent.meta.isStatic = !makeDynamic;
+
+          if (makeDynamic) {
+            if (style === 'rope' && ent.meta.worldPoints?.length >= 2) {
+              // Convert drawn rope curve into a live Verlet physics chain
+              const curve = new THREE.CatmullRomCurve3(ent.meta.worldPoints);
+              const totalLen = Math.max(0.08, curve.getLength());
+              const nodeCount = clamp(Math.round(totalLen / 0.045) + 1, 6, 26);
+              const nodes = [];
+              for (let i = 0; i < nodeCount; i++) {
+                const p = curve.getPoint(i / (nodeCount - 1));
+                nodes.push({ pos: p.clone(), prev: p.clone() });
+              }
+              const segLens = [];
+              for (let i = 0; i < nodeCount - 1; i++) segLens.push(nodes[i].pos.distanceTo(nodes[i + 1].pos));
+
+              let meshRef = null;
+              ent.group.traverse((c) => { if (!meshRef && c.isMesh) meshRef = c; });
+              ent.meta.verletRope = { nodes, segLens, radius: ent.meta.brushRadius || 0.011, mesh: meshRef, meshBuiltOnce: true };
+              ent.physics.enabled = false; // Handled directly by Verlet solver
+              ent.physics.gravity = false;
+            } else {
+              ent.hasGravity = true;
+              ent.physics.enabled = true;
+              ent.physics.gravity = true;
+              ent.physics.bounce = style === 'glass' ? 0.44 : (style === 'metal' ? 0.32 : 0.25);
+              ent.physics.friction = 0.88;
+              buildDynamicSamplePoints(ent);
+            }
+          } else {
+            ent.hasGravity = false;
+            ent.physics.enabled = false;
+            ent.physics.gravity = false;
+          }
         }
         this.sessionEntities.delete(sessionId);
         this.sessionByHand.delete(handKey);
-        APP._drawingGrabBlockUntil = Date.now() + 220;
+        APP._drawingGrabBlockUntil = Date.now() + 260;
       }
     },
+
     undo() {
       const last = this.strokes.pop();
       if (last) {
@@ -496,17 +1324,20 @@
         APP.ui?.toast?.('تم التراجع عن آخر خط.', 1600);
       } else { try { APP.undoDrawing?.(); } catch (_) {} }
     },
+
     clearAll() {
-      for (const hk of Array.from(this.activeByHand.keys())) this.finishStroke(hk);
+      for (const hk of Array.from(this.activeByHand.keys())) this.finishStroke(hk, false);
       while (this.strokes.length) {
         const st = this.strokes.pop();
         if (APP.removeEntity && st.id) APP.removeEntity(st, false);
         else if (st.group?.parent) st.group.parent.remove(st.group);
       }
-      this.sessionEntities.clear(); this.sessionByHand.clear();
+      this.sessionEntities.clear();
+      this.sessionByHand.clear();
       try { APP.clearDrawings?.(); } catch (_) {}
       APP.ui?.toast?.('تم مسح الرسومات.', 1600);
     },
+
     spawnPen() {
       if (typeof APP.executeCommand === 'function') { try { APP.executeCommand('make a pen', 'vr_menu'); return; } catch (_) {} }
       const penG = new THREE.Group(); penG.name = 'VR_3D_Pen';
@@ -517,6 +1348,7 @@
       penG.position.copy(pos); APP.scene.add(penG);
       APP.registerEntity?.(penG, { name: 'قلم ثلاثي الأبعاد', category: 'tool', isPen: true, grabbable: true, holdable: true, physics: { enabled: false } });
     },
+
     hasAnyHeldObject() {
       for (const ent of APP.entities || []) {
         if (!ent) continue;
@@ -527,31 +1359,38 @@
       }
       return false;
     },
-    update(isMenuBlockedFn) {
+
+    update(isMenuBlockedFn, dt, elapsed) {
       APP._drawingHands = APP._drawingHands || new Set();
       APP._drawingHands.clear();
+
+      animateSmokeRibbons(elapsed || performance.now() * 0.001);
+      stepDynamicStrokesPhysics(dt || 0.016);
+
       if (!this.enabled) return;
       const objectIsHeld = this.hasAnyHeldObject();
       for (const [hk, hand] of Object.entries(APP.hands || {})) {
-        if (!hand || !hand.active || (isMenuBlockedFn && isMenuBlockedFn(hk))) { this.finishStroke(hk); continue; }
+        if (!hand || !hand.active || (isMenuBlockedFn && isMenuBlockedFn(hk))) { this.finishStroke(hk, false); continue; }
         const raw = getRawHandState(hk, hand);
-        // Drawing is globally suspended while either hand holds any object.
         const drawingNow = !objectIsHeld && (hand.isHand ? raw.pinch : raw.trig);
         let tipPt = null;
         if (hand.isHand && hand.fingerTips?.index) tipPt = hand.fingerTips.index;
-        else if (hand.rayOrigin && hand.rayDir) tipPt = hand.rayOrigin.clone().addScaledVector(hand.rayDir.clone().normalize(), 0.06);
+        else if (hand.rayOrigin && hand.rayDir) tipPt = hand.rayOrigin.clone().addScaledVector(hand.rayDir.clone().normalize(), hk === 'dhand' ? 0.65 : 0.06);
         else if (hand.pos) tipPt = hand.pos;
+
         if (drawingNow && tipPt) {
           APP._drawingHands.add(hk);
           if (!this.activeByHand.has(hk)) this.startStroke(hk, tipPt);
           else this.extendStroke(hk, tipPt);
-        } else this.finishStroke(hk);
+        } else {
+          this.finishStroke(hk, false);
+        }
       }
     }
   };
 
   // ====================================================================
-  // 2. UNIFIED MINI-TOOLBAR REGISTRY & HELPER ACTIONS (ARABIC)
+  // 4. UNIFIED MINI-TOOLBAR REGISTRY & HELPER ACTIONS (ARABIC)
   // ====================================================================
   const MINI_DEFS = [
     { id: 'draw',    label: '🎨 الرسم الحر',       short: 'الرسم',    accent: '#00f5a0' },
@@ -562,8 +1401,8 @@
   ];
 
   const UI_STATE = {
-    openMinis: new Set(),        // active mini-toolbars in 3D & 2D dock
-    active2DMini: null,          // single active 2D mini drawer above main bar (keeps desktop super clean!)
+    openMinis: new Set(),
+    active2DMini: null,
     showFullLegacySculpt: false,
     pinsPage: 0,
     dofOn: true,
@@ -589,19 +1428,16 @@
   function applyLegacyDockState() {
     const scHud = document.getElementById('inst4-hud');
     if (scHud) scHud.classList.toggle('nxr-docked-hidden', !UI_STATE.showFullLegacySculpt);
-
     const pHud = document.getElementById('inst1-portal-splat-hud');
     if (pHud) pHud.classList.add('nxr-docked-hidden');
-
     const wEnv = document.getElementById('wxr-env-picker-btn');
     if (wEnv) wEnv.classList.add('nxr-docked-hidden');
-
     const wReal = document.getElementById('wxr-realism-toggle-btn');
     if (wReal) wReal.classList.add('nxr-docked-hidden');
   }
 
   // ====================================================================
-  // 3. HOLOGRAPHIC HIGH-TECH 3D MAIN BOARD + MINI-TOOLBARS + CORNER GRAB
+  // 5. HOLOGRAPHIC HIGH-TECH 3D MAIN BOARD + MINI-TOOLBARS
   // ====================================================================
   function injectToolbarCSS() {
     if (document.getElementById('wxrmr-tb-css')) return;
@@ -636,14 +1472,14 @@
     APP.scene.add(systemRoot);
 
     const boards = [];
-    const cornerHoldByHand = new Map(); // handKey -> { board, corner:'L'|'R', localOffPos, localOffQuat, rayDist, isRay }
-    const twoHandBoardState = new Map(); // board -> { startDist, startScale }
+    const cornerHoldByHand = new Map();
+    const twoHandBoardState = new Map();
     const menuBlockedHands = new Set();
-    const fingerTouchState = new Map(); // `${board.id}:${handKey}` -> { prevZ, lastTapT, lastZoneId }
+    const fingerTouchState = new Map();
     const raycaster = new THREE.Raycaster();
     const tmpVec = new V3(), tmpVecB = new V3(), tmpDir = new V3(), tmpLocal = new V3();
     const tmpMat4 = new THREE.Matrix4(), tmpX = new V3(), tmpY = new V3(), tmpZ = new V3();
-    const tmpQ = new THREE.Quaternion(), tmpQ2 = new THREE.Quaternion();
+    const tmpQ = new THREE.Quaternion();
 
     function makeHoloGlassMat(accentHex) {
       return new THREE.ShaderMaterial({
@@ -678,15 +1514,9 @@
     function drawChamferRect(ctx, x, y, w, h, cut, fill, stroke, lineW = 2.5) {
       const c = Math.min(cut, w * 0.3, h * 0.3);
       ctx.beginPath();
-      ctx.moveTo(x + c, y);
-      ctx.lineTo(x + w - c, y);
-      ctx.lineTo(x + w, y + c);
-      ctx.lineTo(x + w, y + h - c);
-      ctx.lineTo(x + w - c, y + h);
-      ctx.lineTo(x + c, y + h);
-      ctx.lineTo(x, y + h - c);
-      ctx.lineTo(x, y + c);
-      ctx.closePath();
+      ctx.moveTo(x + c, y); ctx.lineTo(x + w - c, y); ctx.lineTo(x + w, y + c);
+      ctx.lineTo(x + w, y + h - c); ctx.lineTo(x + w - c, y + h); ctx.lineTo(x + c, y + h);
+      ctx.lineTo(x, y + h - c); ctx.lineTo(x, y + c); ctx.closePath();
       if (fill) { ctx.fillStyle = fill; ctx.fill(); }
       if (stroke) { ctx.strokeStyle = stroke; ctx.lineWidth = lineW; ctx.stroke(); }
     }
@@ -706,11 +1536,7 @@
       grp.position.set(s * (W * 0.5 + 0.008), -H * 0.5 - 0.008, 0.012);
 
       const mat = new THREE.MeshStandardMaterial({
-        color: 0x0b2238,
-        emissive: accentColor,
-        emissiveIntensity: 0.78,
-        metalness: 0.65,
-        roughness: 0.22
+        color: 0x0b2238, emissive: accentColor, emissiveIntensity: 0.78, metalness: 0.65, roughness: 0.22
       });
       const horiz = new THREE.Mesh(new THREE.BoxGeometry(0.068, 0.016, 0.022), mat);
       horiz.position.set(-s * 0.024, 0, 0);
@@ -718,7 +1544,6 @@
       vert.position.set(0, 0.024, 0);
       const pad = new THREE.Mesh(new THREE.OctahedronGeometry(0.016, 1), mat);
       pad.position.set(0, 0, 0.004);
-
       const hitSphere = new THREE.Mesh(
         new THREE.SphereGeometry(0.068, 12, 10),
         new THREE.MeshBasicMaterial({ transparent: true, opacity: 0.0, depthWrite: false, colorWrite: false })
@@ -755,7 +1580,6 @@
       screenMesh.position.z = 0.003;
       panelGroup.add(screenMesh);
 
-      // Glowing neon frame bars
       const railMat = new THREE.MeshBasicMaterial({ color: accent, transparent: true, opacity: 0.78 });
       const topRail = new THREE.Mesh(new THREE.BoxGeometry(width * 0.72, 0.004, 0.006), railMat);
       topRail.position.set(0, height * 0.5 + 0.012, 0.004);
@@ -763,12 +1587,10 @@
       botRail.position.set(0, -height * 0.5 - 0.012, 0.004);
       panelGroup.add(topRail, botRail);
 
-      // Lower-left & lower-right 3D real-board corner handles
       const cL = buildCornerHandle('L', width, height, accent);
       const cR = buildCornerHandle('R', width, height, accent);
       panelGroup.add(cL.grp, cR.grp);
 
-      // Approach / Touch cursor ring on the holographic glass
       const cursorRing = new THREE.Mesh(
         new THREE.RingGeometry(0.007, 0.013, 24),
         new THREE.MeshBasicMaterial({ color: 0x7ef7d4, side: THREE.DoubleSide, transparent: true, opacity: 0.92, depthTest: false })
@@ -777,7 +1599,6 @@
       cursorRing.visible = false;
       panelGroup.add(cursorRing);
 
-      // Optional minimized Holographic Orb (for Main Board)
       let orbGroup = null, orbMesh = null, orbRingA = null, orbRingB = null;
       if (hasOrb) {
         orbGroup = new THREE.Group();
@@ -865,9 +1686,7 @@
       const now = performance.now();
       if (now - board.lastActionAt < (isHold ? 42 : 240)) return;
       board.lastActionAt = now;
-      if (!isHold) {
-        try { hand?.gamepad?.hapticActuators?.[0]?.pulse(0.35, 25); } catch (_) {}
-      }
+      if (!isHold) { try { hand?.gamepad?.hapticActuators?.[0]?.pulse(0.35, 25); } catch (_) {} }
       try { zone.action(uHit); } catch (e) { console.warn('[HoloBoard]', e); }
       syncState();
       redrawAllBoards();
@@ -876,26 +1695,20 @@
     function paintHoloFrame(board, subtitle) {
       const { ctx, canvasW: W, canvasH: H, accent, title } = board;
       ctx.clearRect(0, 0, W, H);
-
       const bg = ctx.createLinearGradient(0, 0, W, H);
       bg.addColorStop(0, 'rgba(6, 18, 32, 0.90)');
       bg.addColorStop(0.5, 'rgba(9, 24, 42, 0.88)');
       bg.addColorStop(1, 'rgba(4, 12, 22, 0.94)');
       drawChamferRect(ctx, 4, 4, W - 8, H - 8, 26, bg, accent, 3.5);
-
-      // Subtle sci-fi header bar
       drawChamferRect(ctx, 16, 14, W - 32, 54, 14, 'rgba(12, 34, 58, 0.78)', 'rgba(56, 189, 248, 0.45)', 2);
       ctx.fillStyle = accent;
       ctx.font = 'bold 26px system-ui, sans-serif';
       drawText(ctx, title, W - 34, 41, 'right', W * 0.55);
-
       if (subtitle) {
         ctx.fillStyle = '#93c5fd';
         ctx.font = 'bold 18px system-ui, sans-serif';
         drawText(ctx, subtitle, W * 0.44, 41, 'center', W * 0.34);
       }
-
-      // Corner grab indicator caption at very bottom
       ctx.fillStyle = 'rgba(125, 211, 252, 0.65)';
       ctx.font = '15px system-ui, sans-serif';
       drawText(ctx, '◺ اسحب من الزوايا السفلية لتحريك وتدوير اللوحة ◹', W / 2, H - 18, 'center', W - 80);
@@ -907,31 +1720,17 @@
       let fill = 'rgba(13, 33, 56, 0.86)';
       let stroke = 'rgba(56, 189, 248, 0.42)';
       let txtCol = '#e0f2fe';
-
-      if (opts.active) {
-        fill = 'rgba(6, 95, 70, 0.88)';
-        stroke = accent || '#00f5a0';
-        txtCol = '#ffffff';
-      }
-      if (opts.warn) {
-        fill = 'rgba(95, 22, 38, 0.86)';
-        stroke = '#fb7185';
-        txtCol = '#ffe4e6';
-      }
-      if (isHov) {
-        fill = opts.warn ? 'rgba(136, 29, 52, 0.94)' : 'rgba(14, 116, 144, 0.90)';
-        stroke = '#ffffff';
-      }
-
+      if (opts.active) { fill = 'rgba(6, 95, 70, 0.88)'; stroke = accent || '#00f5a0'; txtCol = '#ffffff'; }
+      if (opts.warn) { fill = 'rgba(95, 22, 38, 0.86)'; stroke = '#fb7185'; txtCol = '#ffe4e6'; }
+      if (isHov) { fill = opts.warn ? 'rgba(136, 29, 52, 0.94)' : 'rgba(14, 116, 144, 0.90)'; stroke = '#ffffff'; }
       drawChamferRect(ctx, x, y, w, h, 14, fill, stroke, isHov ? 4 : 2.2);
       ctx.fillStyle = txtCol;
       const fSize = opts.fontSize || (w < 170 ? 19 : 22);
       ctx.font = `bold ${fSize}px system-ui, sans-serif`;
-      drawText(ctx, label, x + w / 2, y + h / 2, 'center', w - 18);
+      drawText(ctx, label, x + w / 2, y + h / 2, 'center', w - 16);
       board.addZone(id, x, y, w, h, opts.action, opts.allowHold);
     }
 
-    // ---------------- MAIN HOLOGRAPHIC BOARD ----------------
     const mainBoard = createHoloBoard({
       id: 'main',
       title: '✦ مركز التحكم الهولوغرافي',
@@ -944,14 +1743,8 @@
         const blendTxt = w <= 0 ? 'ذكاء ١٠٠٪' : (w >= 100 ? 'تعليمات ١٠٠٪' : `ذكاء ${100 - w}% · تعليمات ${w}%`);
 
         paintHoloFrame(b, 'NexusXR');
+        paintHoloBtn(b, 'main_min', 28, 21, 130, 40, '— تصغير', { fontSize: 18, action: () => b.setMinimized(true) });
 
-        // Minimize button (top-left inside header)
-        paintHoloBtn(b, 'main_min', 28, 21, 130, 40, '— تصغير', {
-          fontSize: 18,
-          action: () => b.setMinimized(true)
-        });
-
-        // AI <-> Instructions Holographic Blend Slider
         const sx = 24, sy = 82, sw = 976, sh = 54;
         drawChamferRect(b.ctx, sx, sy, sw, sh, 14, 'rgba(6, 18, 32, 0.92)', b.hoveredId === 'main_blend' ? '#ffffff' : '#38bdf8', 2.4);
         const fillW = Math.max(26, (sw - 14) * (w / 100));
@@ -969,10 +1762,9 @@
           APP.setInstWeight?.(Math.round((rel * 100) / 5) * 5);
         }, true);
 
-        // Row 1: Core Action Buttons (2 rows x 4)
         const coreBtns = [
           { id: 'c_mic',  lbl: '🎤 المايك: ' + (APP.micActive ? 'مُفعّل' : 'متوقف'), act: !!APP.micActive, fn: () => APP.toggleMic?.() },
-          { id: 'c_bot',  lbl: '🤖 جيني: ' + (botOn ? 'مُفعّل' : 'متوقف'), act: botOn, fn: () => APP.bot?.toggle?.() },
+          { id: 'c_bot',  lbl: '🤖 أطلس: ' + (botOn ? 'مُفعّل' : 'متوقف'), act: botOn, fn: () => APP.bot?.toggle?.() },
           { id: 'c_lang', lbl: '🌐 اللغة: ' + (APP.lang === 'ar-DZ' ? 'عربي' : 'EN'), act: APP.lang === 'ar-DZ', fn: () => APP.setLang?.(APP.lang === 'ar-DZ' ? 'en-US' : 'ar-DZ') },
           { id: 'c_env',  lbl: '🌌 البيئة: ' + String(env).slice(0, 10), act: env !== 'default', fn: () => APP.visual?.cycleEnvironment?.() },
           { id: 'c_drop', lbl: '🖐️ إفلات الممسوك', act: false, fn: () => { releaseStuckGrabs(true); APP.ui?.toast?.('تم إفلات الأجسام الممسوكة.', 1500); } },
@@ -983,12 +1775,11 @@
         const cols = 4, padX = 24, gap = 14, bw = (1024 - padX * 2 - gap * (cols - 1)) / cols, bh = 74;
         coreBtns.forEach((btn, idx) => {
           const c = idx % cols, r = Math.floor(idx / cols);
-          const bx = padX + (cols - 1 - c) * (bw + gap); // RTL order right-to-left
+          const bx = padX + (cols - 1 - c) * (bw + gap);
           const by = 152 + r * (bh + 12);
           paintHoloBtn(b, btn.id, bx, by, bw, bh, btn.lbl, { active: btn.act, warn: btn.warn, action: btn.fn });
         });
 
-        // Row 2: Mini-Toolbar Launchers
         b.ctx.fillStyle = '#7dd3fc';
         b.ctx.font = 'bold 19px system-ui, sans-serif';
         drawText(b.ctx, 'الأشرطة المصغّرة (افتح أو أغلق أي لوحة متخصصة):', 1000, 344, 'right', 960);
@@ -998,14 +1789,12 @@
           const isOpen = UI_STATE.openMinis.has(def.id);
           const mx = padX + (MINI_DEFS.length - 1 - idx) * (mw + mGap);
           paintHoloBtn(b, 'open_mini_' + def.id, mx, 372, mw, mh, def.label, {
-            active: isOpen, fontSize: 19,
-            action: () => toggleMiniToolbar(def.id)
+            active: isOpen, fontSize: 19, action: () => toggleMiniToolbar(def.id)
           });
         });
       }
     });
 
-    // ---------------- MINI-TOOLBAR 1: PORTALS & VSPLAT ----------------
     const miniPortals = createHoloBoard({
       id: 'mini_portals',
       title: '🌀 البوابات و Vsplat',
@@ -1037,22 +1826,18 @@
             i1.spawnPortalAt(pos, f, null);
           }
         });
-
         paintHoloBtn(b, 'mp_next_p', px + bw + g, 174, bw, bh, '🖼️ مشهد: ' + (curPortalItem ? curPortalItem.name.slice(0, 12) : 'افتراضي'), {
-          fontSize: 18,
-          action: () => { if (i1 && pOpts.length) { i1.state.selectedPortalIdx = (i1.state.selectedPortalIdx + 1) % pOpts.length; } }
+          fontSize: 18, action: () => { if (i1 && pOpts.length) i1.state.selectedPortalIdx = (i1.state.selectedPortalIdx + 1) % pOpts.length; }
         });
         paintHoloBtn(b, 'mp_cls_all', px, 174, bw, bh, '✖ إغلاق كل البوابات', {
           warn: true, fontSize: 19, action: () => i1?.closeAllPortals?.()
         });
-
         paintHoloBtn(b, 'mp_sp_mod', px + bw + g, 264, bw, bh, '🧍 توليد Vsplat: ' + (curModel ? curModel.cleanName.slice(0, 9) : 'تلقائي'), {
           fontSize: 18, action: () => i1?.spawnVsplatModel?.(curModel?.cleanName || null)
         });
         paintHoloBtn(b, 'mp_nxt_mod', px, 264, bw, bh, '↻ تبديل الشخصية/المجسم', {
           fontSize: 18, action: () => { if (i1 && cat.splatModels?.length) i1.state.selectedModelIdx = (i1.state.selectedModelIdx + 1) % cat.splatModels.length; }
         });
-
         paintHoloBtn(b, 'mp_ld_scn', px + bw + g, 354, bw, bh, '🌍 عالم Splat: ' + (curScene ? curScene.cleanName.slice(0, 10) : 'تلقائي'), {
           active: !!i1?.state?.worldSplat, fontSize: 18, action: () => i1?.loadSplatWorldScene?.(curScene?.cleanName || null)
         });
@@ -1062,44 +1847,25 @@
       }
     });
 
-    // ---------------- MINI-TOOLBAR 2: SCULPT 3D ----------------
     const miniSculpt = createHoloBoard({
       id: 'mini_sculpt',
       title: '🗿 النحت ثلاثي الأبعاد',
       width: 0.48, height: 0.36, canvasW: 680, canvasH: 510,
       accent: '#2dd4bf',
       drawFn(b) {
-        const i4 = APP._inst4;
-        const st = i4?.state || {};
+        const i4 = APP._inst4, st = i4?.state || {};
         const modeAr = SCULPT_MODE_AR[st.mode] || st.mode || 'ذكاء';
         paintHoloFrame(b, st.sculptOn ? 'مُفعّل' : 'متوقف');
         paintHoloBtn(b, 'ms_close', 24, 21, 86, 40, 'إغلاق', { fontSize: 17, warn: true, action: () => setMiniOpen('sculpt', false) });
 
         const g = 12, px = 22, bw = (680 - px * 2 - g) / 2, bh = 78;
-        paintHoloBtn(b, 'ms_tog', px + bw + g, 84, bw, bh, '🗿 النحت: ' + (st.sculptOn ? 'تشغيل' : 'إيقاف'), {
-          active: !!st.sculptOn, fontSize: 20, action: () => i4?.toggle?.()
-        });
-        paintHoloBtn(b, 'ms_mode', px, 84, bw, bh, '🖌️ الفرشاة: ' + modeAr, {
-          fontSize: 19, action: () => i4?.cycleMode?.()
-        });
-
-        paintHoloBtn(b, 'ms_grav', px + bw + g, 174, bw, bh, '🪨 الجاذبية: ' + (st.gravityOn ? 'تشغيل' : 'إيقاف'), {
-          active: !!st.gravityOn, fontSize: 19, action: () => i4?.toggleGravity?.()
-        });
-        paintHoloBtn(b, 'ms_rig', px, 174, bw, bh, '🦴 تحريك العظام: ' + (st.riggingOn ? 'تشغيل' : 'إيقاف'), {
-          active: !!st.riggingOn, fontSize: 18, action: () => i4?.toggleRigging?.()
-        });
-
-        paintHoloBtn(b, 'ms_tex', px + bw + g, 264, bw, bh, '🖼️ خامة ملونة: ' + (st.texturedOn ? 'تشغيل' : 'إيقاف'), {
-          active: !!st.texturedOn, fontSize: 18, action: () => i4?.toggleTextured?.()
-        });
-        paintHoloBtn(b, 'ms_fill', px, 264, bw, bh, '🎨 تعبئة ذكية: ' + (st.awarenessFillOn ? 'تشغيل' : 'يدوي'), {
-          active: !!st.awarenessFillOn, fontSize: 18, action: () => i4?.toggleAwarenessFill?.()
-        });
-
-        paintHoloBtn(b, 'ms_undo', px + bw + g, 354, bw, bh, '↶ تراجع عن آخر نحت', {
-          fontSize: 19, action: () => i4?.undo?.()
-        });
+        paintHoloBtn(b, 'ms_tog', px + bw + g, 84, bw, bh, '🗿 النحت: ' + (st.sculptOn ? 'تشغيل' : 'إيقاف'), { active: !!st.sculptOn, fontSize: 20, action: () => i4?.toggle?.() });
+        paintHoloBtn(b, 'ms_mode', px, 84, bw, bh, '🖌️ الفرشاة: ' + modeAr, { fontSize: 19, action: () => i4?.cycleMode?.() });
+        paintHoloBtn(b, 'ms_grav', px + bw + g, 174, bw, bh, '🪨 الجاذبية: ' + (st.gravityOn ? 'تشغيل' : 'إيقاف'), { active: !!st.gravityOn, fontSize: 19, action: () => i4?.toggleGravity?.() });
+        paintHoloBtn(b, 'ms_rig', px, 174, bw, bh, '🦴 تحريك العظام: ' + (st.riggingOn ? 'تشغيل' : 'إيقاف'), { active: !!st.riggingOn, fontSize: 18, action: () => i4?.toggleRigging?.() });
+        paintHoloBtn(b, 'ms_tex', px + bw + g, 264, bw, bh, '🖼️ خامة ملونة: ' + (st.texturedOn ? 'تشغيل' : 'إيقاف'), { active: !!st.texturedOn, fontSize: 18, action: () => i4?.toggleTextured?.() });
+        paintHoloBtn(b, 'ms_fill', px, 264, bw, bh, '🎨 تعبئة ذكية: ' + (st.awarenessFillOn ? 'تشغيل' : 'يدوي'), { active: !!st.awarenessFillOn, fontSize: 18, action: () => i4?.toggleAwarenessFill?.() });
+        paintHoloBtn(b, 'ms_undo', px + bw + g, 354, bw, bh, '↶ تراجع عن آخر نحت', { fontSize: 19, action: () => i4?.undo?.() });
         paintHoloBtn(b, 'ms_full', px, 354, bw, bh, '🎛️ لوحة النحت الكاملة', {
           active: UI_STATE.showFullLegacySculpt, fontSize: 18,
           action: () => {
@@ -1112,62 +1878,70 @@
       }
     });
 
-    // ---------------- MINI-TOOLBAR 3: 3D AIR DRAW ----------------
     const miniDraw = createHoloBoard({
       id: 'mini_draw',
       title: '🎨 الرسم الحر ثلاثي الأبعاد',
-      width: 0.48, height: 0.36, canvasW: 680, canvasH: 510,
+      width: 0.50, height: 0.36, canvasW: 680, canvasH: 490,
       accent: '#00f5a0',
       drawFn(b) {
-        paintHoloFrame(b, 'الحجم: ' + vrDraw.getSizeLabel());
+        paintHoloFrame(b, `${vrDraw.getStyleMeta().short} · ${vrDraw.getSizeLabel()}`);
         paintHoloBtn(b, 'md_close', 24, 21, 86, 40, 'إغلاق', { fontSize: 17, warn: true, action: () => setMiniOpen('draw', false) });
 
-        // 6 Neon Color Swatches
+        // Row 1: 6 Color Swatches
         const swW = 86, swGap = 16, sx0 = 42;
         DRAW_COLORS.forEach((hex, idx) => {
           const sx = sx0 + idx * (swW + swGap);
           const sel = vrDraw.colorIdx === idx, hov = b.hoveredId === 'md_col_' + idx;
-          drawChamferRect(b.ctx, sx, 84, swW, 56, 12, hex, sel ? '#ffffff' : (hov ? '#7dd3fc' : '#1e293b'), sel ? 5 : 2.5);
-          b.addZone('md_col_' + idx, sx, 84, swW, 56, () => vrDraw.setColor(idx));
+          drawChamferRect(b.ctx, sx, 80, swW, 44, 10, hex, sel ? '#ffffff' : (hov ? '#7dd3fc' : '#1e293b'), sel ? 4.5 : 2);
+          b.addZone('md_col_' + idx, sx, 80, swW, 44, () => vrDraw.setColor(idx));
         });
 
-        const g = 12, px = 22, bw = (680 - px * 2 - g) / 2, bh = 86;
-        paintHoloBtn(b, 'md_tog', px + bw + g, 158, bw, bh, '✏️ الرسم بالهواء: ' + (vrDraw.enabled ? 'مُفعّل' : 'متوقف'), {
+        // Row 2: 5 Brush Styles (Metal, Rope, Light, Glass, Dense Smoke)
+        const px = 22, stGap = 8;
+        const stW = (680 - px * 2 - stGap * (BRUSH_STYLES.length - 1)) / BRUSH_STYLES.length;
+        BRUSH_STYLES.forEach((stMeta, idx) => {
+          const bx = px + (BRUSH_STYLES.length - 1 - idx) * (stW + stGap);
+          paintHoloBtn(b, 'md_st_' + stMeta.id, bx, 136, stW, 56, stMeta.label, {
+            active: vrDraw.brushStyle === stMeta.id, fontSize: 18,
+            action: () => vrDraw.setBrushStyle(stMeta.id)
+          });
+        });
+
+        // Row 3: Air Draw Toggle & Draw Gravity Toggle
+        const g = 12, bw2 = (680 - px * 2 - g) / 2;
+        paintHoloBtn(b, 'md_tog', px + bw2 + g, 204, bw2, 68, '✏️ الرسم بالهواء: ' + (vrDraw.enabled ? 'مُفعّل' : 'متوقف'), {
           active: vrDraw.enabled, fontSize: 20, action: () => vrDraw.toggle()
         });
-        paintHoloBtn(b, 'md_grav', px, 158, bw, bh, '🪨 جاذبية الرسم: ' + (APP.drawingGravity ? 'مُفعّل' : 'متوقف'), {
+        paintHoloBtn(b, 'md_grav', px, 204, bw2, 68, '🪨 جاذبية الرسم: ' + (APP.drawingGravity ? 'مُفعّل' : 'متوقف'), {
           active: !!APP.drawingGravity, fontSize: 20, action: () => APP.setDrawingGravity?.(!APP.drawingGravity)
         });
 
-        // Tap anywhere along this continuous slider to set brush radius.
-        const bx = 34, by = 264, sliderW = 612, sliderH = 42;
+        // Row 4: Continuous Brush Size Slider
+        const bx = 34, by = 304, sliderW = 612, sliderH = 44;
         const ratio = (vrDraw.getRadius() - DRAW_SIZE_MIN) / (DRAW_SIZE_MAX - DRAW_SIZE_MIN);
+        b.ctx.fillStyle = '#bae6fd'; b.ctx.font = 'bold 17px system-ui, sans-serif';
+        drawText(b.ctx, 'حجم الفرشاة: ' + vrDraw.getSizeLabel(), 340, 290, 'center', 300);
         drawChamferRect(b.ctx, bx, by, sliderW, sliderH, 12, 'rgba(8,25,40,.92)', '#38bdf8', 2.5);
-        b.ctx.fillStyle = 'rgba(0,245,160,.24)';
-        b.ctx.fillRect(bx + 12, by + 17, (sliderW - 24) * ratio, 8);
-        b.ctx.beginPath(); b.ctx.arc(bx + 12 + (sliderW - 24) * ratio, by + 21, 11, 0, Math.PI * 2);
+        b.ctx.fillStyle = 'rgba(0,245,160,.28)';
+        b.ctx.fillRect(bx + 14, by + 18, (sliderW - 28) * ratio, 8);
+        b.ctx.beginPath(); b.ctx.arc(bx + 14 + (sliderW - 28) * ratio, by + 22, 11, 0, Math.PI * 2);
         b.ctx.fillStyle = '#e2e8f0'; b.ctx.fill(); b.ctx.strokeStyle = '#00f5a0'; b.ctx.lineWidth = 3; b.ctx.stroke();
-        drawText(b.ctx, 'رفيع', bx + 16, by + 36, 'left', 60);
-        drawText(b.ctx, 'سميك', bx + sliderW - 16, by + 36, 'right', 60);
-        drawText(b.ctx, 'حجم الفرشاة: ' + vrDraw.getSizeLabel(), 340, by - 8, 'center', 300);
+        b.ctx.fillStyle = '#93c5fd'; b.ctx.font = '14px system-ui, sans-serif';
+        drawText(b.ctx, 'رفيع', bx + 20, by + 35, 'left', 60);
+        drawText(b.ctx, 'سميك', bx + sliderW - 20, by + 35, 'right', 60);
         b.addZone('md_brush_slider', bx, by, sliderW, sliderH, (uHit) => {
-          const pxHit = Math.max(0, Math.min(1, (uHit * 680 - bx) / sliderW));
+          const pxHit = clamp((uHit * 680 - bx) / sliderW, 0, 1);
           vrDraw.setBrushRadius(DRAW_SIZE_MIN + pxHit * (DRAW_SIZE_MAX - DRAW_SIZE_MIN));
-        });
-        paintHoloBtn(b, 'md_pen', px, 320, bw, 72, '🖊️ إحضار قلم 3D', {
-          fontSize: 20, action: () => vrDraw.spawnPen()
-        });
+        }, true);
 
-        paintHoloBtn(b, 'md_undo', px + bw + g, 404, bw, 72, '↶ تراجع عن آخر خط', {
-          fontSize: 20, action: () => vrDraw.undo()
-        });
-        paintHoloBtn(b, 'md_clr', px, 404, bw, 72, '🗑️ مسح الرسومات', {
-          warn: true, fontSize: 20, action: () => vrDraw.clearAll()
-        });
+        // Row 5: Pen, Undo, Clear
+        const g3 = 10, bw3 = (680 - px * 2 - g3 * 2) / 3;
+        paintHoloBtn(b, 'md_pen', px + (bw3 + g3) * 2, 362, bw3, 70, '🖊️ قلم 3D', { fontSize: 19, action: () => vrDraw.spawnPen() });
+        paintHoloBtn(b, 'md_undo', px + (bw3 + g3), 362, bw3, 70, '↶ تراجع', { fontSize: 19, action: () => vrDraw.undo() });
+        paintHoloBtn(b, 'md_clr', px, 362, bw3, 70, '🗑️ مسح', { warn: true, fontSize: 19, action: () => vrDraw.clearAll() });
       }
     });
 
-    // ---------------- MINI-TOOLBAR 4: OPTICS & ENVIRONMENT ----------------
     const miniOptics = createHoloBoard({
       id: 'mini_optics',
       title: '👁️ البصريات والبيئة',
@@ -1183,40 +1957,17 @@
         paintHoloBtn(b, 'mo_close', 24, 21, 86, 40, 'إغلاق', { fontSize: 17, warn: true, action: () => setMiniOpen('optics', false) });
 
         const g = 12, px = 22, bw = (680 - px * 2 - g) / 2, bh = 78;
-        paintHoloBtn(b, 'mo_real', px + bw + g, 84, bw, bh, '✨ الواقعية الفائقة: ' + (realOn ? 'تشغيل' : 'إيقاف'), {
-          active: realOn, fontSize: 19, action: () => vis?.toggleRealism?.()
-        });
-        paintHoloBtn(b, 'mo_mb', px, 84, bw, bh, '💨 ضبابية الحركة: ' + (UI_STATE.motionBlurOn ? 'تشغيل' : 'إيقاف'), {
-          active: UI_STATE.motionBlurOn, fontSize: 19,
-          action: () => { UI_STATE.motionBlurOn = !UI_STATE.motionBlurOn; vis?.setXRMotionBlur?.(UI_STATE.motionBlurOn); }
-        });
-
-        paintHoloBtn(b, 'mo_dof', px + bw + g, 174, bw, bh, '📷 عمق المجال DOF: ' + (UI_STATE.dofOn ? 'تشغيل' : 'إيقاف'), {
-          active: UI_STATE.dofOn, fontSize: 18,
-          action: () => { UI_STATE.dofOn = !UI_STATE.dofOn; vis?.setXRDOF?.(UI_STATE.dofOn); }
-        });
-        paintHoloBtn(b, 'mo_smk', px, 174, bw, bh, '☁️ الضباب والسحب: ' + (smokeOn ? 'تشغيل' : 'إيقاف'), {
-          active: smokeOn, fontSize: 18,
-          action: () => { UI_STATE.smokeOn = !smokeOn; vis?.setSmokeClouds?.(UI_STATE.smokeOn); }
-        });
-
-        paintHoloBtn(b, 'mo_def', px + bw + g, 264, bw, bh, '🌐 الواقع المعزز / الافتراضي', {
-          active: env === 'default', fontSize: 18, action: () => vis?.setEnvironment?.('default')
-        });
-        paintHoloBtn(b, 'mo_mtx', px, 264, bw, bh, '🟩 بيئة ماتريكس (Matrix)', {
-          active: env === 'matrix_black', fontSize: 18, action: () => vis?.setEnvironment?.('matrix_black')
-        });
-
-        paintHoloBtn(b, 'mo_con', px + bw + g, 354, bw, bh, '⬜ الغرفة البيضاء (Construct)', {
-          active: env === 'construct_gray', fontSize: 18, action: () => vis?.setEnvironment?.('construct_gray')
-        });
-        paintHoloBtn(b, 'mo_cyc', px, 354, bw, bh, '🔄 تبديل البيئة التالية', {
-          fontSize: 19, action: () => vis?.cycleEnvironment?.()
-        });
+        paintHoloBtn(b, 'mo_real', px + bw + g, 84, bw, bh, '✨ الواقعية الفائقة: ' + (realOn ? 'تشغيل' : 'إيقاف'), { active: realOn, fontSize: 19, action: () => vis?.toggleRealism?.() });
+        paintHoloBtn(b, 'mo_mb', px, 84, bw, bh, '💨 ضبابية الحركة: ' + (UI_STATE.motionBlurOn ? 'تشغيل' : 'إيقاف'), { active: UI_STATE.motionBlurOn, fontSize: 19, action: () => { UI_STATE.motionBlurOn = !UI_STATE.motionBlurOn; vis?.setXRMotionBlur?.(UI_STATE.motionBlurOn); } });
+        paintHoloBtn(b, 'mo_dof', px + bw + g, 174, bw, bh, '📷 عمق المجال DOF: ' + (UI_STATE.dofOn ? 'تشغيل' : 'إيقاف'), { active: UI_STATE.dofOn, fontSize: 18, action: () => { UI_STATE.dofOn = !UI_STATE.dofOn; vis?.setXRDOF?.(UI_STATE.dofOn); } });
+        paintHoloBtn(b, 'mo_smk', px, 174, bw, bh, '☁️ الضباب والسحب: ' + (smokeOn ? 'تشغيل' : 'إيقاف'), { active: smokeOn, fontSize: 18, action: () => { UI_STATE.smokeOn = !UI_STATE.smokeOn; vis?.setSmokeClouds?.(UI_STATE.smokeOn); } });
+        paintHoloBtn(b, 'mo_def', px + bw + g, 264, bw, bh, '🌐 الواقع المعزز / الافتراضي', { active: env === 'default', fontSize: 18, action: () => vis?.setEnvironment?.('default') });
+        paintHoloBtn(b, 'mo_mtx', px, 264, bw, bh, '🟩 بيئة ماتريكس (Matrix)', { active: env === 'matrix_black', fontSize: 18, action: () => vis?.setEnvironment?.('matrix_black') });
+        paintHoloBtn(b, 'mo_con', px + bw + g, 354, bw, bh, '⬜ الغرفة البيضاء (Construct)', { active: env === 'construct_gray', fontSize: 18, action: () => vis?.setEnvironment?.('construct_gray') });
+        paintHoloBtn(b, 'mo_cyc', px, 354, bw, bh, '🔄 تبديل البيئة التالية', { fontSize: 19, action: () => vis?.cycleEnvironment?.() });
       }
     });
 
-    // ---------------- MINI-TOOLBAR 5: PINNED ABILITIES ----------------
     const miniPins = createHoloBoard({
       id: 'mini_pins',
       title: '⚡ القدرات المثبتة',
@@ -1245,12 +1996,8 @@
           });
         }
 
-        paintHoloBtn(b, 'mi_next', 478, 404, 178, 54, 'التالي >', {
-          fontSize: 19, action: () => { UI_STATE.pinsPage = (UI_STATE.pinsPage + 1) % pCount; }
-        });
-        paintHoloBtn(b, 'mi_prev', 24, 404, 178, 54, '< السابق', {
-          fontSize: 19, action: () => { UI_STATE.pinsPage = (UI_STATE.pinsPage - 1 + pCount) % pCount; }
-        });
+        paintHoloBtn(b, 'mi_next', 478, 404, 178, 54, 'التالي >', { fontSize: 19, action: () => { UI_STATE.pinsPage = (UI_STATE.pinsPage + 1) % pCount; } });
+        paintHoloBtn(b, 'mi_prev', 24, 404, 178, 54, '< السابق', { fontSize: 19, action: () => { UI_STATE.pinsPage = (UI_STATE.pinsPage - 1 + pCount) % pCount; } });
       }
     });
 
@@ -1291,10 +2038,8 @@
       };
       const sl = slots[miniId] || { x: 0.64, y: 0, z: 0.12, yaw: -0.35 };
       mainBoard.root.updateMatrixWorld(true);
-      const localPos = new V3(sl.x, sl.y, sl.z);
-      b.root.position.copy(localPos).applyMatrix4(mainBoard.root.matrixWorld);
-      const qYaw = new THREE.Quaternion().setFromAxisAngle(UP, sl.yaw);
-      b.root.quaternion.copy(mainBoard.root.quaternion).multiply(qYaw);
+      b.root.position.set(sl.x, sl.y, sl.z).applyMatrix4(mainBoard.root.matrixWorld);
+      b.root.quaternion.copy(mainBoard.root.quaternion).multiply(new THREE.Quaternion().setFromAxisAngle(UP, sl.yaw));
       b.placedOnce = true;
     }
 
@@ -1314,9 +2059,7 @@
       refresh2DHUD();
     }
 
-    function toggleMiniToolbar(miniId) {
-      setMiniOpen(miniId, !UI_STATE.openMinis.has(miniId));
-    }
+    function toggleMiniToolbar(miniId) { setMiniOpen(miniId, !UI_STATE.openMinis.has(miniId)); }
 
     function closeAllMinis() {
       for (const id of Object.keys(MINI_BOARD_MAP)) {
@@ -1329,9 +2072,7 @@
     }
 
     function redrawAllBoards() {
-      for (const b of boards) {
-        if (b.root.visible && !b.minimized) b.redraw();
-      }
+      for (const b of boards) { if (b.root.visible && !b.minimized) b.redraw(); }
     }
 
     function syncPokeTargets() {
@@ -1339,15 +2080,9 @@
       if (!set) return;
       for (const b of boards) {
         const vis = b.root.visible;
-        if (vis && !b.minimized) {
-          set.add(b.screenMesh); set.add(b.cL.hitSphere); set.add(b.cR.hitSphere);
-        } else {
-          set.delete(b.screenMesh); set.delete(b.cL.hitSphere); set.delete(b.cR.hitSphere);
-        }
-        if (b.orbMesh) {
-          if (vis && b.minimized) set.add(b.orbMesh);
-          else set.delete(b.orbMesh);
-        }
+        if (vis && !b.minimized) { set.add(b.screenMesh); set.add(b.cL.hitSphere); set.add(b.cR.hitSphere); }
+        else { set.delete(b.screenMesh); set.delete(b.cL.hitSphere); set.delete(b.cR.hitSphere); }
+        if (b.orbMesh) { if (vis && b.minimized) set.add(b.orbMesh); else set.delete(b.orbMesh); }
       }
     }
 
@@ -1361,17 +2096,9 @@
       syncPokeTargets();
     }
 
-    function hide() {
-      for (const b of boards) b.setOpen(false);
-      syncPokeTargets();
-    }
+    function hide() { for (const b of boards) b.setOpen(false); syncPokeTargets(); }
+    function toggle() { if (mainBoard.root.visible) hide(); else show(true); }
 
-    function toggle() {
-      if (mainBoard.root.visible) hide();
-      else show(true);
-    }
-
-    // ---------------- DESKTOP 3D LOWER-CORNER DRAG & CLICK ----------------
     const desktopRay = new THREE.Raycaster(), desktopNdc = new V3();
     let desktopCornerDrag = null;
 
@@ -1444,20 +2171,16 @@
     }
 
     function onDesktopUp() { desktopCornerDrag = null; }
-
     window.addEventListener('pointerdown', onDesktopDown, { capture: true });
     window.addEventListener('pointermove', onDesktopMove, { passive: true });
     window.addEventListener('pointerup', onDesktopUp, { passive: true });
 
-    // ---------------- VR PINCH + INDEX-FINGER TAP + 3D LOWER-CORNER REAL-BOARD DRAG ----------------
     function updateInteraction(dt, elapsed) {
       stepJoystickLocomotionAndGrabPush(dt);
       releaseStuckGrabs(false);
       menuBlockedHands.clear();
 
       const hands = APP.hands || {};
-
-      // Animate open/holo shader & orb
       for (const b of boards) {
         if (!b.root.visible) continue;
         b.glassMat.uniforms.uTime.value = elapsed;
@@ -1477,248 +2200,203 @@
         b.cursorRing.visible = false;
       }
 
-      if (!systemRoot.visible) return;
+      if (systemRoot.visible) {
+        const holdsByBoard = new Map();
+        for (const [hk, hold] of Array.from(cornerHoldByHand.entries())) {
+          const hand = hands[hk];
+          const raw = hand ? getRawHandState(hk, hand) : null;
+          const stillHolding = !!(hand && hand.active && raw && (raw.trig || raw.grip || raw.pinch) && hold.board.root.visible && !hold.board.minimized);
+          if (!stillHolding) { cornerHoldByHand.delete(hk); continue; }
+          menuBlockedHands.add(hk);
+          if (hand.heldEntity) { try { APP.releaseEntity?.(hand); } catch (_) {} }
 
-      // 1. Update active lower-corner holds (1-Hand 6DOF or 2-Hand Real-Board Hold)
-      const holdsByBoard = new Map();
-      for (const [hk, hold] of Array.from(cornerHoldByHand.entries())) {
-        const hand = hands[hk];
-        const raw = hand ? getRawHandState(hk, hand) : null;
-        const stillHolding = !!(hand && hand.active && raw && (raw.trig || raw.grip || raw.pinch) && hold.board.root.visible && !hold.board.minimized);
-        if (!stillHolding) {
-          cornerHoldByHand.delete(hk);
-          continue;
-        }
-        menuBlockedHands.add(hk);
-        // Prevent world entity grabber from stealing this hand
-        if (hand.heldEntity) { try { APP.releaseEntity?.(hand); } catch (_) {} }
-
-        // Allow joystick Y push/pull when holding via ray
-        if (hold.isRay) {
-          const ax = getHandAxes(hand);
-          if (Math.abs(ax.y) > 0) hold.rayDist = clamp(hold.rayDist - ax.y * 1.3 * dt, 0.22, 3.0);
-          tmpDir.copy(hand.rayDir).normalize();
-          hold.curAnchorPos = tmpVec.copy(hand.rayOrigin).addScaledVector(tmpDir, hold.rayDist).clone();
-        } else {
-          hold.curAnchorPos = (hand.isHand && hand.fingerTips?.thumb ? tmpVec.lerpVectors(hand.fingerTips.index, hand.fingerTips.thumb, 0.5) : hand.pos).clone();
-        }
-        hold.curQuat = (hand.quat || new THREE.Quaternion()).clone();
-
-        if (!holdsByBoard.has(hold.board)) holdsByBoard.set(hold.board, []);
-        holdsByBoard.get(hold.board).push(hold);
-      }
-
-      // Apply transforms to held boards
-      for (const b of boards) {
-        const holds = holdsByBoard.get(b);
-        if (!holds || !holds.length) {
-          twoHandBoardState.delete(b);
-          continue;
-        }
-
-        if (holds.length >= 2) {
-          // 2-HAND REAL-BOARD HOLD: span between Lower-Left & Lower-Right corners!
-          let hL = holds.find((h) => h.corner === 'L') || holds[0];
-          let hR = holds.find((h) => h.corner === 'R' && h !== hL) || holds[1];
-          const pL = hL.curAnchorPos, pR = hR.curAnchorPos;
-          const dist = Math.max(0.18, pL.distanceTo(pR));
-
-          let st2 = twoHandBoardState.get(b);
-          if (!st2) {
-            st2 = { startDist: dist, startScale: b.root.scale.x };
-            twoHandBoardState.set(b, st2);
+          if (hold.isRay) {
+            const ax = getHandAxes(hand);
+            if (Math.abs(ax.y) > 0) hold.rayDist = clamp(hold.rayDist - ax.y * 1.3 * dt, 0.22, 3.0);
+            tmpDir.copy(hand.rayDir).normalize();
+            hold.curAnchorPos = tmpVec.copy(hand.rayOrigin).addScaledVector(tmpDir, hold.rayDist).clone();
+          } else {
+            hold.curAnchorPos = (hand.isHand && hand.fingerTips?.thumb ? tmpVec.lerpVectors(hand.fingerTips.index, hand.fingerTips.thumb, 0.5) : hand.pos).clone();
           }
-
-          const newScale = clamp(st2.startScale * (dist / st2.startDist), 0.60, 1.70);
-          b.root.scale.setScalar(newScale);
-
-          tmpX.subVectors(pR, pL).normalize();
-          tmpVec.set(0, 1, 0).applyQuaternion(hL.curQuat);
-          tmpVecB.set(0, 1, 0).applyQuaternion(hR.curQuat);
-          tmpY.addVectors(tmpVec, tmpVecB).multiplyScalar(0.5).lerp(UP, 0.25).normalize();
-          tmpZ.crossVectors(tmpX, tmpY);
-          if (tmpZ.lengthSq() < 1e-4) tmpZ.set(0, 0, 1);
-          tmpZ.normalize();
-          tmpY.crossVectors(tmpZ, tmpX).normalize();
-
-          tmpMat4.makeBasis(tmpX, tmpY, tmpZ);
-          tmpQ.setFromRotationMatrix(tmpMat4);
-
-          const midBottom = tmpVec.lerpVectors(pL, pR, 0.5);
-          const targetCenter = midBottom.addScaledVector(tmpY, (b.height * 0.5 + 0.008) * newScale);
-          b.root.position.lerp(targetCenter, 0.72);
-          b.root.quaternion.slerp(tmpQ, 0.72);
-          b.hoverCorner = 'BOTH';
-        } else {
-          // 1-HAND 6DOF CORNER HOLD: tilt & move naturally like holding a board by one corner!
-          twoHandBoardState.delete(b);
-          const h = holds[0];
-          const desiredPos = h.localOffPos.clone().applyQuaternion(h.curQuat).add(h.curAnchorPos);
-          const desiredQuat = h.curQuat.clone().multiply(h.localOffQuat);
-          b.root.position.lerp(desiredPos, 0.72);
-          b.root.quaternion.slerp(desiredQuat, 0.72);
-          b.hoverCorner = h.corner;
+          hold.curQuat = (hand.quat || new THREE.Quaternion()).clone();
+          if (!holdsByBoard.has(hold.board)) holdsByBoard.set(hold.board, []);
+          holdsByBoard.get(hold.board).push(hold);
         }
-      }
 
-      // 2. Check all hands for Corner Grab Initiation, Index-Finger Tap, and Pinch/Ray Click
-      const boardHoverState = new Map();
+        for (const b of boards) {
+          const holds = holdsByBoard.get(b);
+          if (!holds || !holds.length) { twoHandBoardState.delete(b); continue; }
+          if (holds.length >= 2) {
+            let hL = holds.find((h) => h.corner === 'L') || holds[0];
+            let hR = holds.find((h) => h.corner === 'R' && h !== hL) || holds[1];
+            const pL = hL.curAnchorPos, pR = hR.curAnchorPos;
+            const dist = Math.max(0.18, pL.distanceTo(pR));
+            let st2 = twoHandBoardState.get(b);
+            if (!st2) { st2 = { startDist: dist, startScale: b.root.scale.x }; twoHandBoardState.set(b, st2); }
+            const newScale = clamp(st2.startScale * (dist / st2.startDist), 0.60, 1.70);
+            b.root.scale.setScalar(newScale);
 
-      for (const [hk, hand] of Object.entries(hands)) {
-        if (!hand || !hand.active || cornerHoldByHand.has(hk)) continue;
-        const raw = getRawHandState(hk, hand);
-        const indexTip = hand.isHand ? (hand.fingerTips?.index || hand.pos) : null;
-        const pinchPos = hand.isHand && hand.fingerTips?.index && hand.fingerTips?.thumb
-          ? tmpVecB.lerpVectors(hand.fingerTips.index, hand.fingerTips.thumb, 0.5)
-          : hand.pos;
+            tmpX.subVectors(pR, pL).normalize();
+            tmpVec.set(0, 1, 0).applyQuaternion(hL.curQuat);
+            tmpVecB.set(0, 1, 0).applyQuaternion(hR.curQuat);
+            tmpY.addVectors(tmpVec, tmpVecB).multiplyScalar(0.5).lerp(UP, 0.25).normalize();
+            tmpZ.crossVectors(tmpX, tmpY);
+            if (tmpZ.lengthSq() < 1e-4) tmpZ.set(0, 0, 1);
+            tmpZ.normalize();
+            tmpY.crossVectors(tmpZ, tmpX).normalize();
+            tmpMat4.makeBasis(tmpX, tmpY, tmpZ);
+            tmpQ.setFromRotationMatrix(tmpMat4);
 
-        let handConsumed = false;
-
-        // A) Check direct physical lower-corner pinch/grip first (within 9.5cm of corner handle)
-        if ((raw.justGrip || raw.justPinch || raw.justTrig) && pinchPos) {
-          for (const b of boards) {
-            if (!b.root.visible || b.minimized) continue;
-            for (const [cCode, handle] of [['L', b.cL], ['R', b.cR]]) {
-              handle.grp.getWorldPosition(tmpVec);
-              if (pinchPos.distanceTo(tmpVec) <= 0.095 * b.root.scale.x) {
-                if (hand.heldEntity) { try { APP.releaseEntity?.(hand); } catch (_) {} }
-                const hQuat = hand.quat || new THREE.Quaternion();
-                const invQ = hQuat.clone().invert();
-                cornerHoldByHand.set(hk, {
-                  board: b, corner: cCode, isRay: false, rayDist: 0,
-                  localOffPos: b.root.position.clone().sub(pinchPos).applyQuaternion(invQ),
-                  localOffQuat: invQ.multiply(b.root.quaternion)
-                });
-                try { hand.gamepad?.hapticActuators?.[0]?.pulse(0.42, 30); } catch (_) {}
-                menuBlockedHands.add(hk);
-                handConsumed = true;
-                break;
-              }
-            }
-            if (handConsumed) break;
+            const midBottom = tmpVec.lerpVectors(pL, pR, 0.5);
+            const targetCenter = midBottom.addScaledVector(tmpY, (b.height * 0.5 + 0.008) * newScale);
+            b.root.position.lerp(targetCenter, 0.72);
+            b.root.quaternion.slerp(tmpQ, 0.72);
+            b.hoverCorner = 'BOTH';
+          } else {
+            twoHandBoardState.delete(b);
+            const h = holds[0];
+            b.root.position.lerp(h.localOffPos.clone().applyQuaternion(h.curQuat).add(h.curAnchorPos), 0.72);
+            b.root.quaternion.slerp(h.curQuat.clone().multiply(h.localOffQuat), 0.72);
+            b.hoverCorner = h.corner;
           }
         }
-        if (handConsumed) continue;
 
-        // B) Direct Index-Finger Tap + Near Pinch on Holo Glass (no ray needed when up close!)
-        if (hand.isHand && indexTip) {
-          for (const b of boards) {
-            if (!b.root.visible) continue;
-            if (b.minimized && b.orbMesh) {
-              b.orbMesh.getWorldPosition(tmpVec);
-              if (indexTip.distanceTo(tmpVec) < 0.085) {
-                menuBlockedHands.add(hk);
-                if (raw.justPinch || indexTip.distanceTo(tmpVec) < 0.055) { b.setMinimized(false); handConsumed = true; break; }
-              }
-              continue;
-            }
+        const boardHoverState = new Map();
+        for (const [hk, hand] of Object.entries(hands)) {
+          if (!hand || !hand.active || cornerHoldByHand.has(hk)) continue;
+          const raw = getRawHandState(hk, hand);
+          const indexTip = hand.isHand ? (hand.fingerTips?.index || hand.pos) : null;
+          const pinchPos = hand.isHand && hand.fingerTips?.index && hand.fingerTips?.thumb
+            ? tmpVecB.lerpVectors(hand.fingerTips.index, hand.fingerTips.thumb, 0.5)
+            : hand.pos;
 
-            // Proximity highlight for lower corners when hand hovers near them
-            for (const [cCode, handle] of [['L', b.cL], ['R', b.cR]]) {
-              handle.grp.getWorldPosition(tmpVec);
-              if (pinchPos && pinchPos.distanceTo(tmpVec) <= 0.095 * b.root.scale.x) b.hoverCorner = cCode;
-            }
-
-            tmpLocal.copy(indexTip);
-            b.screenMesh.worldToLocal(tmpLocal);
-            const u = tmpLocal.x / b.width + 0.5;
-            const v = tmpLocal.y / b.height + 0.5;
-            const touchKey = `${b.id}:${hk}`;
-            const prevState = fingerTouchState.get(touchKey) || { prevZ: 1.0, lastTapT: 0, lastZoneId: null };
-
-            if (u >= 0 && u <= 1 && v >= 0 && v <= 1 && tmpLocal.z > -0.055 && tmpLocal.z < 0.085) {
-              menuBlockedHands.add(hk);
-              handConsumed = true;
-
-              // Show holographic finger cursor ring on glass
-              b.cursorRing.visible = true;
-              b.cursorRing.position.set(tmpLocal.x, tmpLocal.y, 0.007);
-              const proxScale = clamp(0.65 + tmpLocal.z * 6.0, 0.65, 1.5);
-              b.cursorRing.scale.setScalar(proxScale);
-
-              const now = performance.now();
-              const indexTapped = (prevState.prevZ > 0.012 && tmpLocal.z <= 0.012 && tmpLocal.z > -0.050 && (now - prevState.lastTapT > 280));
-              const directPinch = raw.justPinch;
-
-              for (const z of b.hitZones) {
-                if (u >= z.u0 && u <= z.u1 && v >= z.v0 && v <= z.v1) {
-                  boardHoverState.set(b, z.id);
-                  const sliderSlide = z.allowHold && (raw.pinch || Math.abs(tmpLocal.z) < 0.025);
-                  if (indexTapped || directPinch || sliderSlide) {
-                    if (indexTapped) { prevState.lastTapT = now; prevState.lastZoneId = z.id; }
-                    triggerBoardZone(b, z, hand, u, sliderSlide && !indexTapped && !directPinch);
-                  }
+          let handConsumed = false;
+          if ((raw.justGrip || raw.justPinch || raw.justTrig) && pinchPos) {
+            for (const b of boards) {
+              if (!b.root.visible || b.minimized) continue;
+              for (const [cCode, handle] of [['L', b.cL], ['R', b.cR]]) {
+                handle.grp.getWorldPosition(tmpVec);
+                if (pinchPos.distanceTo(tmpVec) <= 0.095 * b.root.scale.x) {
+                  if (hand.heldEntity) { try { APP.releaseEntity?.(hand); } catch (_) {} }
+                  const hQuat = hand.quat || new THREE.Quaternion();
+                  const invQ = hQuat.clone().invert();
+                  cornerHoldByHand.set(hk, {
+                    board: b, corner: cCode, isRay: false, rayDist: 0,
+                    localOffPos: b.root.position.clone().sub(pinchPos).applyQuaternion(invQ),
+                    localOffQuat: invQ.multiply(b.root.quaternion)
+                  });
+                  try { hand.gamepad?.hapticActuators?.[0]?.pulse(0.42, 30); } catch (_) {}
+                  menuBlockedHands.add(hk);
+                  handConsumed = true;
                   break;
                 }
               }
-            }
-            prevState.prevZ = tmpLocal.z;
-            fingerTouchState.set(touchKey, prevState);
-            if (handConsumed) break;
-          }
-        }
-        if (handConsumed) continue;
-
-        // C) Raycast Interaction (Controller Laser or Hand Ray for Pinch / Trigger / Corner Grab)
-        if (hand.rayOrigin && hand.rayDir) {
-          tmpDir.copy(hand.rayDir).normalize();
-          raycaster.set(hand.rayOrigin, tmpDir);
-
-          // Collect visible targets sorted by closest hit
-          const rayTargets = [];
-          for (const b of boards) {
-            if (!b.root.visible) continue;
-            if (b.minimized && b.orbMesh) rayTargets.push({ b, kind: 'orb', obj: b.orbMesh });
-            else if (!b.minimized) {
-              rayTargets.push({ b, kind: 'cL', obj: b.cL.hitSphere });
-              rayTargets.push({ b, kind: 'cR', obj: b.cR.hitSphere });
-              rayTargets.push({ b, kind: 'screen', obj: b.screenMesh });
+              if (handConsumed) break;
             }
           }
+          if (handConsumed) continue;
 
-          if (rayTargets.length) {
-            const hits = raycaster.intersectObjects(rayTargets.map((t) => t.obj), false);
-            if (hits.length && hits[0].distance < 4.5) {
-              const hit = hits[0];
-              const match = rayTargets.find((t) => t.obj === hit.object);
-              if (match) {
-                const b = match.b;
+          if (hand.isHand && indexTip) {
+            for (const b of boards) {
+              if (!b.root.visible) continue;
+              if (b.minimized && b.orbMesh) {
+                b.orbMesh.getWorldPosition(tmpVec);
+                if (indexTip.distanceTo(tmpVec) < 0.085) {
+                  menuBlockedHands.add(hk);
+                  if (raw.justPinch || indexTip.distanceTo(tmpVec) < 0.055) { b.setMinimized(false); handConsumed = true; break; }
+                }
+                continue;
+              }
+              for (const [cCode, handle] of [['L', b.cL], ['R', b.cR]]) {
+                handle.grp.getWorldPosition(tmpVec);
+                if (pinchPos && pinchPos.distanceTo(tmpVec) <= 0.095 * b.root.scale.x) b.hoverCorner = cCode;
+              }
+              tmpLocal.copy(indexTip); b.screenMesh.worldToLocal(tmpLocal);
+              const u = tmpLocal.x / b.width + 0.5, v = tmpLocal.y / b.height + 0.5;
+              const touchKey = `${b.id}:${hk}`;
+              const prevState = fingerTouchState.get(touchKey) || { prevZ: 1.0, lastTapT: 0 };
+
+              if (u >= 0 && u <= 1 && v >= 0 && v <= 1 && tmpLocal.z > -0.055 && tmpLocal.z < 0.085) {
                 menuBlockedHands.add(hk);
+                handConsumed = true;
+                b.cursorRing.visible = true;
+                b.cursorRing.position.set(tmpLocal.x, tmpLocal.y, 0.007);
+                b.cursorRing.scale.setScalar(clamp(0.65 + tmpLocal.z * 6.0, 0.65, 1.5));
 
-                if (match.kind === 'orb') {
-                  if (raw.justTrig || raw.justPinch) b.setMinimized(false);
-                } else if (match.kind === 'cL' || match.kind === 'cR') {
-                  const cCode = match.kind === 'cL' ? 'L' : 'R';
-                  b.hoverCorner = cCode;
-                  b.cursorRing.visible = true;
-                  tmpLocal.copy(hit.point); b.panelGroup.worldToLocal(tmpLocal);
-                  b.cursorRing.position.copy(tmpLocal);
-                  if (raw.justTrig || raw.justGrip || raw.justPinch) {
-                    if (hand.heldEntity) { try { APP.releaseEntity?.(hand); } catch (_) {} }
-                    const hQuat = hand.quat || new THREE.Quaternion();
-                    const invQ = hQuat.clone().invert();
-                    cornerHoldByHand.set(hk, {
-                      board: b, corner: cCode, isRay: true, rayDist: hit.distance,
-                      localOffPos: b.root.position.clone().sub(hit.point).applyQuaternion(invQ),
-                      localOffQuat: invQ.multiply(b.root.quaternion)
-                    });
-                    try { hand.gamepad?.hapticActuators?.[0]?.pulse(0.42, 30); } catch (_) {}
+                const now = performance.now();
+                const indexTapped = (prevState.prevZ > 0.012 && tmpLocal.z <= 0.012 && tmpLocal.z > -0.050 && (now - prevState.lastTapT > 280));
+                const directPinch = raw.justPinch;
+                for (const z of b.hitZones) {
+                  if (u >= z.u0 && u <= z.u1 && v >= z.v0 && v <= z.v1) {
+                    boardHoverState.set(b, z.id);
+                    const sliderSlide = z.allowHold && (raw.pinch || Math.abs(tmpLocal.z) < 0.025);
+                    if (indexTapped || directPinch || sliderSlide) {
+                      if (indexTapped) prevState.lastTapT = now;
+                      triggerBoardZone(b, z, hand, u, sliderSlide && !indexTapped && !directPinch);
+                    }
+                    break;
                   }
-                } else if (match.kind === 'screen' && hit.uv) {
-                  tmpLocal.copy(hit.point); b.panelGroup.worldToLocal(tmpLocal);
-                  b.cursorRing.visible = true;
-                  b.cursorRing.position.set(tmpLocal.x, tmpLocal.y, 0.007);
-                  b.cursorRing.scale.setScalar(1.0);
+                }
+              }
+              prevState.prevZ = tmpLocal.z;
+              fingerTouchState.set(touchKey, prevState);
+              if (handConsumed) break;
+            }
+          }
+          if (handConsumed) continue;
 
-                  const uv = hit.uv;
-                  for (const z of b.hitZones) {
-                    if (uv.x >= z.u0 && uv.x <= z.u1 && uv.y >= z.v0 && uv.y <= z.v1) {
-                      boardHoverState.set(b, z.id);
-                      const holdingSlider = z.allowHold && (raw.trig || raw.pinch);
-                      if (raw.justTrig || raw.justPinch || holdingSlider) {
-                        triggerBoardZone(b, z, hand, uv.x, holdingSlider && !raw.justTrig && !raw.justPinch);
+          if (hand.rayOrigin && hand.rayDir) {
+            tmpDir.copy(hand.rayDir).normalize();
+            raycaster.set(hand.rayOrigin, tmpDir);
+            const rayTargets = [];
+            for (const b of boards) {
+              if (!b.root.visible) continue;
+              if (b.minimized && b.orbMesh) rayTargets.push({ b, kind: 'orb', obj: b.orbMesh });
+              else if (!b.minimized) {
+                rayTargets.push({ b, kind: 'cL', obj: b.cL.hitSphere }, { b, kind: 'cR', obj: b.cR.hitSphere }, { b, kind: 'screen', obj: b.screenMesh });
+              }
+            }
+            if (rayTargets.length) {
+              const hits = raycaster.intersectObjects(rayTargets.map((t) => t.obj), false);
+              if (hits.length && hits[0].distance < 4.5) {
+                const hit = hits[0], match = rayTargets.find((t) => t.obj === hit.object);
+                if (match) {
+                  const b = match.b;
+                  menuBlockedHands.add(hk);
+                  if (match.kind === 'orb') {
+                    if (raw.justTrig || raw.justPinch) b.setMinimized(false);
+                  } else if (match.kind === 'cL' || match.kind === 'cR') {
+                    const cCode = match.kind === 'cL' ? 'L' : 'R';
+                    b.hoverCorner = cCode;
+                    b.cursorRing.visible = true;
+                    tmpLocal.copy(hit.point); b.panelGroup.worldToLocal(tmpLocal);
+                    b.cursorRing.position.copy(tmpLocal);
+                    if (raw.justTrig || raw.justGrip || raw.justPinch) {
+                      if (hand.heldEntity) { try { APP.releaseEntity?.(hand); } catch (_) {} }
+                      const hQuat = hand.quat || new THREE.Quaternion();
+                      const invQ = hQuat.clone().invert();
+                      cornerHoldByHand.set(hk, {
+                        board: b, corner: cCode, isRay: true, rayDist: hit.distance,
+                        localOffPos: b.root.position.clone().sub(hit.point).applyQuaternion(invQ),
+                        localOffQuat: invQ.multiply(b.root.quaternion)
+                      });
+                      try { hand.gamepad?.hapticActuators?.[0]?.pulse(0.42, 30); } catch (_) {}
+                    }
+                  } else if (match.kind === 'screen' && hit.uv) {
+                    tmpLocal.copy(hit.point); b.panelGroup.worldToLocal(tmpLocal);
+                    b.cursorRing.visible = true;
+                    b.cursorRing.position.set(tmpLocal.x, tmpLocal.y, 0.007);
+                    b.cursorRing.scale.setScalar(1.0);
+                    const uv = hit.uv;
+                    for (const z of b.hitZones) {
+                      if (uv.x >= z.u0 && uv.x <= z.u1 && uv.y >= z.v0 && uv.y <= z.v1) {
+                        boardHoverState.set(b, z.id);
+                        const holdingSlider = z.allowHold && (raw.trig || raw.pinch);
+                        if (raw.justTrig || raw.justPinch || holdingSlider) {
+                          triggerBoardZone(b, z, hand, uv.x, holdingSlider && !raw.justTrig && !raw.justPinch);
+                        }
+                        break;
                       }
-                      break;
                     }
                   }
                 }
@@ -1726,21 +2404,17 @@
             }
           }
         }
+
+        for (const b of boards) {
+          if (!b.root.visible) continue;
+          b.cL.mat.emissiveIntensity = (b.hoverCorner === 'L' || b.hoverCorner === 'BOTH') ? 2.2 : 0.78;
+          b.cR.mat.emissiveIntensity = (b.hoverCorner === 'R' || b.hoverCorner === 'BOTH') ? 2.2 : 0.78;
+          const nextHov = boardHoverState.get(b) || null;
+          if (nextHov !== b.hoveredId) { b.hoveredId = nextHov; b.redraw(); }
+        }
       }
 
-      // Update corner handle glow & button hover states
-      for (const b of boards) {
-        if (!b.root.visible) continue;
-        const glowL = (b.hoverCorner === 'L' || b.hoverCorner === 'BOTH') ? 2.2 : 0.78;
-        const glowR = (b.hoverCorner === 'R' || b.hoverCorner === 'BOTH') ? 2.2 : 0.78;
-        b.cL.mat.emissiveIntensity = glowL;
-        b.cR.mat.emissiveIntensity = glowR;
-
-        const nextHov = boardHoverState.get(b) || null;
-        if (nextHov !== b.hoveredId) { b.hoveredId = nextHov; b.redraw(); }
-      }
-
-      vrDraw.update((hk) => menuBlockedHands.has(hk));
+      vrDraw.update((hk) => menuBlockedHands.has(hk), dt, elapsed);
     }
 
     function dispose() {
@@ -1754,23 +2428,16 @@
     }
 
     return {
-      root: mainBoard.root,
-      screenMesh: mainBoard.screenMesh,
-      orbMesh: mainBoard.orbMesh,
+      root: mainBoard.root, screenMesh: mainBoard.screenMesh, orbMesh: mainBoard.orbMesh,
       boards, mainBoard, MINI_BOARD_MAP,
-      show, hide, toggle,
-      minimize: () => mainBoard.setMinimized(true),
-      expand: () => mainBoard.setMinimized(false),
-      isVisible: () => mainBoard.root.visible,
-      setMiniOpen, toggleMiniToolbar, closeAllMinis,
-      redraw: redrawAllBoards,
-      update: updateInteraction,
-      dispose
+      show, hide, toggle, minimize: () => mainBoard.setMinimized(true), expand: () => mainBoard.setMinimized(false),
+      isVisible: () => mainBoard.root.visible, setMiniOpen, toggleMiniToolbar, closeAllMinis,
+      redraw: redrawAllBoards, update: updateInteraction, dispose
     };
   })();
 
   // ====================================================================
-  // 4. ORGANIZED ARABIC HOLOGRAPHIC 2D HUD (MAIN BAR + MINI-TOOLBAR DOCK)
+  // 6. ORGANIZED ARABIC HOLOGRAPHIC 2D HUD
   // ====================================================================
   let hudContainer = null, miniDockEl = null, mainCardEl = null, cmdInput = null;
 
@@ -1782,7 +2449,6 @@
 
     hudContainer = document.createElement('div');
     hudContainer.className = 'holo-mini-dock';
-
     miniDockEl = document.createElement('div');
     miniDockEl.id = 'tb-mini-dock';
     miniDockEl.style.display = 'none';
@@ -1807,14 +2473,14 @@
       '    <option value="en-US">English (en-US)</option>',
       '  </select>',
       '  <button type="button" class="btn" id="tb-mic-btn">🎤 المايك: إيقاف</button>',
-      '  <button type="button" class="btn" id="tb-bot-btn">🤖 جيني: تشغيل</button>',
+      '  <button type="button" class="btn" id="tb-bot-btn">🤖 أطلس: تشغيل</button>',
       '  <button type="button" class="btn" id="tb-vr-btn">💠 الألواح 3D</button>',
       '  <button type="button" class="btn" id="tb-drop-btn">🖐️ إفلات</button>',
       '  <button type="button" class="btn danger" id="tb-clear-btn">🗑️ مسح الكل</button>',
       '</div>',
       '<div class="tb-mini-strip" id="tb-mini-strip"></div>',
       '<div class="tb-row">',
-      '  <input id="tb-cmd-input" type="text" style="flex:1;min-width:190px;" placeholder="اكتب أمراً أو تحدث مع جيني (مثال: افتح بوابة، اصنع ماء، اعمل لي قلم)..." />',
+      '  <input id="tb-cmd-input" type="text" style="flex:1;min-width:190px;" placeholder="اكتب أمراً أو تحدث مع أطلس (مثال: اصنع قماش يطير، ماء، نار، افتح بوابة)..." />',
       '  <button type="button" class="btn active" id="tb-send-btn">إرسال</button>',
       '</div>'
     ].join('');
@@ -1822,7 +2488,6 @@
     hudContainer.appendChild(miniDockEl);
     hudContainer.appendChild(mainCardEl);
     mount.appendChild(hudContainer);
-
     cmdInput = mainCardEl.querySelector('#tb-cmd-input');
 
     mainCardEl.querySelector('#tb-ai-slider').addEventListener('input', (e) => { APP.setInstWeight?.(e.target.value); syncState(); });
@@ -1850,7 +2515,6 @@
     const strip = mainCardEl.querySelector('#tb-mini-strip');
     if (!strip) return;
     strip.innerHTML = '';
-
     const lbl = document.createElement('span');
     lbl.style.cssText = 'font-size:11px;color:#7dd3fc;font-weight:700;white-space:nowrap;';
     lbl.textContent = 'الأشرطة المصغّرة:';
@@ -1863,9 +2527,8 @@
       pill.className = 'holo-pill' + (isActive ? ' active' : '');
       pill.textContent = def.label;
       pill.onclick = () => {
-        if (vrMenu.isVisible()) {
-          vrMenu.toggleMiniToolbar(def.id);
-        } else {
+        if (vrMenu.isVisible()) vrMenu.toggleMiniToolbar(def.id);
+        else {
           UI_STATE.active2DMini = (UI_STATE.active2DMini === def.id) ? null : def.id;
           if (UI_STATE.active2DMini) UI_STATE.openMinis.add(def.id);
           else UI_STATE.openMinis.delete(def.id);
@@ -1897,7 +2560,6 @@
 
     const card = document.createElement('div');
     card.className = 'holo-card';
-
     const hdr = document.createElement('div');
     hdr.className = 'holo-mini-hdr';
     hdr.innerHTML = `<span>${def?.label || id}</span>`;
@@ -1911,16 +2573,28 @@
     grid.className = 'tb-grid';
 
     if (id === 'draw') {
-      const colRow = document.createElement('div');
-      colRow.style.cssText = 'display:flex;gap:6px;align-items:center;margin-bottom:7px;flex-wrap:wrap;';
+      const topControls = document.createElement('div');
+      topControls.style.cssText = 'display:flex;gap:6px;align-items:center;margin-bottom:7px;flex-wrap:wrap;';
       DRAW_COLORS.forEach((hex, idx) => {
         const sw = document.createElement('button');
         sw.type = 'button';
         sw.style.cssText = `width:24px;height:24px;border-radius:50%;background:${hex};border:${vrDraw.colorIdx === idx ? '3px solid #fff' : '1px solid #475569'};cursor:pointer;`;
         sw.onclick = () => { vrDraw.setColor(idx); syncState(); };
-        colRow.appendChild(sw);
+        topControls.appendChild(sw);
       });
-      card.appendChild(colRow);
+      const sep = document.createElement('span');
+      sep.style.cssText = 'width:1px;height:18px;background:rgba(148,163,184,0.3);margin:0 4px;';
+      topControls.appendChild(sep);
+      BRUSH_STYLES.forEach((stMeta) => {
+        const sb = document.createElement('button');
+        sb.type = 'button';
+        sb.className = 'holo-pill' + (vrDraw.brushStyle === stMeta.id ? ' active' : '');
+        sb.textContent = stMeta.label;
+        sb.onclick = () => { vrDraw.setBrushStyle(stMeta.id); syncState(); };
+        topControls.appendChild(sb);
+      });
+      card.appendChild(topControls);
+
       const brushBox = document.createElement('label');
       brushBox.style.cssText = 'display:flex;align-items:center;gap:10px;width:100%;padding:7px 9px;margin:2px 0 8px;border:1px solid rgba(56,189,248,.35);border-radius:10px;background:rgba(8,25,40,.72);color:#dbeafe;font-size:12px;';
       const brushText = document.createElement('span');
@@ -1931,11 +2605,12 @@
       brushRange.step = '0.0005'; brushRange.value = String(vrDraw.getRadius());
       brushRange.style.cssText = 'flex:1;min-width:90px;accent-color:#00f5a0;';
       brushRange.oninput = () => { vrDraw.setBrushRadius(brushRange.value); brushText.textContent = 'حجم الفرشاة: ' + vrDraw.getSizeLabel(); };
-      brushBox.append(brushText, brushRange); card.appendChild(brushBox);
+      brushBox.append(brushText, brushRange);
+      card.appendChild(brushBox);
+
       grid.append(
         mk2DBtn('✏️ الرسم بالهواء: ' + (vrDraw.enabled ? 'تشغيل' : 'إيقاف'), vrDraw.enabled, false, () => vrDraw.toggle()),
         mk2DBtn('🪨 جاذبية الرسم: ' + (APP.drawingGravity ? 'تشغيل' : 'إيقاف'), !!APP.drawingGravity, false, () => APP.setDrawingGravity?.(!APP.drawingGravity)),
-        mk2DBtn('📏 السمك: ' + vrDraw.getSizeLabel(), false, false, () => vrDraw.cycleSize()),
         mk2DBtn('🖊️ قلم 3D', false, false, () => vrDraw.spawnPen()),
         mk2DBtn('↶ تراجع', false, false, () => vrDraw.undo()),
         mk2DBtn('🗑️ مسح الرسم', false, true, () => vrDraw.clearAll())
@@ -1947,7 +2622,6 @@
       const curP = pOpts.length ? pOpts[(i1.state.selectedPortalIdx || 0) % pOpts.length] : null;
       const curM = cat.splatModels?.length ? cat.splatModels[(i1.state.selectedModelIdx || 0) % cat.splatModels.length] : null;
       const curS = cat.splatScenes?.length ? cat.splatScenes[(i1.state.selectedSceneIdx || 0) % cat.splatScenes.length] : null;
-
       grid.append(
         mk2DBtn('🎯 نقر البوابة: ' + (i1?.state?.portalTriggerMode ? 'تشغيل' : 'إيقاف'), !!i1?.state?.portalTriggerMode, false, () => i1?.togglePortalTriggerMode?.()),
         mk2DBtn('🌀 فتح بوابة الآن', false, false, () => {
@@ -1992,9 +2666,7 @@
         msg.textContent = 'ستظهر هنا أي قدرة تحتوي على @pin.';
         grid.appendChild(msg);
       } else {
-        for (const ab of pins) {
-          grid.appendChild(mk2DBtn(ab.pinLabel || ab.label || ab.id, false, false, () => APP.runAbility?.(ab, ab.samplePhrase || ab.pinLabel || ab.id)));
-        }
+        for (const ab of pins) grid.appendChild(mk2DBtn(ab.pinLabel || ab.label || ab.id, false, false, () => APP.runAbility?.(ab, ab.samplePhrase || ab.pinLabel || ab.id)));
       }
     }
 
@@ -2024,7 +2696,8 @@
 
     const botBtn = mainCardEl.querySelector('#tb-bot-btn');
     const botOn = APP.bot ? !!APP.bot.isEnabled?.() : true;
-    botBtn.textContent = '🤖 جيني: ' + (botOn ? 'تشغيل' : 'إيقاف');
+    const botName = APP.bot?.name || 'أطلس';
+    botBtn.textContent = `🤖 ${botName}: ` + (botOn ? 'تشغيل' : 'إيقاف');
     botBtn.classList.toggle('active', botOn);
 
     const vrBtn = mainCardEl.querySelector('#tb-vr-btn');
@@ -2035,7 +2708,7 @@
   }
 
   // ====================================================================
-  // 5. FULL-ACCESS GITHUB .TXT EDITOR
+  // 7. FULL-ACCESS GITHUB .TXT EDITOR
   // ====================================================================
   let sandboxSnapshot = null;
 
@@ -2090,7 +2763,7 @@
 
   function applyAIModuleOutput(rawResponse, currentText, filename) {
     const clean = stripOuterCodeFences(rawResponse);
-    if (filename === 'personality.txt') return clean.replace(/^<<<FULL_FILE\s*/i, '').replace(/<<<END_FILE\s*$/i, '').trim();
+    if (filename === 'personality.txt' || filename === 'training_memory.txt') return clean.replace(/^<<<FULL_FILE\s*/i, '').replace(/<<<END_FILE\s*$/i, '').trim();
     if (clean.includes('<<<APPEND_ABILITY')) {
       const blockMatch = clean.match(/<<<APPEND_ABILITY\s*([\s\S]*?)<<<END_ABILITY/i);
       const block = blockMatch ? blockMatch[1].trim() : clean.replace(/<<<APPEND_ABILITY|<<<END_ABILITY/gi, '').trim();
@@ -2125,7 +2798,7 @@
   }
 
   function validateModuleSyntax(filename, rawText) {
-    if (filename === 'personality.txt') return { ok: true, count: 0 };
+    if (filename === 'personality.txt' || filename === 'training_memory.txt') return { ok: true, count: 0 };
     if (typeof APP.parseModuleText !== 'function') return { ok: true };
     const abilities = APP.parseModuleText(filename, rawText);
     if (!abilities.length) return { ok: false, error: 'Parsed 0 @ability blocks.' };
@@ -2148,10 +2821,10 @@
 
   function autoChooseTargetFile(currentFile, nlRequest) {
     const req = String(nlRequest || '').toLowerCase();
-    const explicit = req.match(/\b(ai_models|visual|toolbar|bot|personality|instruction\d+)\.txt\b/i);
+    const explicit = req.match(/\b(ai_models|visual|toolbar|hands|bot|ik|motion|brain|personality|training_memory|instruction\d+)\.txt\b/i);
     if (explicit) return explicit[0].toLowerCase();
     if (/\b(personality|character|attitude|voice tone)\b/i.test(req)) return 'personality.txt';
-    if (currentFile === 'instruction1.txt' && /\b(bot|geeny|genie|cape|cloak|wing|visor|tentacle|holo.?board)\b/i.test(req)) return 'bot.txt';
+    if (currentFile === 'instruction1.txt' && /\b(bot|atlas|geeny|genie|ik|motion|brain)\b/i.test(req)) return 'bot.txt';
     return currentFile;
   }
 
@@ -2165,7 +2838,7 @@
     sandboxSnapshot = { filename, prevText: prevText || '' };
     mount.querySelector('#gh-code-ta').value = nextText;
     mount.querySelector('#gh-diff').textContent = buildLineDiff(prevText, nextText);
-    mount.querySelector('#gh-commit-msg').value = `Update ${filename} via Geeny AI`;
+    mount.querySelector('#gh-commit-msg').value = `Update ${filename} via AI`;
     mount.querySelector('#gh-log').textContent = logMsg || `Staged edit for ${filename}.`;
   }
 
@@ -2341,11 +3014,11 @@
     }
 
     const sel = mount.querySelector('#gh-file-sel'), prev = sel.value;
-    const files = Array.from(new Set([...Object.keys(APP.modules || {}), 'ai_models.txt', 'visual.txt', 'toolbar.txt', 'bot.txt', 'personality.txt', 'instruction1.txt', 'instruction4.txt']));
+    const files = Array.from(new Set([...Object.keys(APP.modules || {}), 'ai_models.txt', 'visual.txt', 'toolbar.txt', 'hands.txt', 'bot.txt', 'ik.txt', 'motion.txt', 'brain.txt', 'personality.txt', 'training_memory.txt', 'instruction1.txt', 'instruction4.txt']));
     sel.innerHTML = '';
     for (const f of files) { const opt = document.createElement('option'); opt.value = f; opt.textContent = f; sel.appendChild(opt); }
     if (prev && files.includes(prev)) sel.value = prev;
-    else if (files.includes('instruction1.txt')) sel.value = 'instruction1.txt';
+    else if (files.includes('toolbar.txt')) sel.value = 'toolbar.txt';
     mount.querySelector('#gh-code-ta').value = APP.modules?.[sel.value] || '';
   }
 
@@ -2409,3 +3082,5 @@
   });
 })();
 @end
+
+
