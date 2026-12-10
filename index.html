@@ -215,9 +215,9 @@
             <input id="local-asset-input" type="file" multiple accept=".glb,.gltf,.png,.jpg,.jpeg,.webp,.mp4,.webm,.vsplat,.ply,.spz,.sog,.splat" style="display:none;" />
           </label>
           <button class="btn" id="btn-refresh-assets">Scan Repo /assets/</button>
-          <span style="font-size:12px;color:var(--muted);">Click any asset below to spawn in front of you.</span>
+          <span style="font-size:12px;color:var(--muted);">Click any asset below to spawn in front of you (or equip .glb as robot).</span>
         </div>
-        <div id="asset-tray-list" style="display:grid;grid-template-columns:repeat(auto-fill,minmax(145px,1fr));gap:8px;margin-top:10px;"></div>
+        <div id="asset-tray-list" style="display:grid;grid-template-columns:repeat(auto-fill,minmax(160px,1fr));gap:8px;margin-top:10px;"></div>
       </div>
     </div>
   </div>
@@ -236,6 +236,7 @@
     import * as THREE from 'three';
     import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
     import { DRACOLoader } from 'three/addons/loaders/DRACOLoader.js';
+    import { MeshoptDecoder } from 'three/addons/libs/meshopt_decoder.module.js';
     import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
     import { XRHandModelFactory } from 'three/addons/webxr/XRHandModelFactory.js';
     import { XRControllerModelFactory } from 'three/addons/webxr/XRControllerModelFactory.js';
@@ -255,14 +256,18 @@
     });
     renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
     renderer.setSize(window.innerWidth, window.innerHeight);
+    renderer.outputColorSpace = THREE.SRGBColorSpace;
     renderer.shadowMap.enabled = true;
     renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    renderer.toneMappingExposure = 1.05;
+    renderer.toneMappingExposure = 1.08;
     renderer.xr.enabled = true;
     renderer.localClippingEnabled = true;
 
+    const DEFAULT_STUDIO_BG = new THREE.Color(0x0f172a);
     const scene = new THREE.Scene();
+    scene.background = DEFAULT_STUDIO_BG;
+
     const camera = new THREE.PerspectiveCamera(65, window.innerWidth / window.innerHeight, 0.03, 120);
     camera.position.set(0, 1.55, 0.2);
 
@@ -277,10 +282,10 @@
     const cubeCamera = new THREE.CubeCamera(0.1, 30, cubeRenderTarget);
     scene.add(cubeCamera);
 
-    const hemiLight = new THREE.HemisphereLight(0xdbeafe, 0x1e293b, 0.85);
+    const hemiLight = new THREE.HemisphereLight(0xdbeafe, 0x1e293b, 0.95);
     scene.add(hemiLight);
 
-    const dirLight = new THREE.DirectionalLight(0xffffff, 1.35);
+    const dirLight = new THREE.DirectionalLight(0xffffff, 1.40);
     dirLight.position.set(2.5, 4.5, 2.5);
     dirLight.castShadow = true;
     dirLight.shadow.mapSize.set(1024, 1024);
@@ -299,13 +304,13 @@
       xrEstimatedLight.addEventListener('estimationstart', () => {
         APP.xrLightEstimationActive = true;
         scene.add(xrEstimatedLight);
-        hemiLight.intensity = 0.25;
+        hemiLight.intensity = 0.35;
         if (xrEstimatedLight.environment) scene.environment = xrEstimatedLight.environment;
       });
       xrEstimatedLight.addEventListener('estimationend', () => {
         APP.xrLightEstimationActive = false;
         scene.remove(xrEstimatedLight);
-        hemiLight.intensity = 0.85;
+        hemiLight.intensity = 0.95;
         scene.environment = roomEnvTexture;
       });
     } catch (_) {}
@@ -315,6 +320,7 @@
     const gltfLoader = new GLTFLoader();
     gltfLoader.setCrossOrigin('anonymous');
     gltfLoader.setDRACOLoader(dracoLoader);
+    gltfLoader.setMeshoptDecoder(MeshoptDecoder);
 
     // =========================================================================
     // 2. EVENT BUS & SHARED GLOBAL NAMESPACE: window.APP
@@ -335,6 +341,7 @@
       THREE,
       GLTFLoader,
       DRACOLoader,
+      MeshoptDecoder,
       RoundedBoxGeometry,
       gltfLoader,
       scene,
@@ -344,6 +351,7 @@
       cubeRenderTarget,
       roomEnvTexture,
       defaultEnvironmentTex: roomEnvTexture,
+      defaultStudioBg: DEFAULT_STUDIO_BG,
       ambientLight: hemiLight,
       dirLight,
       lights: { hemiLight, dirLight },
@@ -394,6 +402,8 @@
       trainingMemory: null,
       xrUI: null,
       latestVisionB64: null,
+      _visionCaptureWanted: false,
+      _visionFromRobotEye: false,
 
       repo: {
         owner: localStorage.getItem('GH_OWNER_' + REPO_SCOPE_KEY) || '',
@@ -725,8 +735,9 @@
       const idx = APP.entities.indexOf(ent);
       if (idx !== -1) APP.entities.splice(idx, 1);
 
-      if (ent.heldBy && ent.heldBy.heldEntity === ent) ent.heldBy.heldEntity = null;
+      if (ent.heldBy && typeof ent.heldBy === 'object' && ent.heldBy.heldEntity === ent) ent.heldBy.heldEntity = null;
       if (APP.bot && APP.bot.heldEntity === ent) APP.bot.heldEntity = null;
+      APP.ik?.releaseHeldEntity?.(ent);
 
       const cleanup = () => {
         if (ent.group.parent) ent.group.parent.remove(ent.group);
@@ -1106,7 +1117,8 @@
 
       const slot = {
         id, active: false, isController, isHand,
-        pos: new THREE.Vector3(), quat: new THREE.Quaternion(), dir: new THREE.Vector3(0, 0, -1),
+        pos: new THREE.Vector3(), prevPos: new THREE.Vector3(), vel: new THREE.Vector3(), hasPrevPos: false,
+        quat: new THREE.Quaternion(), dir: new THREE.Vector3(0, 0, -1),
         rayQuat: new THREE.Quaternion(), wristPos: new THREE.Vector3(),
         fingerTips: { thumb: new THREE.Vector3(), index: new THREE.Vector3(), middle: new THREE.Vector3(), ring: new THREE.Vector3(), pinky: new THREE.Vector3() },
         pinching: false, justPinched: false,
@@ -1150,12 +1162,14 @@
         slot.xrController = ctrl; slot.xrHand = hand;
         slot.isController = !e.data.hand; slot.isHand = !!e.data.hand;
         slot.gamepad = e.data.gamepad || null; slot.active = true;
+        slot.hasPrevPos = false; slot.vel.set(0, 0, 0);
       });
       ctrl.addEventListener('disconnected', () => {
         isSelectDown[idx] = false; isSqueezeDown[idx] = false;
         const slot = APP.hands[handedness];
         if (slot) {
           slot.active = false; slot.trigger = false; slot.pinching = false; slot.gripping = false;
+          slot.hasPrevPos = false; slot.vel.set(0, 0, 0);
           slot.rayLine.visible = false; slot.hitDot.visible = false;
         }
       });
@@ -1206,9 +1220,13 @@
 
     function grabWithSlot(slot, entity) {
       if (!entity || !entity.grabbable || entity._drawingInProgress || entity._drawingLocked) return;
-      if (entity.heldBy && entity.heldBy !== slot) releaseFromSlot(entity.heldBy);
+      if (entity.heldByBot || (typeof entity.heldBy === 'string' && entity.heldBy.startsWith('robot'))) {
+        APP.ik?.releaseHeldEntity?.(entity);
+      } else if (entity.heldBy && typeof entity.heldBy === 'object' && entity.heldBy !== slot) {
+        releaseFromSlot(entity.heldBy);
+      }
       slot.heldEntity = entity;
-      entity.isHeld = true; entity.grabbedByHand = true;
+      entity.isHeld = true; entity.grabbedByHand = true; entity.heldByBot = false;
       entity.heldBy = slot; entity.attachedHandKey = slot.id;
 
       if (entity.holdable) {
@@ -1223,10 +1241,15 @@
     }
 
     function releaseFromSlot(slot) {
+      if (!slot || typeof slot !== 'object') return;
       const ent = slot.heldEntity;
       if (!ent) return;
       slot.heldEntity = null;
       ent.isHeld = false; ent.grabbedByHand = false; ent.heldBy = null; ent.attachedHandKey = null;
+      if (ent.physics?.vel && slot.vel) {
+        ent.physics.vel.copy(slot.vel);
+        if (ent.physics.vel.lengthSq() > 64) ent.physics.vel.setLength(8);
+      }
       if (typeof ent.onRelease === 'function') ent.onRelease(slot);
     }
 
@@ -1339,23 +1362,22 @@
       scene.add(uiRoot);
 
       const UP = new THREE.Vector3(0, 1, 0);
-      const clamp = (x, a, b) => Math.max(a, Math.min(b, x));
 
       const state = {
         assetsOpen: false,
         kbdOpen: false,
         dockOpen: false,
-        assetsFilter: 'all', // all | glb | splat | img | vid
+        assetsFilter: 'all',
         assetsPage: 0,
         searchQuery: '',
         cmdText: '',
-        kbdMode: 'command', // command | search
+        kbdMode: 'command',
         kbdLang: APP.lang?.startsWith('ar') ? 'ar' : 'en',
         shift: false,
         hoveredKeyId: null,
         hoveredAssetId: null,
         dockHoverId: null,
-        dragTarget: null, // { board, slotId, isRay, rayDist, offset, isDesktop }
+        dragTarget: null,
         lastTouchMap: new Map()
       };
 
@@ -1473,7 +1495,6 @@
         });
       }
 
-      // 1. 3D Asset Browser Board
       const assetsBoard = makeBoard({
         id: 'xr_assets', width: 0.68, height: 0.44, canvasW: 920, canvasH: 600,
         drawFn(b) {
@@ -1481,7 +1502,6 @@
           ctx.clearRect(0, 0, W, H);
           drawRoundRect(ctx, 4, 4, W - 8, H - 8, 20, 'rgba(6,16,28,0.94)', '#00f0b4', 3);
 
-          // Header + tabs
           ctx.fillStyle = '#00f0b4'; ctx.font = 'bold 24px system-ui,sans-serif';
           drawTxt(ctx, '📦 Assets Browser', 24, 34, 'left', 240);
 
@@ -1496,7 +1516,6 @@
             tx += 84;
           }
 
-          // Scan + Close
           drawRoundRect(ctx, 718, 15, 102, 38, 10, '#0f253d', '#38bdf8', 2);
           ctx.fillStyle = '#bae6fd'; ctx.font = 'bold 16px system-ui,sans-serif';
           drawTxt(ctx, '↻ Scan', 769, 34);
@@ -1507,7 +1526,6 @@
           drawTxt(ctx, '✕', 865, 34);
           b.addZone('close_assets', 830, 15, 70, 38, () => openAssets(false));
 
-          // Search Bar (opens 3D keyboard in search mode)
           const hasQ = !!state.searchQuery.trim();
           drawRoundRect(ctx, 20, 66, hasQ ? 775 : 880, 44, 10, '#08182a', state.hoveredAssetId === 'search_bar' ? '#ffffff' : '#38bdf8', 2.2);
           ctx.fillStyle = hasQ ? '#ffffff' : '#94a3b8'; ctx.font = 'bold 18px system-ui,sans-serif';
@@ -1520,7 +1538,6 @@
             b.addZone('clear_search', 804, 66, 96, 44, () => { state.searchQuery = ''; state.assetsPage = 0; assetsBoard.redraw(); kbdBoard.redraw(); });
           }
 
-          // 3x3 Asset Grid
           const items = getFilteredAssets();
           const perPage = 9, pCount = Math.max(1, Math.ceil(items.length / perPage));
           if (state.assetsPage >= pCount) state.assetsPage = 0;
@@ -1553,7 +1570,6 @@
             });
           }
 
-          // Footer Pagination + Command Keyboard Switch
           drawRoundRect(ctx, 20, 536, 150, 44, 10, '#0f253d', '#38bdf8', 2);
           ctx.fillStyle = '#e0f2fe'; ctx.font = 'bold 18px system-ui,sans-serif';
           drawTxt(ctx, '< Prev', 95, 558);
@@ -1574,7 +1590,6 @@
         }
       });
 
-      // 2. 3D Virtual Typing Keyboard (EN & Arabic + Command & Asset-Search)
       const kbdBoard = makeBoard({
         id: 'xr_kbd', width: 0.76, height: 0.35, canvasW: 1024, canvasH: 472,
         drawFn(b) {
@@ -1585,7 +1600,6 @@
           const isSearch = state.kbdMode === 'search';
           const buf = isSearch ? state.searchQuery : state.cmdText;
 
-          // Mode switches
           drawRoundRect(ctx, 18, 16, 155, 42, 10, !isSearch ? '#065f46' : '#0f253d', !isSearch ? '#00f0b4' : '#38bdf8', 2);
           ctx.fillStyle = '#fff'; ctx.font = 'bold 16px system-ui,sans-serif';
           drawTxt(ctx, '💬 Command', 95, 37);
@@ -1596,7 +1610,6 @@
           drawTxt(ctx, '🔍 Search Assets', 269, 37);
           b.addZone('mode_src', 182, 16, 175, 42, () => { state.kbdMode = 'search'; if (!state.assetsOpen) openAssets(true); kbdBoard.redraw(); });
 
-          // Text input box preview
           drawRoundRect(ctx, 368, 16, 560, 42, 10, '#040b14', '#38bdf8', 2);
           ctx.fillStyle = buf ? '#ffffff' : '#64748b'; ctx.font = 'bold 19px system-ui,sans-serif';
           const placeholder = isSearch ? 'Type asset name to filter...' : 'Type command for AI / Robot...';
@@ -1614,7 +1627,6 @@
             const ry = startY + rIdx * (rowH + rowGap);
             const padX = 18, kGap = 8, usableW = W - padX * 2;
 
-            // Compute proportional widths for bottom row vs regular rows
             const weights = row.map((k) => {
               if (k === 'SPACE' || k === 'مسافة') return 4.2;
               if (k === 'SEND / GO' || k === 'إرسال / بحث') return 2.4;
@@ -1704,7 +1716,6 @@
         kbdBoard.redraw();
       }
 
-      // 3. Compact Floating XR Quick-Launcher Pill (Assets & Keyboard always 1 tap away in WebXR)
       const dockBoard = makeBoard({
         id: 'xr_dock', width: 0.34, height: 0.085, canvasW: 440, canvasH: 110,
         drawFn(b) {
@@ -1786,7 +1797,6 @@
         syncPokeRegistration();
       }
 
-      // Direct Index-Finger Touch + Ray Hover + Dragging Update
       const xrRay = new THREE.Raycaster(), tmpLocal = new THREE.Vector3(), tmpDir = new THREE.Vector3();
       const boards = [assetsBoard, kbdBoard, dockBoard];
 
@@ -1797,7 +1807,6 @@
         }
         if (!activeAny) return;
 
-        // Handle active board drag
         if (state.dragTarget && !state.dragTarget.isDesktop) {
           const dtg = state.dragTarget;
           const slot = APP.hands[dtg.slotId];
@@ -1813,7 +1822,6 @@
           }
         }
 
-        // Index-finger direct touch & laser hover
         for (const hk of ['left', 'right']) {
           const slot = APP.hands[hk];
           if (!slot || !slot.active) continue;
@@ -1978,6 +1986,7 @@
         const session = await navigator.xr.requestSession(sessionMode, sessionInit);
         session.addEventListener('end', () => {
           APP.xrMode = 'none'; APP.isAR = false; APP.isVR = false;
+          if (APP.activeEnv === 'default') scene.background = DEFAULT_STUDIO_BG;
           renderer.setClearAlpha(1);
           APP.xrUI?.showXRDock(false);
           if (APP.visual?.onXRModeChange) APP.visual.onXRModeChange('none');
@@ -1986,7 +1995,14 @@
         });
         await renderer.xr.setSession(session);
         APP.xrMode = mode; APP.isAR = mode === 'ar'; APP.isVR = mode === 'vr';
-        renderer.setClearAlpha(mode === 'ar' ? 0 : 1);
+        if (mode === 'ar') {
+          scene.background = null;
+          renderer.setClearAlpha(0);
+        } else {
+          if (!scene.background) scene.background = DEFAULT_STUDIO_BG;
+          renderer.setClearAlpha(1);
+        }
+        APP._visionCaptureWanted = true;
         APP.xrUI?.showXRDock(true);
         if (APP.visual?.onXRModeChange) APP.visual.onXRModeChange(mode);
         APP.emit('xr:start', { mode, session });
@@ -2287,7 +2303,6 @@
       APP.abilityHandlers.clear();
       APP.modules = {};
 
-      // Load natural-language data files first so AI, Bot, and Brain always have them ready
       const persRaw = await fetchTextWithCache('personality.txt');
       if (persRaw) APP.modules['personality.txt'] = persRaw;
       await APP.trainingMemory.reload();
@@ -2302,7 +2317,6 @@
         await executeModuleFile(file, raw);
         if (file === 'ai_models.txt') {
           bindTrainingMemoryToAI();
-          // Seed AI brain memory with training_memory.txt entries
           if (APP.ai?.memory?.learn) {
             for (const e of APP.trainingMemory.entries) {
               APP.ai.memory.learn({ type: 'training_memory', taskType: e.section.toLowerCase(), rule: e.text, source: 'training_memory.txt' });
@@ -2424,11 +2438,19 @@
       APP.xrUI?.refreshAssets();
     };
 
+    APP.equipRobotFromAsset = async function equipRobotFromAsset(url, name = '') {
+      if (!APP.bot?.loadRobotModel) {
+        APP.ui.toast('Robot loader unavailable.');
+        return { ok: false };
+      }
+      return await APP.bot.loadRobotModel(url, name);
+    };
+
     APP.renderAssetTray = function renderAssetTray() {
       const container = document.getElementById('asset-tray-list');
       if (!container) return;
       const all = [
-        ...Array.from(APP.importedGLBs.values()).map(r => ({ ...r, kind: '3D GLB' })),
+        ...Array.from(APP.importedGLBs.values()).map(r => ({ ...r, kind: '3D GLB', isGlb: true })),
         ...Array.from(APP.importedSplats.values()).map(r => ({ ...r, kind: 'Splat' })),
         ...Array.from(APP.importedImages.values()).map(r => ({ ...r, kind: 'Image' })),
         ...Array.from(APP.importedVideos.values()).map(r => ({ ...r, kind: 'Video' }))
@@ -2439,13 +2461,28 @@
       }
       container.innerHTML = '';
       for (const a of all) {
-        const btn = document.createElement('button');
-        btn.className = 'btn';
-        btn.title = a.relPath || a.name;
-        btn.style.cssText = 'flex-direction:column;align-items:flex-start;padding:10px;overflow:hidden;';
-        btn.innerHTML = `<span style="font-size:10px;color:var(--accent);text-transform:uppercase;">${a.kind}</span><span style="overflow:hidden;text-overflow:ellipsis;max-width:100%;">${a.name}</span><span style="font-size:9.5px;color:var(--muted);overflow:hidden;text-overflow:ellipsis;max-width:100%;">${a.relPath || ''}</span>`;
-        btn.onclick = () => { APP.spawnAsset(a.url || a.cleanName); APP.ui.closeModals(); };
-        container.appendChild(btn);
+        const card = document.createElement('div');
+        card.className = 'glass';
+        card.style.cssText = 'display:flex;flex-direction:column;gap:6px;padding:10px;border-radius:10px;overflow:hidden;';
+        card.innerHTML = `<span style="font-size:10px;color:var(--accent);text-transform:uppercase;font-weight:700;">${a.kind}</span><span style="font-size:12px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${a.relPath || a.name}">${a.name}</span><span style="font-size:9.5px;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${a.relPath || ''}</span>`;
+        const row = document.createElement('div');
+        row.style.cssText = 'display:flex;gap:5px;flex-wrap:wrap;margin-top:2px;';
+        const spBtn = document.createElement('button');
+        spBtn.className = 'btn active';
+        spBtn.style.cssText = 'flex:1;justify-content:center;padding:5px 7px;font-size:11px;';
+        spBtn.textContent = 'Spawn';
+        spBtn.onclick = () => { APP.spawnAsset(a.url || a.cleanName); APP.ui.closeModals(); };
+        row.appendChild(spBtn);
+        if (a.isGlb) {
+          const rbBtn = document.createElement('button');
+          rbBtn.className = 'btn';
+          rbBtn.style.cssText = 'flex:1;justify-content:center;padding:5px 7px;font-size:11px;border-color:rgba(56,189,248,0.55);color:#bae6fd;';
+          rbBtn.textContent = 'Use as Robot';
+          rbBtn.onclick = async () => { await APP.equipRobotFromAsset(a.url, a.name); APP.ui.closeModals(); };
+          row.appendChild(rbBtn);
+        }
+        card.appendChild(row);
+        container.appendChild(card);
       }
     };
 
@@ -2768,29 +2805,45 @@
     };
 
     // =========================================================================
-    // 14. POSE, PHYSICS, XR PLANE COLLISIONS & RENDER LOOP
+    // 14. POSE, PHYSICS, XR PLANE & CAPSULE COLLISIONS & VISION CAPTURE
     // =========================================================================
     APP.updateHeadPose = function updateHeadPose() {
       if (renderer.xr.isPresenting && typeof renderer.xr.updateCamera === 'function') {
         try { renderer.xr.updateCamera(camera); } catch (_) {}
       }
       const activeCam = renderer.xr.isPresenting ? renderer.xr.getCamera() : camera;
+      activeCam.updateMatrixWorld(true);
       activeCam.getWorldPosition(APP.headPos);
       activeCam.getWorldQuaternion(APP.headQuat);
       APP.headFwd.set(0, 0, -1).applyQuaternion(APP.headQuat).normalize();
     };
 
     const xrRaycaster = new THREE.Raycaster();
+    const _handVelTmp = new THREE.Vector3();
 
-    function updateXRInputs(frame, refSpace) {
+    function updateSlotVelocity(slot, dt) {
+      if (!slot.active) { slot.hasPrevPos = false; slot.vel.set(0, 0, 0); return; }
+      if (!slot.hasPrevPos) { slot.prevPos.copy(slot.pos); slot.hasPrevPos = true; slot.vel.set(0, 0, 0); return; }
+      if (dt > 1e-4) {
+        _handVelTmp.subVectors(slot.pos, slot.prevPos).divideScalar(dt);
+        if (_handVelTmp.lengthSq() > 100) _handVelTmp.setLength(10);
+        slot.vel.lerp(_handVelTmp, 0.42);
+      }
+      slot.prevPos.copy(slot.pos);
+    }
+
+    function updateXRInputs(frame, refSpace, dt) {
       if (!renderer.xr.isPresenting || !frame || !refSpace) {
         APP.hands.left.active = false; APP.hands.right.active = false;
+        APP.hands.left.hasPrevPos = false; APP.hands.right.hasPrevPos = false;
         APP.hands.left.rayLine.visible = false; APP.hands.right.rayLine.visible = false;
         APP.hands.left.hitDot.visible = false; APP.hands.right.hitDot.visible = false;
         APP.hands.dhand.active = true;
+        updateSlotVelocity(APP.hands.dhand, dt);
         return;
       }
       APP.hands.dhand.active = false;
+      APP.hands.dhand.hasPrevPos = false;
 
       for (const entry of xrControllers) {
         const slot = APP.hands[entry.getHandedness()] || APP.hands.right;
@@ -2844,6 +2897,7 @@
           slot.gripping = btnGrip || isSqueezeDown[entry.idx];
         }
 
+        updateSlotVelocity(slot, dt);
         slot.justPinched = slot.pinching && !prevPinch;
         slot.justTriggered = slot.trigger && !prevTrig;
         slot.justGripped = slot.gripping && !prevGrip;
@@ -2895,6 +2949,40 @@
       APP.xrPlanes = APP.planes;
     }
 
+    const _capSeg = new THREE.Vector3(), _capToC = new THREE.Vector3(), _capClosest = new THREE.Vector3(), _objCenter = new THREE.Vector3();
+
+    function pushDynamicEntityOutsideRobotCapsules(ent, caps) {
+      if (!caps || !caps.length || !ent?.group) return;
+      const b = APP.bvh?.getEntityBoundsWorld?.(ent);
+      const rad = b ? Math.min(0.28, b.radius) : (ent.physics?.radius || 0.08);
+      if (b) _objCenter.set(b.center[0], b.center[1], b.center[2]);
+      else ent.group.getWorldPosition(_objCenter);
+
+      for (let i = 0; i < caps.length; i++) {
+        const cap = caps[i];
+        _capSeg.subVectors(cap.b, cap.a);
+        const lenSq = _capSeg.lengthSq();
+        if (lenSq < 1e-8) _capClosest.copy(cap.a);
+        else _capClosest.copy(cap.a).addScaledVector(_capSeg, Math.max(0, Math.min(1, _capToC.subVectors(_objCenter, cap.a).dot(_capSeg) / lenSq)));
+
+        _capToC.subVectors(_objCenter, _capClosest);
+        const minR = cap.r + rad + 0.008;
+        const dSq = _capToC.lengthSq();
+        if (dSq < minR * minR) {
+          if (dSq > 1e-8) _capToC.divideScalar(Math.sqrt(dSq));
+          else _capToC.set(0, 0, 1);
+          const pen = minR - Math.sqrt(dSq);
+          ent.group.position.addScaledVector(_capToC, pen);
+          _objCenter.addScaledVector(_capToC, pen);
+          if (ent.physics?.vel) {
+            const vn = ent.physics.vel.dot(_capToC);
+            if (vn < 0) ent.physics.vel.addScaledVector(_capToC, -vn * (1 + Math.min(0.45, ent.physics.bounce || 0.3)));
+          }
+          ent.group.updateMatrixWorld(true);
+        }
+      }
+    }
+
     function stepPhysics(dt) {
       for (const key of ['left', 'right', 'dhand']) {
         const slot = APP.hands[key];
@@ -2903,33 +2991,60 @@
           if (!ent.heldByBot) {
             ent.group.position.copy(slot.heldOffsetPos).applyQuaternion(slot.quat).add(slot.pos);
             ent.group.quaternion.copy(slot.quat).multiply(slot.heldOffsetQuat);
-            ent.physics.vel.set(0, 0, 0);
+            if (ent.physics?.vel) ent.physics.vel.copy(slot.vel || _handVelTmp.set(0, 0, 0));
+            if (ent.physics?.angVel) ent.physics.angVel.set(0, 0, 0);
           }
         }
       }
+
+      const robotCaps = APP.ik?.getRobotBodyCapsules?.() || null;
+      const nowMs = performance.now();
+      const T = APP.TABLE;
 
       for (const ent of APP.entities) {
         if (typeof ent.onUpdate === 'function') {
           try { ent.onUpdate(dt, ent); } catch (err) { console.error('[Entity onUpdate Error]', ent.name, err); }
         }
         if (ent.isHeld || ent.heldByBot || ent._drawingInProgress || ent._drawingLocked || ent.meta?.verletRope || ent.meta?.isStatic) continue;
-        if (!ent.physics.enabled || !ent.physics.gravity) continue;
+        if (!ent.physics.enabled) continue;
 
-        ent.physics.vel.y -= 9.81 * dt;
+        const hasGrav = !!ent.physics.gravity;
+        const velSq = ent.physics.vel.lengthSq();
+        if (!hasGrav && velSq < 1e-5) continue;
+
+        if (hasGrav) ent.physics.vel.y -= 9.81 * dt;
+        else ent.physics.vel.multiplyScalar(Math.exp(-dt * 4.5));
+
         ent.group.position.addScaledVector(ent.physics.vel, dt);
         ent.physics.grounded = false;
+        ent.group.updateMatrixWorld(true);
 
-        // Exact lowest-point floor check so center-pivoted objects never sink halfway underground
-        const minY = APP.bvh?.getEntityMinY
+        let minY = APP.bvh?.getEntityMinY
           ? APP.bvh.getEntityMinY(ent)
           : (ent.group.position.y + (ent.meta?.localMinYOffset ?? 0));
 
         if (minY <= 0) {
           ent.group.position.y += -minY;
+          minY = 0;
           ent.physics.vel.y = Math.abs(ent.physics.vel.y) > 0.25 ? -ent.physics.vel.y * ent.physics.bounce : 0;
           ent.physics.vel.x *= ent.physics.friction;
           ent.physics.vel.z *= ent.physics.friction;
           ent.physics.grounded = true;
+          ent.group.updateMatrixWorld(true);
+        }
+
+        if (T && !ent._robReleaseMs || (T && nowMs - (ent._robReleaseMs || 0) > 60)) {
+          const p = ent.group.position;
+          if (T && p.x >= T.minX - 0.02 && p.x <= T.maxX + 0.02 && p.z >= T.minZ - 0.02 && p.z <= T.maxZ + 0.02 &&
+              minY <= T.topY + 0.02 && minY >= T.topY - 0.14 && ent.physics.vel.y <= 0.05) {
+            ent.group.position.y += (T.topY - minY);
+            minY = T.topY;
+            ent.physics.vel.y = Math.abs(ent.physics.vel.y) > 0.25 ? -ent.physics.vel.y * ent.physics.bounce : 0;
+            ent.physics.vel.x *= ent.physics.friction;
+            ent.physics.vel.z *= ent.physics.friction;
+            ent.physics.grounded = true;
+            ent.group.updateMatrixWorld(true);
+          }
         }
 
         for (const pl of APP.planes) {
@@ -2944,23 +3059,143 @@
             ent.physics.vel.x *= ent.physics.friction;
             ent.physics.vel.z *= ent.physics.friction;
             ent.physics.grounded = true;
+            ent.group.updateMatrixWorld(true);
           }
+        }
+
+        if (robotCaps && (!ent._robReleaseMs || nowMs - ent._robReleaseMs > 750)) {
+          pushDynamicEntityOutsideRobotCapsules(ent, robotCaps);
+        }
+        if (APP.bvh?.resolveEntityWorldCollisions && ent.physics.vel.lengthSq() > 0.002) {
+          APP.bvh.resolveEntityWorldCollisions(ent, APP.entities, 0);
         }
       }
     }
 
-    // On-demand vision capture only (no forced 3s readback stutter during WebXR)
-    APP.captureVisionFrame = function captureVisionFrame() {
+    // =========================================================================
+    // 15. WEBXR-SAFE BRIGHT OFF-SCREEN VISION CAPTURE (Fixes "only dark")
+    // =========================================================================
+    const VIS_W = 320, VIS_H = 240;
+    const _visRT = new THREE.WebGLRenderTarget(VIS_W, VIS_H, { depthBuffer: true, type: THREE.UnsignedByteType });
+    const _visCam = new THREE.PerspectiveCamera(74, VIS_W / VIS_H, 0.05, 80);
+    const _visPixels = new Uint8Array(VIS_W * VIS_H * 4);
+    const _visCanvas = document.createElement('canvas'); _visCanvas.width = VIS_W; _visCanvas.height = VIS_H;
+    const _visCtx = _visCanvas.getContext('2d');
+    const _visImgData = _visCtx.createImageData(VIS_W, VIS_H);
+    const _visFallbackBg = new THREE.Color(0x334155);
+    const _visClearColor = new THREE.Color(), _visViewport = new THREE.Vector4(), _visScissor = new THREE.Vector4();
+    const _visFillHemi = new THREE.HemisphereLight(0xe2e8f0, 0x475569, 1.35);
+    const _visFillDir = new THREE.DirectionalLight(0xffffff, 1.05);
+    _visFillDir.position.set(1.5, 3.5, 2.5);
+    const _visLookTmp = new THREE.Vector3();
+    const _SRGB_LUT = new Uint8Array(256);
+    for (let i = 0; i < 256; i++) {
+      const lin = i / 255;
+      _SRGB_LUT[i] = Math.max(0, Math.min(255, Math.round((lin <= 0.0031308 ? lin * 12.92 : 1.055 * Math.pow(lin, 1 / 2.4) - 0.055) * 255)));
+    }
+    let _lastVisionRenderMs = 0;
+
+    function _renderVisionPass(fromRobotEye = false) {
+      let usedEye = false;
+      if (fromRobotEye && APP.ik?.getEyeTransform) {
+        if (APP.ik.getEyeTransform(_visCam.position, _visLookTmp)) {
+          _visCam.lookAt(_visLookTmp);
+          usedEye = true;
+        }
+      }
+      if (!usedEye) {
+        APP.updateHeadPose();
+        _visCam.position.copy(APP.headPos);
+        _visCam.quaternion.copy(APP.headQuat);
+      }
+      _visCam.fov = camera.fov || 72;
+      _visCam.aspect = VIS_W / VIS_H;
+      _visCam.updateProjectionMatrix();
+
+      const prevXR = renderer.xr.enabled;
+      const prevTarget = renderer.getRenderTarget();
+      const prevShadow = renderer.shadowMap.enabled;
+      const prevTone = renderer.toneMapping;
+      const prevBg = scene.background;
+      const prevAlpha = renderer.getClearAlpha();
+      const prevScissorTest = renderer.getScissorTest();
+      renderer.getClearColor(_visClearColor);
+      renderer.getViewport(_visViewport);
+      renderer.getScissor(_visScissor);
+
+      let addedHemi = false, addedDir = false;
       try {
-        const w = 480, h = Math.round(480 * (canvas.height / Math.max(1, canvas.width)));
-        const off = document.createElement('canvas');
-        off.width = w; off.height = h;
-        off.getContext('2d').drawImage(canvas, 0, 0, w, h);
-        const b64 = off.toDataURL('image/jpeg', 0.65).split(',')[1];
-        APP.latestVisionB64 = b64;
-        return b64;
-      } catch (_) { return null; }
+        renderer.xr.enabled = false;
+        renderer.shadowMap.enabled = false;
+        renderer.toneMapping = THREE.NoToneMapping;
+        if (!scene.background) scene.background = _visFallbackBg;
+        renderer.setClearColor(scene.background || _visFallbackBg, 1);
+        if (!_visFillHemi.parent) { scene.add(_visFillHemi); addedHemi = true; }
+        if (!_visFillDir.parent) { scene.add(_visFillDir); addedDir = true; }
+
+        renderer.setRenderTarget(_visRT);
+        renderer.setViewport(0, 0, VIS_W, VIS_H);
+        renderer.setScissor(0, 0, VIS_W, VIS_H);
+        renderer.setScissorTest(false);
+        renderer.clear(true, true, true);
+        renderer.render(scene, _visCam);
+        renderer.readRenderTargetPixels(_visRT, 0, 0, VIS_W, VIS_H, _visPixels);
+      } catch (_) {
+        return APP.latestVisionB64 || null;
+      } finally {
+        if (addedHemi) scene.remove(_visFillHemi);
+        if (addedDir) scene.remove(_visFillDir);
+        renderer.setRenderTarget(prevTarget);
+        renderer.setViewport(_visViewport);
+        renderer.setScissor(_visScissor);
+        renderer.setScissorTest(prevScissorTest);
+        renderer.xr.enabled = prevXR;
+        renderer.shadowMap.enabled = prevShadow;
+        renderer.toneMapping = prevTone;
+        scene.background = prevBg;
+        renderer.setClearColor(_visClearColor, prevAlpha);
+      }
+
+      let lumaSum = 0;
+      const totalPx = VIS_W * VIS_H;
+      for (let i = 0; i < totalPx * 4; i += 16) {
+        lumaSum += _SRGB_LUT[_visPixels[i]] * 0.299 + _SRGB_LUT[_visPixels[i + 1]] * 0.587 + _SRGB_LUT[_visPixels[i + 2]] * 0.114;
+      }
+      const meanLuma = lumaSum / (totalPx / 4);
+      const boost = meanLuma > 2 && meanLuma < 62 ? THREE.MathUtils.clamp(76 / meanLuma, 1.0, 2.6) : 1.0;
+
+      const dst = _visImgData.data;
+      for (let y = 0; y < VIS_H; y++) {
+        const s = (VIS_H - 1 - y) * VIS_W * 4;
+        const d = y * VIS_W * 4;
+        for (let x = 0; x < VIS_W * 4; x += 4) {
+          dst[d + x] = Math.min(255, Math.round(_SRGB_LUT[_visPixels[s + x]] * boost));
+          dst[d + x + 1] = Math.min(255, Math.round(_SRGB_LUT[_visPixels[s + x + 1]] * boost));
+          dst[d + x + 2] = Math.min(255, Math.round(_SRGB_LUT[_visPixels[s + x + 2]] * boost));
+          dst[d + x + 3] = 255;
+        }
+      }
+      _visCtx.putImageData(_visImgData, 0, 0);
+      const b64 = _visCanvas.toDataURL('image/jpeg', 0.74).split(',')[1];
+      APP.latestVisionB64 = b64;
+      _lastVisionRenderMs = performance.now();
+      return b64;
+    }
+
+    APP.captureVisionFrame = function captureVisionFrame(force = false, fromRobotEye = false) {
+      const now = performance.now();
+      const minCacheMs = force ? 320 : 1200;
+      if (APP.latestVisionB64 && now - _lastVisionRenderMs < minCacheMs) {
+        return APP.latestVisionB64;
+      }
+      if (renderer.xr.isPresenting) {
+        APP._visionCaptureWanted = true;
+        APP._visionFromRobotEye = !!fromRobotEye;
+        return APP.latestVisionB64 || null;
+      }
+      return _renderVisionPass(!!fromRobotEye);
     };
+    APP.captureVisionFrame._isCoreWebXRSafe = true;
 
     const clock = new THREE.Clock();
     renderer.setAnimationLoop((time, frame) => {
@@ -2968,13 +3203,23 @@
       APP.updateHeadPose();
 
       const refSpace = renderer.xr.isPresenting ? renderer.xr.getReferenceSpace() : null;
-      updateXRInputs(frame, refSpace);
+      updateXRInputs(frame, refSpace, dt);
       updateXRPlanes(frame, refSpace);
       stepPhysics(dt);
       APP.xrUI?.update(dt);
 
       for (const hook of APP.frameHooks) {
         try { hook(dt, time * 0.001); } catch (err) { console.error('[FrameHook Error]', err); }
+      }
+
+      if (renderer.xr.isPresenting) {
+        const nowMs = performance.now();
+        const periodicLive = APP.bot?.isLiveConnected?.() && !APP.botSpeaking && (nowMs - _lastVisionRenderMs > 2000);
+        if (APP._visionCaptureWanted || periodicLive) {
+          APP._visionCaptureWanted = false;
+          _renderVisionPass(APP._visionFromRobotEye);
+          APP._visionFromRobotEye = false;
+        }
       }
 
       renderer.render(scene, camera);
@@ -2992,6 +3237,7 @@
 
     await APP.loadAllModules();
     APP.scanRepoAssets();
+    if (!renderer.xr.isPresenting) _renderVisionPass(false);
   </script>
 </body>
 </html>
