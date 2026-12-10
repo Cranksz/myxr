@@ -1,15 +1,16 @@
 
 # ======================================================================
-# toolbar.txt — Holographic Arabic Main Toolbar + Mini-Toolbars (v4.0)
+# toolbar.txt — Holographic Arabic Main Toolbar + Mini-Toolbars (v4.1)
 #   - Organized Holo 3D Boards + Clean Arabic 2D Dock
-#   - Drawing Brushes: Rusty Steel, Rope (Verlet Physics), Light, Glass, Dense Smoke
-#   - Zero Hand Collision While Still Drawing + Dynamic-vs-Static Physics
+#   - Freeze-Free Drawing: Fast Rust Bake, Shared Textures, Pooled Lights
+#   - Full Triangle BVH + Dynamic-vs-Static & Dynamic-vs-Dynamic Physics
+#   - Static Meshes: Grabbable Only Without Gravity
 #   - 3D Lower-Corner Grab Handles, VR Locomotion & Full GitHub .txt Editor
 # ======================================================================
 
 @ability: toolbar_hud_and_github
 @autorun
-@desc: Holographic Arabic Main Toolbar & Mini-Toolbars with multi-brush 3D drawing (metal, rope, light, glass, dense smoke), dynamic-vs-static physics, pinch + index-finger tap, 3D corner board grabbing, VR locomotion, and GitHub .txt editor.
+@desc: Holographic Arabic Main Toolbar & Mini-Toolbars with multi-brush 3D drawing (metal, rope, light, glass, dense smoke), dynamic-vs-static & dynamic-vs-dynamic rigidbody physics, pinch + index-finger tap, 3D corner board grabbing, VR locomotion, and GitHub .txt editor.
 @match: toolbar | vr menu | spatial menu | github editor | edit scripts | open menu | draw tool | القائمة | محرر جيتهب | الشريط
 @code:
 (function () {
@@ -252,13 +253,20 @@
           if (ent.group && ent.group.parent && ent.group.parent !== APP.scene) {
             try { APP.scene.attach(ent.group); } catch (_) {}
           }
+          if (ent.meta?.isStatic && ent.physics) {
+            ent.hasGravity = false;
+            ent.physics.enabled = false;
+            ent.physics.gravity = false;
+            ent.physics.vel?.set(0, 0, 0);
+            ent.physics.angVel?.set(0, 0, 0);
+          }
         }
       }
     }
   }
 
   // ====================================================================
-  // 1. PROCEDURAL PBR BRUSH TEXTURES & MATERIALS
+  // 1. PROCEDURAL PBR BRUSH TEXTURES, POOLED LIGHTS & SHARED MATERIALS
   //    Styles: 'metal' (Grey-White Steel + Realistic Rust), 'rope',
   //            'light' (Neon Plasma), 'glass' (Crystal), 'smoke' (Dense)
   // ====================================================================
@@ -276,7 +284,7 @@
   let DRAW_RUST_TEXTURES = null;
   function getDrawingRustTextures() {
     if (DRAW_RUST_TEXTURES) return DRAW_RUST_TEXTURES;
-    const size = 512;
+    const size = 256;
     const cCan = document.createElement('canvas');
     const bCan = document.createElement('canvas');
     const rCan = document.createElement('canvas');
@@ -296,61 +304,52 @@
     let seed = 0x5f3759df;
     const rand = () => { seed = (seed * 1664525 + 1013904223) >>> 0; return seed / 4294967296; };
 
-    // Multi-scale irregular rust clusters (bright rust core, flaky sienna ring, dark oxide pit centers)
-    const rustSpots = [];
-    for (let i = 0; i < 42; i++) {
-      rustSpots.push({
-        x: rand() * size, y: rand() * size,
-        rx: 12 + rand() * 38, ry: 8 + rand() * 26,
-        freq: 0.14 + rand() * 0.16,
-        phase: rand() * Math.PI * 2,
-        strength: 0.78 + rand() * 0.22
-      });
+    // Pre-stamp irregular rust patches into a flat Float32Array (O(spot area), ~100x faster -> zero freeze)
+    const rustField = new Float32Array(size * size);
+    const stampSpot = (sx, sy, rx, ry, freq, phase, strength) => {
+      const limX = Math.ceil(rx * 1.18);
+      const limY = Math.ceil(ry * 1.18);
+      for (let dy = -limY; dy <= limY; dy++) {
+        const y = ((Math.round(sy) + dy) % size + size) % size;
+        const rowOff = y * size;
+        for (let dx = -limX; dx <= limX; dx++) {
+          const x = ((Math.round(sx) + dx) % size + size) % size;
+          const wobble = 1.0 + 0.25 * Math.sin(x * freq + phase) * Math.cos(y * freq - phase);
+          const d = Math.hypot(dx / rx, dy / ry) * wobble;
+          if (d < 1.15) {
+            const val = Math.pow(clamp(1.0 - d / 1.15, 0, 1), 0.65) * strength;
+            const idx = rowOff + x;
+            if (val > rustField[idx]) rustField[idx] = val;
+          }
+        }
+      }
+    };
+
+    for (let i = 0; i < 36; i++) {
+      stampSpot(rand() * size, rand() * size, 7 + rand() * 20, 5 + rand() * 14, 0.26 + rand() * 0.24, rand() * Math.PI * 2, 0.78 + rand() * 0.22);
     }
-    // Micro rust flecks
-    for (let i = 0; i < 85; i++) {
-      rustSpots.push({
-        x: rand() * size, y: rand() * size,
-        rx: 2.5 + rand() * 7.5, ry: 2.0 + rand() * 6.0,
-        freq: 0.35 + rand() * 0.25,
-        phase: rand() * Math.PI * 2,
-        strength: 0.65 + rand() * 0.35
-      });
+    for (let i = 0; i < 72; i++) {
+      stampSpot(rand() * size, rand() * size, 1.8 + rand() * 4.2, 1.5 + rand() * 3.5, 0.55 + rand() * 0.35, rand() * Math.PI * 2, 0.65 + rand() * 0.35);
     }
 
     for (let y = 0; y < size; y++) {
-      const brushRow = Math.sin(y * 0.73) * 4.5 + Math.sin(y * 1.91) * 3.0;
+      const brushRow = Math.sin(y * 1.35) * 4.5 + Math.sin(y * 3.4) * 3.0;
+      const rowOff = y * size;
       for (let x = 0; x < size; x++) {
-        const i = (y * size + x) * 4;
+        const idx = rowOff + x;
+        const i = idx * 4;
         const fine = rand() - 0.5;
-        const brushed = brushRow + Math.sin(x * 0.08 + y * 0.35) * 4.2 + fine * 10.0;
+        const brushed = brushRow + Math.sin(x * 0.16 + y * 0.70) * 4.2 + fine * 10.0;
 
-        // Steel base stays strictly between bright grey (~212) and crisp white (~250) — NEVER black
         const steelLum = clamp(232 + brushed, 210, 250);
         const steelR = clamp(steelLum - 2, 208, 250);
         const steelG = clamp(steelLum, 210, 252);
         const steelB = clamp(steelLum + 4, 214, 255);
 
-        // Compute organic jagged rust coverage at (x, y)
-        let rust = 0;
-        for (let k = 0; k < rustSpots.length; k++) {
-          const a = rustSpots[k];
-          let dx = Math.abs(x - a.x); if (dx > size * 0.5) dx = size - dx;
-          let dy = Math.abs(y - a.y); if (dy > size * 0.5) dy = size - dy;
-          const wobble = 1.0 + 0.26 * Math.sin(x * a.freq + a.phase) * Math.cos(y * a.freq - a.phase);
-          const d = Math.hypot(dx / a.rx, dy / a.ry) * wobble;
-          if (d < 1.15) {
-            const localR = clamp(1.0 - d / 1.15, 0, 1);
-            rust = Math.max(rust, Math.pow(localR, 0.65) * a.strength);
-          }
-        }
-        const microSpeckle = 0.5 + 0.5 * Math.sin(x * 0.47 + y * 0.29) * Math.cos(y * 0.53 - x * 0.21);
-        rust = clamp(rust * (0.82 + 0.36 * microSpeckle), 0, 1);
+        const microSpeckle = 0.5 + 0.5 * Math.sin(x * 0.85 + y * 0.55) * Math.cos(y * 0.95 - x * 0.42);
+        const rust = clamp(rustField[idx] * (0.82 + 0.36 * microSpeckle), 0, 1);
+        const pit = Math.max(0, Math.sin(x * 1.15 + y * 0.81) * Math.sin(y * 1.45 - x * 0.62) - 0.62) * 2.6;
 
-        // Shallow pits on bare metal
-        const pit = Math.max(0, Math.sin(x * 0.61 + y * 0.43) * Math.sin(y * 0.77 - x * 0.31) - 0.62) * 2.6;
-
-        // Distinct vivid iron-oxide palette: burnt orange -> ochre -> deep rust pit
         const rustEdge = clamp(rust * 1.4, 0, 1);
         const rustCore = clamp((rust - 0.45) * 1.8, 0, 1);
         const rOx = 198 - rustCore * 78 + fine * 24;
@@ -365,19 +364,16 @@
         cImg.data[i + 2] = Math.round(clamp((steelB - pitDark) * (1 - mixAmt) + bOx * mixAmt, 0, 255));
         cImg.data[i + 3] = 255;
 
-        // Raised crusty rust bumps + metal micro-pits
         const rustCrustBump = mixAmt * (52 + microSpeckle * 65 + fine * 58);
         const metalBump = 128 + brushed * 1.6 - pit * 48 + fine * 20;
         const hVal = Math.round(clamp(metalBump * (1 - mixAmt) + (145 + rustCrustBump) * mixAmt, 10, 255));
         bImg.data[i] = bImg.data[i + 1] = bImg.data[i + 2] = hVal;
         bImg.data[i + 3] = 255;
 
-        // Roughness map: clean brushed steel is semi-glossy (0.24..0.34), rust is crusty matte (0.85..0.96)
         const roughVal = Math.round(clamp(72 + (1 - rustEdge) * 12 + mixAmt * 165 + fine * 18, 45, 250));
         rImg.data[i] = rImg.data[i + 1] = rImg.data[i + 2] = roughVal;
         rImg.data[i + 3] = 255;
 
-        // Metalness map: bare steel is metallic (~0.68 -> 175), rust oxide is dielectric (~0.04 -> 10)
         const metVal = Math.round(clamp(178 * (1 - mixAmt) + 12 * mixAmt, 8, 210));
         mImg.data[i] = mImg.data[i + 1] = mImg.data[i + 2] = metVal;
         mImg.data[i + 3] = 255;
@@ -389,31 +385,30 @@
     rCtx.putImageData(rImg, 0, 0);
     mCtx.putImageData(mImg, 0, 0);
 
-    // Sharp realistic scratches & micro-gouges (bright silver highlight edge + engraved groove)
-    for (let i = 0; i < 240; i++) {
+    for (let i = 0; i < 140; i++) {
       const x = rand() * size, y = rand() * size;
       const ang = (rand() - 0.5) * 0.45 + (rand() > 0.78 ? (rand() - 0.5) * 1.8 : 0);
-      const len = 6 + rand() * 44;
+      const len = 4 + rand() * 24;
       const x2 = x + Math.cos(ang) * len, y2 = y + Math.sin(ang) * len;
 
       cCtx.strokeStyle = rand() > 0.25 ? 'rgba(255,255,255,0.88)' : 'rgba(150,158,168,0.65)';
-      cCtx.lineWidth = 0.6 + rand() * 1.1;
+      cCtx.lineWidth = 0.6 + rand() * 0.9;
       cCtx.beginPath(); cCtx.moveTo(x, y); cCtx.lineTo(x2, y2); cCtx.stroke();
 
       bCtx.strokeStyle = 'rgba(18,18,18,0.92)';
-      bCtx.lineWidth = 1.1 + rand() * 1.1;
+      bCtx.lineWidth = 1.0 + rand() * 0.8;
       bCtx.beginPath(); bCtx.moveTo(x, y); bCtx.lineTo(x2, y2); bCtx.stroke();
 
       bCtx.strokeStyle = 'rgba(255,255,255,0.75)';
-      bCtx.lineWidth = 0.65;
+      bCtx.lineWidth = 0.6;
       bCtx.beginPath(); bCtx.moveTo(x, y + 1); bCtx.lineTo(x2, y2 + 1); bCtx.stroke();
 
       rCtx.strokeStyle = 'rgba(42,42,42,0.85)';
-      rCtx.lineWidth = 1.0;
+      rCtx.lineWidth = 0.9;
       rCtx.beginPath(); rCtx.moveTo(x, y); rCtx.lineTo(x2, y2); rCtx.stroke();
 
       mCtx.strokeStyle = 'rgba(215,215,215,0.85)';
-      mCtx.lineWidth = 1.0;
+      mCtx.lineWidth = 0.9;
       mCtx.beginPath(); mCtx.moveTo(x, y); mCtx.lineTo(x2, y2); mCtx.stroke();
     }
 
@@ -440,7 +435,7 @@
   let DRAW_ROPE_TEXTURES = null;
   function getDrawingRopeTextures() {
     if (DRAW_ROPE_TEXTURES) return DRAW_ROPE_TEXTURES;
-    const size = 256;
+    const size = 192;
     const cCan = document.createElement('canvas');
     const bCan = document.createElement('canvas');
     cCan.width = cCan.height = bCan.width = bCan.height = size;
@@ -454,7 +449,6 @@
       for (let x = 0; x < size; x++) {
         const i = (y * size + x) * 4;
         const u = x / size, v = y / size;
-        // 3 diagonal braided strands
         const strandPhase = (u * 3.0 + v * 3.0) * Math.PI * 2;
         const strandCrest = Math.pow(0.5 + 0.5 * Math.sin(strandPhase), 0.7);
         const subYarn = 0.5 + 0.5 * Math.sin((u * 18.0 - v * 6.0) * Math.PI * 2);
@@ -497,7 +491,6 @@
     const ctx = cv.getContext('2d');
     ctx.clearRect(0, 0, size, size);
 
-    // Multi-lobe organic cloud puff for dense volumetric smoke
     const blobs = [
       [64, 64, 54, 0.55],
       [50, 56, 36, 0.35],
@@ -527,74 +520,83 @@
     });
   }
 
-  // User-supplied orange/gold brushed texture, embedded so the brush works offline.
-  const DEFAULT_GOLD_BRUSH_DATA = 'data:image/jpeg;base64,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';
-  let DEFAULT_GOLD_BRUSH_MAP = null;
-  function getDefaultGoldBrushMap() {
-    if (!DEFAULT_GOLD_BRUSH_MAP) {
-      DEFAULT_GOLD_BRUSH_MAP = new THREE.TextureLoader().load(DEFAULT_GOLD_BRUSH_DATA);
-      DEFAULT_GOLD_BRUSH_MAP.colorSpace = THREE.SRGBColorSpace;
-      DEFAULT_GOLD_BRUSH_MAP.wrapS = DEFAULT_GOLD_BRUSH_MAP.wrapT = THREE.RepeatWrapping;
-      DEFAULT_GOLD_BRUSH_MAP.repeat.set(0.25, 1.0);
+  function scaleGeometryUVs(geo, repU, repV) {
+    const uv = geo?.attributes?.uv;
+    if (!uv) return;
+    const arr = uv.array;
+    for (let i = 0; i < arr.length; i += 2) {
+      arr[i] *= repU;
+      arr[i + 1] *= repV;
     }
-    return DEFAULT_GOLD_BRUSH_MAP;
+    uv.needsUpdate = true;
+  }
+
+  // Pooled PointLights so creating a 'light' stroke never changes scene light count or forces shader recompilation
+  const LIGHT_POOL = [];
+  function ensureLightPool() {
+    if (LIGHT_POOL.length) return;
+    for (let i = 0; i < 3; i++) {
+      const pl = new THREE.PointLight(0x7ef7d4, 0, 2.6, 1.8);
+      pl.userData.inUse = false;
+      APP.scene.add(pl);
+      LIGHT_POOL.push(pl);
+    }
+  }
+  function acquirePooledLight(colorObj) {
+    ensureLightPool();
+    const free = LIGHT_POOL.find((l) => !l.userData.inUse);
+    if (!free) return null;
+    free.userData.inUse = true;
+    free.color.copy(colorObj);
+    free.intensity = 1.35;
+    return free;
+  }
+  function releasePooledLight(pl) {
+    if (!pl) return;
+    pl.intensity = 0;
+    pl.userData.inUse = false;
   }
 
   function buildStrokeVisuals(style, hexColor, radius) {
     const grp = new THREE.Group();
     const colorObj = new THREE.Color(hexColor);
     const disposables = [];
-    const uvTextures = [];
     let mat = null;
     let mesh = null;
     let secondaryMesh = null;
-    let pointLight = null;
+    let pooledLight = null;
 
     if (style === 'metal') {
       const base = getDrawingRustTextures();
-      const map = getDefaultGoldBrushMap(), bump = base.bump.clone(), rough = base.rough.clone(), metal = base.metal.clone();
-      for (const t of [map, bump, rough, metal]) {
-        t.wrapS = t.wrapT = THREE.RepeatWrapping;
-        t.repeat.set(0.25, 1.0);
-        t.needsUpdate = true;
-        if (t !== map) uvTextures.push(t); // shared uploaded color texture must not be disposed per stroke
-      }
-      // Subtle tint if colored swatch chosen, pure bright white multiplier on swatch 0 so steel stays grey-to-white
       const isNeutral = hexColor.toLowerCase() === DRAW_COLORS[0].toLowerCase();
       const tint = isNeutral ? new THREE.Color(0xffffff) : new THREE.Color(0xffffff).lerp(colorObj, 0.38);
 
       mat = new THREE.MeshPhysicalMaterial({
         color: tint,
-        map,
-        bumpMap: bump,
-        bumpScale: 0.008,
-        roughnessMap: rough,
-        roughness: 0.34,
-        metalnessMap: metal,
-        metalness: 0.92,
-        clearcoat: 0.32,
+        map: base.map,
+        bumpMap: base.bump,
+        bumpScale: 0.011,
+        roughnessMap: base.rough,
+        roughness: 1.0,
+        metalnessMap: base.metal,
+        metalness: 0.65,
+        clearcoat: 0.22,
         clearcoatRoughness: 0.28,
         envMapIntensity: 1.55
       });
       mesh = new THREE.Mesh(new THREE.BufferGeometry(), mat);
+      mesh.visible = false;
       mesh.castShadow = true; mesh.receiveShadow = true;
       grp.add(mesh);
-      disposables.push(mat, ...uvTextures);
+      disposables.push(mat);
     } else if (style === 'rope') {
       const base = getDrawingRopeTextures();
-      const map = base.map.clone(), bump = base.bump.clone();
-      for (const t of [map, bump]) {
-        t.wrapS = t.wrapT = THREE.RepeatWrapping;
-        t.repeat.set(0.5, 1.0);
-        t.needsUpdate = true;
-        uvTextures.push(t);
-      }
       const isNeutral = hexColor.toLowerCase() === DRAW_COLORS[0].toLowerCase();
       const tint = isNeutral ? new THREE.Color(0xf6efe4) : new THREE.Color(0xf6efe4).lerp(colorObj, 0.45);
       mat = new THREE.MeshPhysicalMaterial({
         color: tint,
-        map,
-        bumpMap: bump,
+        map: base.map,
+        bumpMap: base.bump,
         bumpScale: 0.016,
         roughness: 0.90,
         metalness: 0.0,
@@ -603,9 +605,10 @@
         sheenColor: new THREE.Color(0xfff5e4)
       });
       mesh = new THREE.Mesh(new THREE.BufferGeometry(), mat);
+      mesh.visible = false;
       mesh.castShadow = true; mesh.receiveShadow = true;
       grp.add(mesh);
-      disposables.push(mat, ...uvTextures);
+      disposables.push(mat);
     } else if (style === 'light') {
       const coreColor = hexColor.toLowerCase() === DRAW_COLORS[0].toLowerCase() ? new THREE.Color(0x7ef7d4) : colorObj;
       mat = new THREE.MeshStandardMaterial({
@@ -617,6 +620,7 @@
         toneMapped: false
       });
       mesh = new THREE.Mesh(new THREE.BufferGeometry(), mat);
+      mesh.visible = false;
       grp.add(mesh);
 
       const haloMat = new THREE.MeshBasicMaterial({
@@ -627,14 +631,10 @@
         depthWrite: false
       });
       secondaryMesh = new THREE.Mesh(new THREE.BufferGeometry(), haloMat);
+      secondaryMesh.visible = false;
       grp.add(secondaryMesh);
 
-      // Cap live PointLights to 3 across the room for mobile/Quest framerate
-      const activeLights = vrDraw.strokes.filter((s) => s.meta?.pointLight).length;
-      if (activeLights < 3) {
-        pointLight = new THREE.PointLight(coreColor, 1.35, 2.6, 1.8);
-        grp.add(pointLight);
-      }
+      pooledLight = acquirePooledLight(coreColor);
       disposables.push(mat, haloMat);
     } else if (style === 'glass') {
       const glassTint = hexColor.toLowerCase() === DRAW_COLORS[0].toLowerCase() ? new THREE.Color(0xdcf5ff) : colorObj;
@@ -652,11 +652,13 @@
         depthWrite: false
       });
       mesh = new THREE.Mesh(new THREE.BufferGeometry(), mat);
+      mesh.visible = false;
       mesh.renderOrder = 4;
       grp.add(mesh);
 
       const rimMat = makeGlassRimMaterial(glassTint);
       secondaryMesh = new THREE.Mesh(new THREE.BufferGeometry(), rimMat);
+      secondaryMesh.visible = false;
       secondaryMesh.renderOrder = 5;
       grp.add(secondaryMesh);
       disposables.push(mat, rimMat);
@@ -685,44 +687,740 @@
       disposables.push(mat);
     }
 
-    return { grp, mesh, secondaryMesh, mat, pointLight, uvTextures, disposables };
+    return { grp, mesh, secondaryMesh, mat, pooledLight, disposables };
   }
 
   // ====================================================================
-  // 2. REAL DYNAMIC-VS-STATIC BVH PHYSICS + VERLET ROPE SOLVER
+  // 2. UNIVERSAL TRIANGLE BVH COLLIDER & RIGIDBODY PHYSICS ENGINE
+  //    - Exact Triangle BVH (exposed on APP.bvh for hands.txt sharing)
+  //    - Dynamic vs Static, Dynamic vs Dynamic, Floor & Planes
+  //    - Verlet Rope vs Static & Dynamic
+  //    - Static Meshes: Grabbable Only Without Gravity
   // ====================================================================
-  const _pHit = { point: new V3(), normal: new V3(), pen: 0, dist: 0 };
-  const _pTmp = new V3(), _pRel = new V3(), _pVelAt = new V3(), _pTan = new V3(), _pAxis = new V3();
-  const _pQ = new THREE.Quaternion();
-  const _pBox = new THREE.Box3(), _pOtherBox = new THREE.Box3();
+  const BVH_MAX_TRIS = 180000;
+  const BVH_LEAF_SIZE = 8;
+  const _cInvM = new THREE.Matrix4(), _cWorldM = new THREE.Matrix4(), _cInstM = new THREE.Matrix4();
+  const _cLocalPt = new V3(), _cWPos = new V3(), _cPartWCenter = new V3();
+  const _cTriA = new V3(), _cTriB = new V3(), _cTriC = new V3();
+  const _cClosest = new V3(), _cEdge1 = new V3(), _cEdge2 = new V3();
+  const _cTriN = new V3(), _cDiff = new V3();
+  const _cBestPt = new V3(), _cBestN = new V3();
+  const _cStack = new Int32Array(256);
 
-  function getStaticColliders(excludeEnt) {
-    const out = [];
-    for (const ent of APP.entities || []) {
-      if (!ent || ent === excludeEnt || !ent.group?.parent || ent.group.visible === false) continue;
-      if (ent._drawingInProgress || ent._drawingLocked || ent.isHeld || ent.heldBy) continue;
-      if (ent.category === 'world_fx' || ent.category === 'portal' || ent.category === 'sign') continue;
-      if (ent.meta?.brushStyle === 'smoke') continue;
-      // Include static AND dynamic meshes. Dynamic bodies must be valid collision
-      // partners too; filtering by gravity here caused dynamic meshes to pass through
-      // one another. The moving body itself is excluded by the caller.
-      out.push(ent);
+  function buildGeometryBVH(geo) {
+    if (!geo?.attributes?.position) return null;
+    if (geo.userData._handBVH && geo.userData._handBVHVer === geo.attributes.position.version) {
+      return geo.userData._handBVH;
     }
-    return out;
+
+    const pos = geo.attributes.position;
+    const idx = geo.index;
+    const rawTris = idx ? Math.floor(idx.count / 3) : Math.floor(pos.count / 3);
+    if (rawTris <= 0) return null;
+
+    const stride = rawTris > BVH_MAX_TRIS ? Math.ceil(rawTris / BVH_MAX_TRIS) : 1;
+    const triCount = Math.floor(rawTris / stride);
+    if (triCount <= 0) return null;
+
+    const verts = new Float32Array(triCount * 9);
+    const triBounds = new Float32Array(triCount * 6);
+    const centroids = new Float32Array(triCount * 3);
+    const order = new Uint32Array(triCount);
+
+    for (let t = 0; t < triCount; t++) {
+      const rt = t * stride;
+      const i0 = idx ? idx.getX(rt * 3) : rt * 3;
+      const i1 = idx ? idx.getX(rt * 3 + 1) : rt * 3 + 1;
+      const i2 = idx ? idx.getX(rt * 3 + 2) : rt * 3 + 2;
+
+      const ax = pos.getX(i0), ay = pos.getY(i0), az = pos.getZ(i0);
+      const bx = pos.getX(i1), by = pos.getY(i1), bz = pos.getZ(i1);
+      const cx = pos.getX(i2), cy = pos.getY(i2), cz = pos.getZ(i2);
+
+      const vOff = t * 9;
+      verts[vOff] = ax; verts[vOff + 1] = ay; verts[vOff + 2] = az;
+      verts[vOff + 3] = bx; verts[vOff + 4] = by; verts[vOff + 5] = bz;
+      verts[vOff + 6] = cx; verts[vOff + 7] = cy; verts[vOff + 8] = cz;
+
+      const bOff = t * 6;
+      triBounds[bOff]     = Math.min(ax, bx, cx);
+      triBounds[bOff + 1] = Math.min(ay, by, cy);
+      triBounds[bOff + 2] = Math.min(az, bz, cz);
+      triBounds[bOff + 3] = Math.max(ax, bx, cx);
+      triBounds[bOff + 4] = Math.max(ay, by, cy);
+      triBounds[bOff + 5] = Math.max(az, bz, cz);
+
+      const cOff = t * 3;
+      centroids[cOff]     = (ax + bx + cx) * (1 / 3);
+      centroids[cOff + 1] = (ay + by + cy) * (1 / 3);
+      centroids[cOff + 2] = (az + bz + cz) * (1 / 3);
+      order[t] = t;
+    }
+
+    const maxSamples = Math.min(18, triCount);
+    const sampleStride = Math.max(1, Math.floor(triCount / maxSamples));
+    const sampleVerts = [];
+    for (let t = 0; t < triCount && sampleVerts.length < maxSamples * 3; t += sampleStride) {
+      const vOff = t * 9;
+      sampleVerts.push(verts[vOff], verts[vOff + 1], verts[vOff + 2]);
+    }
+
+    const maxNodes = Math.max(2, triCount * 2);
+    const nMinX = new Float32Array(maxNodes), nMinY = new Float32Array(maxNodes), nMinZ = new Float32Array(maxNodes);
+    const nMaxX = new Float32Array(maxNodes), nMaxY = new Float32Array(maxNodes), nMaxZ = new Float32Array(maxNodes);
+    const nLeft = new Int32Array(maxNodes), nRight = new Int32Array(maxNodes);
+    let nodeCount = 0;
+
+    function buildNode(start, count) {
+      const nodeIdx = nodeCount++;
+      let minX = Infinity, minY = Infinity, minZ = Infinity;
+      let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
+      let cMinX = Infinity, cMinY = Infinity, cMinZ = Infinity;
+      let cMaxX = -Infinity, cMaxY = -Infinity, cMaxZ = -Infinity;
+
+      for (let i = 0; i < count; i++) {
+        const ti = order[start + i];
+        const bOff = ti * 6;
+        if (triBounds[bOff] < minX) minX = triBounds[bOff];
+        if (triBounds[bOff + 1] < minY) minY = triBounds[bOff + 1];
+        if (triBounds[bOff + 2] < minZ) minZ = triBounds[bOff + 2];
+        if (triBounds[bOff + 3] > maxX) maxX = triBounds[bOff + 3];
+        if (triBounds[bOff + 4] > maxY) maxY = triBounds[bOff + 4];
+        if (triBounds[bOff + 5] > maxZ) maxZ = triBounds[bOff + 5];
+
+        const cOff = ti * 3;
+        const cx = centroids[cOff], cy = centroids[cOff + 1], cz = centroids[cOff + 2];
+        if (cx < cMinX) cMinX = cx; if (cx > cMaxX) cMaxX = cx;
+        if (cy < cMinY) cMinY = cy; if (cy > cMaxY) cMaxY = cy;
+        if (cz < cMinZ) cMinZ = cz; if (cz > cMaxZ) cMaxZ = cz;
+      }
+
+      nMinX[nodeIdx] = minX; nMinY[nodeIdx] = minY; nMinZ[nodeIdx] = minZ;
+      nMaxX[nodeIdx] = maxX; nMaxY[nodeIdx] = maxY; nMaxZ[nodeIdx] = maxZ;
+
+      if (count <= BVH_LEAF_SIZE) {
+        nLeft[nodeIdx] = start;
+        nRight[nodeIdx] = -count;
+        return nodeIdx;
+      }
+
+      const ex = cMaxX - cMinX, ey = cMaxY - cMinY, ez = cMaxZ - cMinZ;
+      let axis = 0;
+      if (ey > ex && ey >= ez) axis = 1;
+      else if (ez > ex && ez > ey) axis = 2;
+
+      const span = axis === 0 ? ex : (axis === 1 ? ey : ez);
+      if (span < 1e-7) {
+        nLeft[nodeIdx] = start;
+        nRight[nodeIdx] = -count;
+        return nodeIdx;
+      }
+
+      const splitVal = axis === 0 ? (cMinX + cMaxX) * 0.5 : (axis === 1 ? (cMinY + cMaxY) * 0.5 : (cMinZ + cMaxZ) * 0.5);
+      let mid = start, hi = start + count - 1;
+      while (mid <= hi) {
+        const cVal = centroids[order[mid] * 3 + axis];
+        if (cVal < splitVal) mid++;
+        else { const tmp = order[mid]; order[mid] = order[hi]; order[hi] = tmp; hi--; }
+      }
+
+      let leftCount = mid - start;
+      if (leftCount === 0 || leftCount === count) leftCount = count >> 1;
+
+      nLeft[nodeIdx] = buildNode(start, leftCount);
+      nRight[nodeIdx] = buildNode(start + leftCount, count - leftCount);
+      return nodeIdx;
+    }
+
+    buildNode(0, triCount);
+
+    const bvh = {
+      verts, order, nodeCount, sampleVerts: new Float32Array(sampleVerts),
+      nMinX, nMinY, nMinZ, nMaxX, nMaxY, nMaxZ, nLeft, nRight,
+      centerX: (nMinX[0] + nMaxX[0]) * 0.5,
+      centerY: (nMinY[0] + nMaxY[0]) * 0.5,
+      centerZ: (nMinZ[0] + nMaxZ[0]) * 0.5,
+      hx: (nMaxX[0] - nMinX[0]) * 0.5,
+      hy: (nMaxY[0] - nMinY[0]) * 0.5,
+      hz: (nMaxZ[0] - nMinZ[0]) * 0.5
+    };
+    geo.userData._handBVH = bvh;
+    geo.userData._handBVHVer = geo.attributes.position.version;
+    return bvh;
   }
 
-  function queryStaticSurface(ptW, radius, staticEnts, outHit) {
+  function closestPointOnTriangle(p, a, b, c, out) {
+    const abx = b.x - a.x, aby = b.y - a.y, abz = b.z - a.z;
+    const acx = c.x - a.x, acy = c.y - a.y, acz = c.z - a.z;
+    const apx = p.x - a.x, apy = p.y - a.y, apz = p.z - a.z;
+    const d1 = abx * apx + aby * apy + abz * apz;
+    const d2 = acx * apx + acy * apy + acz * apz;
+    if (d1 <= 0 && d2 <= 0) { out.copy(a); return 0; }
+
+    const bpx = p.x - b.x, bpy = p.y - b.y, bpz = p.z - b.z;
+    const d3 = abx * bpx + aby * bpy + abz * bpz;
+    const d4 = acx * bpx + acy * bpy + acz * bpz;
+    if (d3 >= 0 && d4 <= d3) { out.copy(b); return 0; }
+
+    const vc = d1 * d4 - d3 * d2;
+    if (vc <= 0 && d1 >= 0 && d3 <= 0) {
+      const v = d1 / (d1 - d3);
+      out.set(a.x + v * abx, a.y + v * aby, a.z + v * abz);
+      return 0;
+    }
+
+    const cpx = p.x - c.x, cpy = p.y - c.y, cpz = p.z - c.z;
+    const d5 = abx * cpx + aby * cpy + abz * cpz;
+    const d6 = acx * cpx + acy * cpy + acz * cpz;
+    if (d6 >= 0 && d5 <= d6) { out.copy(c); return 0; }
+
+    const vb = d5 * d2 - d1 * d6;
+    if (vb <= 0 && d2 >= 0 && d6 <= 0) {
+      const w = d2 / (d2 - d6);
+      out.set(a.x + w * acx, a.y + w * acy, a.z + w * acz);
+      return 0;
+    }
+
+    const va = d3 * d6 - d5 * d4;
+    if (va <= 0 && (d4 - d3) >= 0 && (d5 - d6) >= 0) {
+      const w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
+      out.set(b.x + w * (c.x - b.x), b.y + w * (c.y - b.y), b.z + w * (c.z - b.z));
+      return 0;
+    }
+
+    const denom = 1.0 / (va + vb + vc);
+    const v = vb * denom, w = vc * denom;
+    out.set(a.x + abx * v + acx * w, a.y + aby * v + acy * w, a.z + abz * v + acz * w);
+    return 1;
+  }
+
+  function countRayHitsAxis(bvh, lx, ly, lz, axis) {
+    let hitsPos = 0, hitsNeg = 0, sp = 0;
+    _cStack[sp++] = 0;
+    const { nMinX, nMinY, nMinZ, nMaxX, nMaxY, nMaxZ, nLeft, nRight, verts, order } = bvh;
+    const jA = 1.37e-6, jB = -2.19e-6;
+    const q1 = (axis === 0 ? ly : lx) + jA;
+    const q2 = (axis === 2 ? ly : lz) + jB;
+    const qVal = axis === 0 ? lx : (axis === 1 ? ly : lz);
+
+    while (sp > 0) {
+      const ni = _cStack[--sp];
+      if (axis === 1) { if (q1 < nMinX[ni] || q1 > nMaxX[ni] || q2 < nMinZ[ni] || q2 > nMaxZ[ni]) continue; }
+      else if (axis === 0) { if (q1 < nMinY[ni] || q1 > nMaxY[ni] || q2 < nMinZ[ni] || q2 > nMaxZ[ni]) continue; }
+      else { if (q1 < nMinX[ni] || q1 > nMaxX[ni] || q2 < nMinY[ni] || q2 > nMaxY[ni]) continue; }
+
+      if (nRight[ni] < 0) {
+        const start = nLeft[ni], cnt = -nRight[ni];
+        for (let k = 0; k < cnt; k++) {
+          const vOff = order[start + k] * 9;
+          let a1, a2, ah, b1, b2, bh, c1, c2, ch;
+          if (axis === 1) {
+            a1 = verts[vOff]; a2 = verts[vOff + 2]; ah = verts[vOff + 1];
+            b1 = verts[vOff + 3]; b2 = verts[vOff + 5]; bh = verts[vOff + 4];
+            c1 = verts[vOff + 6]; c2 = verts[vOff + 8]; ch = verts[vOff + 7];
+          } else if (axis === 0) {
+            a1 = verts[vOff + 1]; a2 = verts[vOff + 2]; ah = verts[vOff];
+            b1 = verts[vOff + 4]; b2 = verts[vOff + 5]; bh = verts[vOff + 3];
+            c1 = verts[vOff + 7]; c2 = verts[vOff + 8]; ch = verts[vOff + 6];
+          } else {
+            a1 = verts[vOff]; a2 = verts[vOff + 1]; ah = verts[vOff + 2];
+            b1 = verts[vOff + 3]; b2 = verts[vOff + 4]; bh = verts[vOff + 5];
+            c1 = verts[vOff + 6]; c2 = verts[vOff + 7]; ch = verts[vOff + 8];
+          }
+
+          const d1 = (q1 - b1) * (a2 - b2) - (a1 - b1) * (q2 - b2);
+          const d2 = (q1 - c1) * (b2 - c2) - (b1 - c1) * (q2 - c2);
+          const d3 = (q1 - a1) * (c2 - a2) - (c1 - a1) * (q2 - a2);
+          if (((d1 < 0) || (d2 < 0) || (d3 < 0)) && ((d1 > 0) || (d2 > 0) || (d3 > 0))) continue;
+
+          const denom = (b2 - c2) * (a1 - c1) + (c1 - b1) * (a2 - c2);
+          if (Math.abs(denom) < 1e-10) continue;
+          const w1 = ((b2 - c2) * (q1 - c1) + (c1 - b1) * (q2 - c2)) / denom;
+          const w2 = ((c2 - a2) * (q1 - c1) + (a1 - c1) * (q2 - c2)) / denom;
+          const hitCoord = w1 * ah + w2 * bh + (1 - w1 - w2) * ch;
+          if (hitCoord > qVal) hitsPos++;
+          else if (hitCoord < qVal) hitsNeg++;
+        }
+      } else if (sp < 252) {
+        _cStack[sp++] = nLeft[ni];
+        _cStack[sp++] = nRight[ni];
+      }
+    }
+    if (hitsPos === 0 || hitsNeg === 0) return -1;
+    return ((hitsPos & 1) === 1 && (hitsNeg & 1) === 1) ? 1 : 0;
+  }
+
+  function isPointInsideBVHParity3Axis(bvh, lx, ly, lz) {
+    const ry = countRayHitsAxis(bvh, lx, ly, lz, 1);
+    const rx = countRayHitsAxis(bvh, lx, ly, lz, 0);
+    const rz = countRayHitsAxis(bvh, lx, ly, lz, 2);
+    let closed = 0, inside = 0;
+    if (ry >= 0) { closed++; if (ry === 1) inside++; }
+    if (rx >= 0) { closed++; if (rx === 1) inside++; }
+    if (rz >= 0) { closed++; if (rz === 1) inside++; }
+    if (closed === 0) return false;
+    if (closed === 3) return inside >= 2;
+    return inside === closed;
+  }
+
+  function queryPartBVH(part, probeW, radius, checkInside, prevProbeW) {
+    const { mesh, instanceIndex, bvh, isHugeShell } = part;
+    const allowInside = checkInside && !isHugeShell;
+
+    if (instanceIndex >= 0) {
+      mesh.getMatrixAt(instanceIndex, _cInstM);
+      _cWorldM.multiplyMatrices(mesh.matrixWorld, _cInstM);
+    } else {
+      _cWorldM.copy(mesh.matrixWorld);
+    }
+
+    if (Math.abs(_cWorldM.determinant()) < 1e-12) return null;
+    _cInvM.copy(_cWorldM).invert();
+    _cLocalPt.copy(probeW).applyMatrix4(_cInvM);
+
+    const moveDist = prevProbeW ? probeW.distanceTo(prevProbeW) : 0;
+    const searchR = moveDist > 1e-4 ? Math.min(0.14, radius + moveDist) : radius;
+
+    const ie = _cInvM.elements;
+    const rx = searchR * Math.hypot(ie[0], ie[4], ie[8]);
+    const ry = searchR * Math.hypot(ie[1], ie[5], ie[9]);
+    const rz = searchR * Math.hypot(ie[2], ie[6], ie[10]);
+
+    const { nMinX, nMinY, nMinZ, nMaxX, nMaxY, nMaxZ, nLeft, nRight, verts, order } = bvh;
+    const qMinX = _cLocalPt.x - rx, qMaxX = _cLocalPt.x + rx;
+    const qMinY = _cLocalPt.y - ry, qMaxY = _cLocalPt.y + ry;
+    const qMinZ = _cLocalPt.z - rz, qMaxZ = _cLocalPt.z + rz;
+
+    let bestDistSq = searchR * searchR;
+    let found = false;
+    let bestCrossed = false;
+    let usedFaceNormal = false;
+
+    if (qMaxX >= nMinX[0] && qMinX <= nMaxX[0] &&
+        qMaxY >= nMinY[0] && qMinY <= nMaxY[0] &&
+        qMaxZ >= nMinZ[0] && qMinZ <= nMaxZ[0]) {
+      let sp = 0;
+      _cStack[sp++] = 0;
+      while (sp > 0) {
+        const ni = _cStack[--sp];
+        if (qMaxX < nMinX[ni] || qMinX > nMaxX[ni] ||
+            qMaxY < nMinY[ni] || qMinY > nMaxY[ni] ||
+            qMaxZ < nMinZ[ni] || qMinZ > nMaxZ[ni]) continue;
+
+        if (nRight[ni] < 0) {
+          const start = nLeft[ni], cnt = -nRight[ni];
+          for (let k = 0; k < cnt; k++) {
+            const vOff = order[start + k] * 9;
+            _cTriA.set(verts[vOff], verts[vOff + 1], verts[vOff + 2]).applyMatrix4(_cWorldM);
+            _cTriB.set(verts[vOff + 3], verts[vOff + 4], verts[vOff + 5]).applyMatrix4(_cWorldM);
+            _cTriC.set(verts[vOff + 6], verts[vOff + 7], verts[vOff + 8]).applyMatrix4(_cWorldM);
+
+            const isInt = closestPointOnTriangle(probeW, _cTriA, _cTriB, _cTriC, _cClosest);
+            const dSq = probeW.distanceToSquared(_cClosest);
+            if (dSq >= bestDistSq) continue;
+
+            _cEdge1.subVectors(_cTriB, _cTriA);
+            _cEdge2.subVectors(_cTriC, _cTriA);
+            _cTriN.crossVectors(_cEdge1, _cEdge2);
+            const hasTriN = _cTriN.lengthSq() > 1e-12;
+            if (hasTriN) _cTriN.normalize();
+
+            let crossed = false;
+            if (prevProbeW && isInt === 1 && hasTriN) {
+              const sPrev = (prevProbeW.x - _cTriA.x) * _cTriN.x + (prevProbeW.y - _cTriA.y) * _cTriN.y + (prevProbeW.z - _cTriA.z) * _cTriN.z;
+              const sCurr = (probeW.x - _cTriA.x) * _cTriN.x + (probeW.y - _cTriA.y) * _cTriN.y + (probeW.z - _cTriA.z) * _cTriN.z;
+              if ((sPrev > 1e-6 && sCurr < -1e-6) || (sPrev < -1e-6 && sCurr > 1e-6)) {
+                crossed = true;
+              }
+            }
+
+            if (!crossed && dSq > radius * radius) continue;
+
+            bestDistSq = dSq;
+            found = true;
+            bestCrossed = crossed;
+            usedFaceNormal = false;
+            _cBestPt.copy(_cClosest);
+
+            if (bestCrossed) {
+              _cBestN.copy(_cTriN);
+              const sPrev = (prevProbeW.x - _cTriA.x) * _cTriN.x + (prevProbeW.y - _cTriA.y) * _cTriN.y + (prevProbeW.z - _cTriA.z) * _cTriN.z;
+              if (sPrev < 0) _cBestN.negate();
+            } else {
+              _cDiff.subVectors(probeW, _cClosest);
+              if (dSq > 1e-10) {
+                _cBestN.copy(_cDiff).divideScalar(Math.sqrt(dSq));
+              } else if (hasTriN) {
+                usedFaceNormal = true;
+                _cBestN.copy(_cTriN);
+                if (prevProbeW) {
+                  const sPrev = (prevProbeW.x - _cTriA.x) * _cBestN.x + (prevProbeW.y - _cTriA.y) * _cBestN.y + (prevProbeW.z - _cTriA.z) * _cBestN.z;
+                  if (sPrev < 0) _cBestN.negate();
+                }
+              } else {
+                _cBestN.set(0, 1, 0);
+              }
+            }
+          }
+        } else if (sp < 252) {
+          _cStack[sp++] = nLeft[ni];
+          _cStack[sp++] = nRight[ni];
+        }
+      }
+    }
+
+    if (found) {
+      const dist = Math.sqrt(bestDistSq);
+      if (bestCrossed) return { pen: radius + dist, pt: _cBestPt, n: _cBestN };
+      if (allowInside &&
+          _cLocalPt.x >= nMinX[0] && _cLocalPt.x <= nMaxX[0] &&
+          _cLocalPt.y >= nMinY[0] && _cLocalPt.y <= nMaxY[0] &&
+          _cLocalPt.z >= nMinZ[0] && _cLocalPt.z <= nMaxZ[0] &&
+          isPointInsideBVHParity3Axis(bvh, _cLocalPt.x, _cLocalPt.y, _cLocalPt.z)) {
+        if (!usedFaceNormal) _cBestN.negate();
+        return { pen: radius + dist, pt: _cBestPt, n: _cBestN };
+      }
+      return { pen: radius - dist, pt: _cBestPt, n: _cBestN };
+    }
+
+    if (allowInside &&
+        _cLocalPt.x >= nMinX[0] && _cLocalPt.x <= nMaxX[0] &&
+        _cLocalPt.y >= nMinY[0] && _cLocalPt.y <= nMaxY[0] &&
+        _cLocalPt.z >= nMinZ[0] && _cLocalPt.z <= nMaxZ[0] &&
+        isPointInsideBVHParity3Axis(bvh, _cLocalPt.x, _cLocalPt.y, _cLocalPt.z)) {
+      const we = _cWorldM.elements;
+      const scaleMax = Math.max(Math.hypot(we[0], we[1], we[2]), Math.hypot(we[4], we[5], we[6]), Math.hypot(we[8], we[9], we[10])) || 1;
+      const minScale = Math.min(Math.hypot(we[0], we[1], we[2]), Math.hypot(we[4], we[5], we[6]), Math.hypot(we[8], we[9], we[10])) || 1;
+      const maxSearch = Math.max(bvh.hx, bvh.hy, bvh.hz) * scaleMax * 1.5 + radius;
+      let minDSq = maxSearch * maxSearch, sp = 0, hitAny = false;
+      _cStack[sp++] = 0;
+
+      while (sp > 0) {
+        const ni = _cStack[--sp];
+        const dx = _cLocalPt.x < nMinX[ni] ? nMinX[ni] - _cLocalPt.x : (_cLocalPt.x > nMaxX[ni] ? _cLocalPt.x - nMaxX[ni] : 0);
+        const dy = _cLocalPt.y < nMinY[ni] ? nMinY[ni] - _cLocalPt.y : (_cLocalPt.y > nMaxY[ni] ? _cLocalPt.y - nMaxY[ni] : 0);
+        const dz = _cLocalPt.z < nMinZ[ni] ? nMinZ[ni] - _cLocalPt.z : (_cLocalPt.z > nMaxZ[ni] ? _cLocalPt.z - nMaxZ[ni] : 0);
+        if ((dx * dx + dy * dy + dz * dz) * (minScale * minScale) >= minDSq) continue;
+
+        if (nRight[ni] < 0) {
+          const start = nLeft[ni], cnt = -nRight[ni];
+          for (let k = 0; k < cnt; k++) {
+            const vOff = order[start + k] * 9;
+            _cTriA.set(verts[vOff], verts[vOff + 1], verts[vOff + 2]).applyMatrix4(_cWorldM);
+            _cTriB.set(verts[vOff + 3], verts[vOff + 4], verts[vOff + 5]).applyMatrix4(_cWorldM);
+            _cTriC.set(verts[vOff + 6], verts[vOff + 7], verts[vOff + 8]).applyMatrix4(_cWorldM);
+            closestPointOnTriangle(probeW, _cTriA, _cTriB, _cTriC, _cClosest);
+            const dSq = probeW.distanceToSquared(_cClosest);
+            if (dSq < minDSq) {
+              minDSq = dSq; hitAny = true;
+              _cBestPt.copy(_cClosest);
+              _cBestN.subVectors(_cClosest, probeW);
+              if (_cBestN.lengthSq() > 1e-10) _cBestN.normalize();
+              else {
+                _cEdge1.subVectors(_cTriB, _cTriA); _cEdge2.subVectors(_cTriC, _cTriA);
+                _cBestN.crossVectors(_cEdge1, _cEdge2).normalize();
+              }
+            }
+          }
+        } else if (sp < 252) {
+          _cStack[sp++] = nLeft[ni];
+          _cStack[sp++] = nRight[ni];
+        }
+      }
+      if (hitAny) return { pen: Math.sqrt(minDSq) + radius, pt: _cBestPt, n: _cBestN };
+    }
+    return null;
+  }
+
+  function countMeshDescendants(obj) {
+    let count = 0;
+    obj.traverse((m) => { if (m.visible && (m.isMesh || m.isInstancedMesh)) count++; });
+    return count;
+  }
+
+  function buildEntityCollider(ent) {
+    const parts = [];
+    ent.group.updateMatrixWorld(true);
+    const entWPos = new V3();
+    ent.group.getWorldPosition(entWPos);
+
+    let maxR = 0.03;
+    let minX = Infinity, minY = Infinity, minZ = Infinity;
+    let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
+    let meshSig = 0;
+
+    ent.group.traverse((m) => {
+      if (!m.visible || (!m.isMesh && !m.isInstancedMesh)) return;
+      meshSig++;
+      const geo = m.geometry;
+      if (!geo?.attributes?.position) return;
+      const bvh = buildGeometryBVH(geo);
+      if (!bvh) return;
+
+      const checkBounds = (mat) => {
+        const e = mat.elements;
+        const sx = Math.hypot(e[0], e[1], e[2]), sy = Math.hypot(e[4], e[5], e[6]), sz = Math.hypot(e[8], e[9], e[10]);
+        const worldR = Math.hypot(bvh.hx * sx, bvh.hy * sy, bvh.hz * sz);
+        if (worldR > 500) return false;
+        _cPartWCenter.set(bvh.centerX, bvh.centerY, bvh.centerZ).applyMatrix4(mat);
+        maxR = Math.max(maxR, _cPartWCenter.distanceTo(entWPos) + worldR);
+
+        const ex = Math.abs(e[0]) * bvh.hx + Math.abs(e[4]) * bvh.hy + Math.abs(e[8]) * bvh.hz;
+        const ey = Math.abs(e[1]) * bvh.hx + Math.abs(e[5]) * bvh.hy + Math.abs(e[9]) * bvh.hz;
+        const ez = Math.abs(e[2]) * bvh.hx + Math.abs(e[6]) * bvh.hy + Math.abs(e[10]) * bvh.hz;
+        minX = Math.min(minX, _cPartWCenter.x - ex); maxX = Math.max(maxX, _cPartWCenter.x + ex);
+        minY = Math.min(minY, _cPartWCenter.y - ey); maxY = Math.max(maxY, _cPartWCenter.y + ey);
+        minZ = Math.min(minZ, _cPartWCenter.z - ez); maxZ = Math.max(maxZ, _cPartWCenter.z + ez);
+        return worldR;
+      };
+
+      if (m.isInstancedMesh) {
+        const count = Math.min(m.count || 0, 2048);
+        for (let idx = 0; idx < count; idx++) {
+          m.getMatrixAt(idx, _cInstM);
+          _cWorldM.multiplyMatrices(m.matrixWorld, _cInstM);
+          const wr = checkBounds(_cWorldM);
+          if (wr !== false) parts.push({ mesh: m, instanceIndex: idx, bvh, isHugeShell: wr > 6 });
+        }
+      } else {
+        const wr = checkBounds(m.matrixWorld);
+        if (wr !== false) parts.push({ mesh: m, instanceIndex: -1, bvh, isHugeShell: wr > 6 });
+      }
+    });
+
+    const ud = ent.group.userData || (ent.group.userData = {});
+    const spanX = Number.isFinite(minX) ? Math.max(0.02, maxX - minX) : 0.12;
+    const spanY = Number.isFinite(minY) ? Math.max(0.02, maxY - minY) : 0.12;
+    const spanZ = Number.isFinite(minZ) ? Math.max(0.02, maxZ - minZ) : 0.12;
+    const vol = spanX * spanY * spanZ;
+    const estMass = (ent.physics?.mass && Number.isFinite(ent.physics.mass))
+      ? clamp(ent.physics.mass, 0.15, 25.0)
+      : clamp(0.28 + vol * 16.0, 0.28, 14.0);
+
+    const cache = {
+      parts, broadR: maxR, mass: estMass,
+      scaleX: ent.group.scale.x, scaleY: ent.group.scale.y, scaleZ: ent.group.scale.z,
+      meshSig, ts: performance.now()
+    };
+    ud._handCol = cache;
+    return cache;
+  }
+
+  function getEntityCollider(ent) {
+    const ud = ent?.group?.userData;
+    const cur = ud?._handCol;
+    const now = performance.now();
+    const needsSculptRefresh = ent.category === 'sculpt' && cur && (now - cur.ts > 350);
+    if (cur && !needsSculptRefresh &&
+        Math.abs(cur.scaleX - ent.group.scale.x) < 1e-4 &&
+        Math.abs(cur.scaleY - ent.group.scale.y) < 1e-4 &&
+        Math.abs(cur.scaleZ - ent.group.scale.z) < 1e-4) {
+      if (now - cur.ts < 400 && cur.parts.length > 0) return cur;
+      if (cur.parts.length > 0 && cur.meshSig === countMeshDescendants(ent.group)) {
+        cur.ts = now;
+        return cur;
+      }
+    }
+    return buildEntityCollider(ent);
+  }
+
+  function testMeshContactFast(probePtW, probeRadius, ent, outHit, checkInside = true, prevProbePtW = null) {
+    if (!ent?.group) return false;
+    ent.group.updateMatrixWorld(true);
+    const col = getEntityCollider(ent);
+    if (!col.parts.length) return false;
+
+    ent.group.getWorldPosition(_cWPos);
+    const maxReach = col.broadR + probeRadius + 0.14;
+    if (probePtW.distanceToSquared(_cWPos) > maxReach * maxReach) return false;
+
+    let bestPen = 0;
+    const savedPt = new V3(), savedN = new V3();
+
+    for (let i = 0; i < col.parts.length; i++) {
+      const hit = queryPartBVH(col.parts[i], probePtW, probeRadius, checkInside, prevProbePtW);
+      if (hit && hit.pen > bestPen) {
+        bestPen = hit.pen;
+        savedPt.copy(hit.pt);
+        savedN.copy(hit.n);
+      }
+    }
+
+    if (bestPen <= 0) return false;
+    outHit.point.copy(savedPt);
+    outHit.normal.copy(savedN);
+    outHit.pen = bestPen;
+    return true;
+  }
+
+  function getEntityWorldCenter(ent, out) {
+    ent.group.updateMatrixWorld(true);
+    const col = getEntityCollider(ent);
+    if (!col.parts.length) return ent.group.getWorldPosition(out);
+    let minX = Infinity, minY = Infinity, minZ = Infinity;
+    let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
+    for (let i = 0; i < col.parts.length; i++) {
+      const { mesh, instanceIndex, bvh } = col.parts[i];
+      if (instanceIndex >= 0) {
+        mesh.getMatrixAt(instanceIndex, _cInstM);
+        _cWorldM.multiplyMatrices(mesh.matrixWorld, _cInstM);
+      } else {
+        _cWorldM.copy(mesh.matrixWorld);
+      }
+      const e = _cWorldM.elements;
+      const cx = e[0] * bvh.centerX + e[4] * bvh.centerY + e[8] * bvh.centerZ + e[12];
+      const cy = e[1] * bvh.centerX + e[5] * bvh.centerY + e[9] * bvh.centerZ + e[13];
+      const cz = e[2] * bvh.centerX + e[6] * bvh.centerY + e[10] * bvh.centerZ + e[14];
+      const ex = Math.abs(e[0]) * bvh.hx + Math.abs(e[4]) * bvh.hy + Math.abs(e[8]) * bvh.hz;
+      const ey = Math.abs(e[1]) * bvh.hx + Math.abs(e[5]) * bvh.hy + Math.abs(e[9]) * bvh.hz;
+      const ez = Math.abs(e[2]) * bvh.hx + Math.abs(e[6]) * bvh.hy + Math.abs(e[10]) * bvh.hz;
+      if (cx - ex < minX) minX = cx - ex; if (cx + ex > maxX) maxX = cx + ex;
+      if (cy - ey < minY) minY = cy - ey; if (cy + ey > maxY) maxY = cy + ey;
+      if (cz - ez < minZ) minZ = cz - ez; if (cz + ez > maxZ) maxZ = cz + ez;
+    }
+    if (!Number.isFinite(minX)) return ent.group.getWorldPosition(out);
+    return out.set((minX + maxX) * 0.5, (minY + maxY) * 0.5, (minZ + maxZ) * 0.5);
+  }
+
+  function getEntityMinY(ent) {
+    ent.group.updateMatrixWorld(true);
+    const col = getEntityCollider(ent);
+    if (!col.parts.length) return ent.group.position.y;
+    let bestMinY = Infinity;
+    for (let i = 0; i < col.parts.length; i++) {
+      const { mesh, instanceIndex, bvh } = col.parts[i];
+      if (instanceIndex >= 0) {
+        mesh.getMatrixAt(instanceIndex, _cInstM);
+        _cWorldM.multiplyMatrices(mesh.matrixWorld, _cInstM);
+      } else {
+        _cWorldM.copy(mesh.matrixWorld);
+      }
+      const e = _cWorldM.elements;
+      const m10 = e[1], m11 = e[5], m12 = e[9], m13 = e[13];
+      const { nMinX, nMinY, nMinZ, nMaxX, nMaxY, nMaxZ, nLeft, nRight, verts, order } = bvh;
+      const rootCy = m10 * bvh.centerX + m11 * bvh.centerY + m12 * bvh.centerZ + m13;
+      const rootEy = Math.abs(m10) * bvh.hx + Math.abs(m11) * bvh.hy + Math.abs(m12) * bvh.hz;
+      if (rootCy - rootEy >= bestMinY) continue;
+      let sp = 0; _cStack[sp++] = 0;
+      while (sp > 0) {
+        const ni = _cStack[--sp];
+        const cx = (nMinX[ni] + nMaxX[ni]) * 0.5, cy = (nMinY[ni] + nMaxY[ni]) * 0.5, cz = (nMinZ[ni] + nMaxZ[ni]) * 0.5;
+        const hx = (nMaxX[ni] - nMinX[ni]) * 0.5, hy = (nMaxY[ni] - nMinY[ni]) * 0.5, hz = (nMaxZ[ni] - nMinZ[ni]) * 0.5;
+        const nodeMinY = (m10 * cx + m11 * cy + m12 * cz + m13) - (Math.abs(m10) * hx + Math.abs(m11) * hy + Math.abs(m12) * hz);
+        if (nodeMinY >= bestMinY) continue;
+        if (nRight[ni] < 0) {
+          const start = nLeft[ni], cnt = -nRight[ni];
+          for (let k = 0; k < cnt; k++) {
+            const vOff = order[start + k] * 9;
+            const y0 = m10 * verts[vOff] + m11 * verts[vOff + 1] + m12 * verts[vOff + 2] + m13;
+            const y1 = m10 * verts[vOff + 3] + m11 * verts[vOff + 4] + m12 * verts[vOff + 5] + m13;
+            const y2 = m10 * verts[vOff + 6] + m11 * verts[vOff + 7] + m12 * verts[vOff + 8] + m13;
+            if (y0 < bestMinY) bestMinY = y0;
+            if (y1 < bestMinY) bestMinY = y1;
+            if (y2 < bestMinY) bestMinY = y2;
+          }
+        } else if (sp < 252) {
+          _cStack[sp++] = nLeft[ni]; _cStack[sp++] = nRight[ni];
+        }
+      }
+    }
+    return Number.isFinite(bestMinY) ? bestMinY : ent.group.position.y;
+  }
+
+  APP.bvh = {
+    buildGeometryBVH,
+    closestPointOnTriangle,
+    queryPartBVH,
+    buildEntityCollider,
+    getEntityCollider,
+    testMeshContactFast,
+    getEntityWorldCenter,
+    getEntityMinY
+  };
+
+  // ====================================================================
+  // 2B. RIGIDBODY SAMPLE BUILDER + DYNAMIC-VS-STATIC & DYNAMIC-VS-DYNAMIC
+  // ====================================================================
+  const _pHit = { point: new V3(), normal: new V3(), pen: 0 };
+  const _pTmp = new V3(), _pPrevTmp = new V3(), _pRelA = new V3(), _pRelB = new V3();
+  const _pVelA = new V3(), _pVelB = new V3(), _pVelRel = new V3(), _pTan = new V3(), _pAxis = new V3();
+  const _pCenterA = new V3(), _pCenterB = new V3(), _pPrevMat = new THREE.Matrix4();
+  const _pQ = new THREE.Quaternion();
+  const _pBox = new THREE.Box3();
+  const _pInvCur = new THREE.Matrix4();
+
+  function buildRigidSamplePoints(ent) {
+    const meta = ent.meta || (ent.meta = {});
+    if (meta.localCenterPts && meta.localCenterPts.length) {
+      meta.samplePts = meta.localCenterPts;
+      _pBox.setFromObject(ent.group);
+      const sz = new V3(); _pBox.getSize(sz);
+      meta.inertiaR = clamp(Math.max(sz.x, sz.y, sz.z) * 0.40, 0.04, 0.75);
+      return meta.samplePts;
+    }
+
+    const pts = [];
+    ent.group.updateMatrixWorld(true);
+    _pInvCur.copy(ent.group.matrixWorld).invert();
+    const vTmp = new V3();
+    let totalVerts = 0;
+
+    ent.group.traverse((m) => {
+      if (!m.visible || !m.isMesh || !m.geometry?.attributes?.position) return;
+      totalVerts += m.geometry.attributes.position.count;
+    });
+
+    const targetCount = 36;
+    const step = Math.max(1, Math.floor(totalVerts / targetCount));
+    ent.group.traverse((m) => {
+      if (!m.visible || !m.isMesh || !m.geometry?.attributes?.position) return;
+      const pos = m.geometry.attributes.position;
+      for (let i = 0; i < pos.count && pts.length < 40; i += step) {
+        vTmp.fromBufferAttribute(pos, i).applyMatrix4(m.matrixWorld).applyMatrix4(_pInvCur);
+        pts.push(vTmp.clone());
+      }
+    });
+
+    _pBox.setFromObject(ent.group);
+    const sz = new V3();
+    if (!_pBox.isEmpty()) {
+      _pBox.getSize(sz);
+      const mn = _pBox.min, mx = _pBox.max;
+      const corners = [
+        [mn.x, mn.y, mn.z], [mx.x, mn.y, mn.z], [mn.x, mx.y, mn.z], [mx.x, mx.y, mn.z],
+        [mn.x, mn.y, mx.z], [mx.x, mn.y, mx.z], [mn.x, mx.y, mx.z], [mx.x, mx.y, mx.z]
+      ];
+      for (const c of corners) {
+        vTmp.set(c[0], c[1], c[2]).applyMatrix4(_pInvCur);
+        pts.push(vTmp.clone());
+      }
+      meta.inertiaR = clamp(Math.max(sz.x, sz.y, sz.z) * 0.42, 0.04, 0.80);
+    } else {
+      meta.inertiaR = 0.12;
+    }
+    meta.samplePts = pts;
+    return pts;
+  }
+
+  function isCollidableEntity(ent) {
+    if (!ent || !ent.group?.parent || ent.group.visible === false) return false;
+    if (ent._drawingInProgress || ent._drawingLocked || ent._noHandCollision) return false;
+    const cat = ent.category || '';
+    if (cat === 'world_fx' || cat === 'portal' || cat === 'sign' || cat === 'fluid' || cat === 'fluid_pool' || cat === 'cloth') return false;
+    if (ent.meta?.brushStyle === 'smoke') return false;
+    return true;
+  }
+
+  function queryFloorAndPlanes(ptW, radius, outHit) {
     let bestPen = 0;
     const bestPt = new V3(), bestN = new V3();
 
-    // 1. Floor (y = 0)
     if (ptW.y < radius) {
       bestPen = radius - ptW.y;
       bestPt.set(ptW.x, 0, ptW.z);
       bestN.set(0, 1, 0);
     }
 
-    // 2. XR Horizontal Planes
     for (const pl of APP.planes || []) {
       if (pl.orientation === 'horizontal' &&
           ptW.x >= pl.box.min.x && ptW.x <= pl.box.max.x &&
@@ -739,31 +1437,29 @@
       }
     }
 
-    // 3. Static Scene Meshes (BVH exact when available, Box3 fallback)
+    if (bestPen <= 0) return false;
+    outHit.pen = bestPen;
+    outHit.point.copy(bestPt);
+    outHit.normal.copy(bestN);
+    return true;
+  }
+
+  function queryEnvStaticSurface(ptW, radius, staticEnts, outHit, prevPtW = null) {
+    let bestPen = 0;
+    const bestPt = new V3(), bestN = new V3();
+
+    if (queryFloorAndPlanes(ptW, radius, outHit)) {
+      bestPen = outHit.pen;
+      bestPt.copy(outHit.point);
+      bestN.copy(outHit.normal);
+    }
+
     for (let i = 0; i < staticEnts.length; i++) {
-      const st = staticEnts[i];
-      if (APP.bvh?.testMeshContactFast) {
-        if (APP.bvh.testMeshContactFast(ptW, radius, st, _pHit, true)) {
-          if (_pHit.pen > bestPen) {
-            bestPen = _pHit.pen;
-            bestPt.copy(_pHit.point);
-            bestN.copy(_pHit.normal);
-          }
-        }
-      } else {
-        _pOtherBox.setFromObject(st.group);
-        if (_pOtherBox.isEmpty()) continue;
-        _pOtherBox.clampPoint(ptW, _pTmp);
-        const distSq = ptW.distanceToSquared(_pTmp);
-        if (distSq < radius * radius) {
-          const dist = Math.sqrt(distSq);
-          const pen = radius - dist;
-          if (pen > bestPen) {
-            bestPen = pen;
-            bestPt.copy(_pTmp);
-            if (dist > 1e-5) bestN.subVectors(ptW, _pTmp).divideScalar(dist);
-            else bestN.set(0, 1, 0);
-          }
+      if (testMeshContactFast(ptW, radius, staticEnts[i], outHit, true, prevPtW)) {
+        if (outHit.pen > bestPen) {
+          bestPen = outHit.pen;
+          bestPt.copy(outHit.point);
+          bestN.copy(outHit.normal);
         }
       }
     }
@@ -775,24 +1471,206 @@
     return true;
   }
 
-  function buildDynamicSamplePoints(ent) {
-    const pts = [];
-    let geo = null;
-    ent.group.traverse((m) => { if (!geo && m.isMesh && m.geometry?.attributes?.position) geo = m.geometry; });
-    if (!geo) return pts;
-    const pos = geo.attributes.position;
-    const stride = Math.max(1, Math.floor(pos.count / 48));
-    for (let i = 0; i < pos.count && pts.length < 48; i += stride) {
-      pts.push(new V3(pos.getX(i), pos.getY(i), pos.getZ(i)));
+  function applyStaticContactImpulse(ent, maxPen, avgNormal, avgContact, bounce, mu) {
+    const slop = 0.0004;
+    const corr = Math.max(0, maxPen - slop);
+    if (corr > 0) {
+      ent.group.position.addScaledVector(avgNormal, corr);
+      ent.group.updateMatrixWorld(true);
     }
-    _pBox.setFromObject(ent.group);
-    const sz = new V3(); _pBox.getSize(sz);
-    ent.meta.inertiaR = clamp(Math.max(sz.x, sz.y, sz.z) * 0.42, 0.04, 0.8);
-    ent.meta.samplePts = pts;
-    return pts;
+
+    if (!ent.physics) return;
+    if (!ent.physics.vel) ent.physics.vel = new V3();
+    if (!ent.physics.angVel) ent.physics.angVel = new V3();
+
+    getEntityWorldCenter(ent, _pCenterA);
+    const R = ent.meta?.inertiaR || 0.14;
+    const mass = getEntityCollider(ent).mass;
+    const invMass = 1.0 / mass;
+    const invI = 1.0 / (0.55 * mass * R * R);
+
+    _pRelA.subVectors(avgContact, _pCenterA);
+    const rotV = new V3().crossVectors(ent.physics.angVel, _pRelA);
+    _pVelA.copy(ent.physics.vel).add(rotV);
+
+    const vN = _pVelA.dot(avgNormal);
+    if (vN < 0) {
+      const rxn = new V3().crossVectors(_pRelA, avgNormal);
+      const denom = invMass + invI * rxn.lengthSq();
+      const effBounce = Math.abs(vN) > 0.35 ? bounce : 0.0;
+      const jN = -(1 + effBounce) * vN / Math.max(1e-6, denom);
+
+      const impN = avgNormal.clone().multiplyScalar(jN);
+      ent.physics.vel.addScaledVector(impN, invMass);
+      ent.physics.angVel.addScaledVector(new V3().crossVectors(_pRelA, impN), invI);
+
+      _pTan.copy(_pVelA).addScaledVector(avgNormal, -vN);
+      const tanLen = _pTan.length();
+      if (tanLen > 0.008) {
+        const tDir = _pTan.divideScalar(tanLen);
+        const rxt = new V3().crossVectors(_pRelA, tDir);
+        const denomT = invMass + invI * rxt.lengthSq();
+        const jt = clamp(-tanLen / Math.max(1e-6, denomT), -Math.max(0.02 * mass, mu * jN), Math.max(0.02 * mass, mu * jN));
+        const impT = tDir.multiplyScalar(jt);
+        ent.physics.vel.addScaledVector(impT, invMass);
+        ent.physics.angVel.addScaledVector(new V3().crossVectors(_pRelA, impT), invI);
+      }
+      if (ent.physics.angVel.length() > 12) ent.physics.angVel.setLength(12);
+    }
+
+    if (ent.physics.vel.lengthSq() < 0.0025 && ent.physics.angVel.lengthSq() < 0.015) {
+      ent.physics.vel.multiplyScalar(0.75);
+      ent.physics.angVel.multiplyScalar(0.75);
+    }
+    ent.physics.grounded = avgNormal.y > 0.5;
   }
 
-  function stepVerletRope(ent, rope, staticEnts, dt) {
+  function resolveDynamicPair(entA, entB) {
+    const colA = getEntityCollider(entA), colB = getEntityCollider(entB);
+    if (!colA.parts.length || !colB.parts.length) return;
+
+    getEntityWorldCenter(entA, _pCenterA);
+    getEntityWorldCenter(entB, _pCenterB);
+    const broadReach = colA.broadR + colB.broadR + 0.08;
+    if (_pCenterA.distanceToSquared(_pCenterB) > broadReach * broadReach) return;
+
+    const freeA = !entA.isHeld && !entA.heldBy && !entA.heldByBot && !entA.meta?.isStatic && !!entA.physics?.enabled;
+    const freeB = !entB.isHeld && !entB.heldBy && !entB.heldByBot && !entB.meta?.isStatic && !!entB.physics?.enabled;
+    if (!freeA && !freeB) return;
+
+    const ptsA = entA.meta?.samplePts || buildRigidSamplePoints(entA);
+    const ptsB = entB.meta?.samplePts || buildRigidSamplePoints(entB);
+    const radA = Math.max(0.004, entA.meta?.brushRadius || 0.007);
+    const radB = Math.max(0.004, entB.meta?.brushRadius || 0.007);
+
+    let hitCount = 0;
+    let maxPen = 0;
+    const avgN = new V3(); // Normal pointing FROM B TO A
+    const avgPt = new V3();
+
+    const prevMatA = entA.meta?._prevWorldMat;
+    for (let i = 0; i < ptsA.length; i++) {
+      _pTmp.copy(ptsA[i]).applyMatrix4(entA.group.matrixWorld);
+      if (prevMatA) _pPrevTmp.copy(ptsA[i]).applyMatrix4(prevMatA);
+      if (testMeshContactFast(_pTmp, radA, entB, _pHit, true, prevMatA ? _pPrevTmp : null)) {
+        hitCount++;
+        avgN.addScaledVector(_pHit.normal, _pHit.pen);
+        avgPt.addScaledVector(_pHit.point, _pHit.pen);
+        if (_pHit.pen > maxPen) maxPen = _pHit.pen;
+      }
+    }
+
+    const prevMatB = entB.meta?._prevWorldMat;
+    for (let i = 0; i < ptsB.length; i++) {
+      _pTmp.copy(ptsB[i]).applyMatrix4(entB.group.matrixWorld);
+      if (prevMatB) _pPrevTmp.copy(ptsB[i]).applyMatrix4(prevMatB);
+      if (testMeshContactFast(_pTmp, radB, entA, _pHit, true, prevMatB ? _pPrevTmp : null)) {
+        hitCount++;
+        // testMeshContactFast on entA gives normal from A -> B; negate to get B -> A
+        avgN.addScaledVector(_pHit.normal, -_pHit.pen);
+        avgPt.addScaledVector(_pHit.point, _pHit.pen);
+        if (_pHit.pen > maxPen) maxPen = _pHit.pen;
+      }
+    }
+
+    if (hitCount === 0 || avgN.lengthSq() < 1e-8) return;
+    const weightSum = avgN.length();
+    avgN.divideScalar(weightSum);
+    avgPt.divideScalar(Math.max(1e-6, weightSum));
+
+    const massA = colA.mass, massB = colB.mass;
+    const invMassA = freeA ? (1.0 / massA) : 0.0;
+    const invMassB = freeB ? (1.0 / massB) : 0.0;
+    const invMassSum = invMassA + invMassB;
+    if (invMassSum <= 0) return;
+
+    const corr = Math.max(0, maxPen - 0.0004);
+    if (corr > 0) {
+      const wA = invMassA / invMassSum;
+      const wB = invMassB / invMassSum;
+      if (freeA) { entA.group.position.addScaledVector(avgN, corr * wA); entA.group.updateMatrixWorld(true); }
+      if (freeB) { entB.group.position.addScaledVector(avgN, -corr * wB); entB.group.updateMatrixWorld(true); }
+    }
+
+    if (freeA) {
+      if (!entA.physics.vel) entA.physics.vel = new V3();
+      if (!entA.physics.angVel) entA.physics.angVel = new V3();
+    }
+    if (freeB) {
+      if (!entB.physics.vel) entB.physics.vel = new V3();
+      if (!entB.physics.angVel) entB.physics.angVel = new V3();
+    }
+
+    const rA_gyr = entA.meta?.inertiaR || 0.14;
+    const rB_gyr = entB.meta?.inertiaR || 0.14;
+    const invIA = freeA ? (1.0 / (0.55 * massA * rA_gyr * rA_gyr)) : 0.0;
+    const invIB = freeB ? (1.0 / (0.55 * massB * rB_gyr * rB_gyr)) : 0.0;
+
+    _pRelA.subVectors(avgPt, _pCenterA);
+    _pRelB.subVectors(avgPt, _pCenterB);
+
+    if (entA.physics?.vel) {
+      _pVelA.copy(entA.physics.vel);
+      if (entA.physics.angVel) _pVelA.add(new V3().crossVectors(entA.physics.angVel, _pRelA));
+    } else _pVelA.set(0, 0, 0);
+
+    if (entB.physics?.vel) {
+      _pVelB.copy(entB.physics.vel);
+      if (entB.physics.angVel) _pVelB.add(new V3().crossVectors(entB.physics.angVel, _pRelB));
+    } else _pVelB.set(0, 0, 0);
+
+    _pVelRel.subVectors(_pVelA, _pVelB);
+    const vN = _pVelRel.dot(avgN);
+
+    if (vN < 0) {
+      const rxnA = new V3().crossVectors(_pRelA, avgN);
+      const rxnB = new V3().crossVectors(_pRelB, avgN);
+      const denom = invMassSum + invIA * rxnA.lengthSq() + invIB * rxnB.lengthSq();
+      const bounce = Math.min(entA.physics?.bounce ?? 0.3, entB.physics?.bounce ?? 0.3);
+      const e = Math.abs(vN) > 0.35 ? bounce : 0.0;
+      const jN = -(1.0 + e) * vN / Math.max(1e-6, denom);
+
+      const impN = avgN.clone().multiplyScalar(jN);
+      if (freeA) {
+        entA.physics.vel.addScaledVector(impN, invMassA);
+        entA.physics.angVel.addScaledVector(new V3().crossVectors(_pRelA, impN), invIA);
+      }
+      if (freeB) {
+        entB.physics.vel.addScaledVector(impN, -invMassB);
+        entB.physics.angVel.addScaledVector(new V3().crossVectors(_pRelB, impN), -invIB);
+      }
+
+      // Tangential friction impulse
+      _pTan.copy(_pVelRel).addScaledVector(avgN, -vN);
+      const tanLen = _pTan.length();
+      if (tanLen > 0.008) {
+        const tDir = _pTan.divideScalar(tanLen);
+        const rxtA = new V3().crossVectors(_pRelA, tDir);
+        const rxtB = new V3().crossVectors(_pRelB, tDir);
+        const denomT = invMassSum + invIA * rxtA.lengthSq() + invIB * rxtB.lengthSq();
+        const mu = 0.62;
+        const maxJt = Math.max(0.02 * (massA + massB), mu * jN);
+        const jt = clamp(-tanLen / Math.max(1e-6, denomT), -maxJt, maxJt);
+        const impT = tDir.multiplyScalar(jt);
+        if (freeA) {
+          entA.physics.vel.addScaledVector(impT, invMassA);
+          entA.physics.angVel.addScaledVector(new V3().crossVectors(_pRelA, impT), invIA);
+        }
+        if (freeB) {
+          entB.physics.vel.addScaledVector(impT, -invMassB);
+          entB.physics.angVel.addScaledVector(new V3().crossVectors(_pRelB, impT), -invIB);
+        }
+      }
+
+      if (freeA && entA.physics.angVel.length() > 12) entA.physics.angVel.setLength(12);
+      if (freeB && entB.physics.angVel.length() > 12) entB.physics.angVel.setLength(12);
+    }
+
+    if (avgN.y > 0.45 && freeA && entA.physics.vel.y < 0.05) entA.physics.grounded = true;
+    if (avgN.y < -0.45 && freeB && entB.physics.vel.y < 0.05) entB.physics.grounded = true;
+  }
+
+  function stepVerletRope(ent, rope, allColliders, dt) {
     const nodes = rope.nodes;
     const n = nodes.length;
     if (n < 2) return;
@@ -800,7 +1678,6 @@
     const damp = 0.985;
     const gravStep = -9.81 * dt * dt;
 
-    // If held by hand, pin the closest node to hand
     let pinnedIdx = -1;
     const pinW = new V3();
     if (ent.isHeld && ent.heldBy?.pos) {
@@ -812,26 +1689,21 @@
       }
     }
 
-    // 1. Integrate Verlet positions (only while active or held)
     let maxMoveSq = 0;
     for (let i = 0; i < n; i++) {
       const nd = nodes[i];
       if (i === pinnedIdx) {
-        nd.pos.copy(pinW);
-        nd.prev.copy(pinW);
+        nd.pos.copy(pinW); nd.prev.copy(pinW);
         continue;
       }
       const vx = (nd.pos.x - nd.prev.x) * damp;
       const vy = (nd.pos.y - nd.prev.y) * damp;
       const vz = (nd.pos.z - nd.prev.z) * damp;
       nd.prev.copy(nd.pos);
-      nd.pos.x += vx;
-      nd.pos.y += vy + gravStep;
-      nd.pos.z += vz;
+      nd.pos.x += vx; nd.pos.y += vy + gravStep; nd.pos.z += vz;
       maxMoveSq = Math.max(maxMoveSq, vx * vx + vy * vy + vz * vz);
     }
 
-    // 2. Distance constraints + static mesh collision
     const segLens = rope.segLens;
     const rad = rope.radius;
     for (let iter = 0; iter < 5; iter++) {
@@ -850,26 +1722,48 @@
         }
       }
 
-      // Collide nodes on final two constraint iterations
       if (iter >= 3) {
         for (let i = 0; i < n; i++) {
           if (i === pinnedIdx) continue;
           const nd = nodes[i];
-          if (queryStaticSurface(nd.pos, rad, staticEnts, _pHit)) {
-            nd.pos.addScaledVector(_pHit.normal, _pHit.pen);
-            // Ground/surface friction damping on tangential slide
+          let hit = queryFloorAndPlanes(nd.pos, rad, _pHit);
+          let hitEnt = null;
+          let bestPen = hit ? _pHit.pen : 0;
+          const bestN = hit ? _pHit.normal.clone() : new V3();
+
+          for (let ci = 0; ci < allColliders.length; ci++) {
+            const cEnt = allColliders[ci];
+            if (cEnt === ent) continue;
+            if (testMeshContactFast(nd.pos, rad, cEnt, _pHit, true, nd.prev)) {
+              if (_pHit.pen > bestPen) {
+                bestPen = _pHit.pen;
+                bestN.copy(_pHit.normal);
+                hitEnt = cEnt;
+                hit = true;
+              }
+            }
+          }
+
+          if (hit && bestPen > 0) {
+            const isDynHit = hitEnt && !hitEnt.meta?.isStatic && !hitEnt.isHeld && !hitEnt.heldBy && !!hitEnt.physics?.enabled;
+            if (isDynHit && hitEnt.physics?.vel) {
+              nd.pos.addScaledVector(bestN, bestPen * 0.72);
+              hitEnt.group.position.addScaledVector(bestN, -bestPen * 0.28);
+              hitEnt.physics.vel.addScaledVector(bestN, -0.18);
+            } else {
+              nd.pos.addScaledVector(bestN, bestPen);
+            }
             const vx = nd.pos.x - nd.prev.x, vy = nd.pos.y - nd.prev.y, vz = nd.pos.z - nd.prev.z;
-            const vn = vx * _pHit.normal.x + vy * _pHit.normal.y + vz * _pHit.normal.z;
-            const tx = (vx - vn * _pHit.normal.x) * 0.22;
-            const ty = (vy - vn * _pHit.normal.y) * 0.22;
-            const tz = (vz - vn * _pHit.normal.z) * 0.22;
+            const vn = vx * bestN.x + vy * bestN.y + vz * bestN.z;
+            const tx = (vx - vn * bestN.x) * 0.22;
+            const ty = (vy - vn * bestN.y) * 0.22;
+            const tz = (vz - vn * bestN.z) * 0.22;
             nd.prev.set(nd.pos.x - tx, nd.pos.y - ty, nd.pos.z - tz);
           }
         }
       }
     }
 
-    // 3. Rebuild visual geometry when nodes move appreciably
     if (maxMoveSq > 1e-7 || pinnedIdx >= 0 || !rope.meshBuiltOnce) {
       rope.meshBuiltOnce = true;
       const center = new V3();
@@ -882,11 +1776,11 @@
       const curve = new THREE.CatmullRomCurve3(localPts);
       const segs = Math.min(180, n * 5);
       const newGeo = new THREE.TubeGeometry(curve, segs, rad, 10, false);
+      const repLen = Math.max(0.2, curve.getLength() / Math.max(0.06, rad * 9.0));
+      scaleGeometryUVs(newGeo, repLen, 2.0);
       rope.mesh.geometry.dispose();
       rope.mesh.geometry = newGeo;
 
-      const repLen = Math.max(0.2, curve.getLength() / Math.max(0.06, rad * 9.0));
-      for (const t of ent.meta.uvTextures || []) { t.repeat.set(repLen, 2.0); }
       if (ent.group.userData) {
         delete ent.group.userData._handCol;
         delete ent.group.userData._boundsCache;
@@ -894,36 +1788,73 @@
     }
   }
 
-  function stepDynamicStrokesPhysics(dt) {
+  function stepRigidBodyPhysics(dt) {
+    if (APP.chronos?.frozen) return;
     const safeDt = clamp(dt || 0.016, 0.004, 0.035);
-    let anyDynamic = false;
-    for (const ent of vrDraw.strokes) {
-      if (ent && ent.group?.parent && !ent._drawingInProgress && !ent.meta?.isStatic && (ent.physics?.gravity || ent.meta?.verletRope)) {
-        anyDynamic = true;
-        break;
-      }
-    }
-    if (!anyDynamic) return;
+    const entities = APP.entities || [];
+    if (!entities.length) return;
 
-    for (const ent of vrDraw.strokes) {
-      if (!ent || !ent.group?.parent || ent._drawingInProgress || ent._drawingLocked || ent.meta?.isStatic) continue;
-      // Build collision partners per body so a dynamic mesh never collides with itself.
-      const staticEnts = getStaticColliders(ent);
+    const staticEnts = [];
+    const dynamicEnts = [];
+    const allSolidEnts = [];
+    const ropeEnts = [];
 
-      // Verlet rope simulation
+    for (let i = 0; i < entities.length; i++) {
+      const ent = entities[i];
+      if (!isCollidableEntity(ent)) continue;
+
       if (ent.meta?.verletRope) {
-        stepVerletRope(ent, ent.meta.verletRope, staticEnts, safeDt);
+        ropeEnts.push(ent);
         continue;
       }
 
-      if (ent.isHeld || ent.heldByBot || !ent.physics?.enabled || !ent.physics?.gravity) continue;
+      // Enforce static meshes: grabbable only, NEVER gravity or drift when not held
+      if (ent.meta?.isStatic) {
+        ent.grabbable = true;
+        ent.holdable = true;
+        ent.hasGravity = false;
+        if (!ent.isHeld && !ent.isGrabbed && !ent.heldBy) {
+          if (ent.physics) {
+            ent.physics.enabled = false;
+            ent.physics.gravity = false;
+            if (ent.physics.vel) ent.physics.vel.set(0, 0, 0);
+            if (ent.physics.angVel) ent.physics.angVel.set(0, 0, 0);
+          }
+          staticEnts.push(ent);
+        }
+        allSolidEnts.push(ent);
+        continue;
+      }
 
-      // The main entity physics step integrates linear velocity/gravity;
-      // this pass adds angular motion and resolves mesh contacts.
+      allSolidEnts.push(ent);
+
+      if (ent.physics?.enabled && ent.physics?.gravity) {
+        dynamicEnts.push(ent);
+      } else if (!ent.isHeld && !ent.heldBy) {
+        staticEnts.push(ent);
+      }
+    }
+
+    // 1. Step Verlet ropes against both static and dynamic entities
+    for (let i = 0; i < ropeEnts.length; i++) {
+      const rEnt = ropeEnts[i];
+      stepVerletRope(rEnt, rEnt.meta.verletRope, allSolidEnts, safeDt);
+    }
+
+    if (!dynamicEnts.length) return;
+
+    // 2. Integrate angular motion + collide each dynamic rigidbody against Floor, Planes & Static Meshes
+    for (let i = 0; i < dynamicEnts.length; i++) {
+      const ent = dynamicEnts[i];
+      const free = !ent.isHeld && !ent.heldBy && !ent.heldByBot;
+      if (!free) {
+        ent.group.updateMatrixWorld(true);
+        continue;
+      }
+
       if (!ent.physics.vel) ent.physics.vel = new V3();
-
-      // Angular velocity integration
       if (!ent.physics.angVel) ent.physics.angVel = new V3();
+
       const angSpd = ent.physics.angVel.length();
       if (angSpd > 0.002) {
         _pAxis.copy(ent.physics.angVel).divideScalar(angSpd);
@@ -933,69 +1864,82 @@
       }
       ent.group.updateMatrixWorld(true);
 
-      const samplePts = ent.meta.samplePts || buildDynamicSamplePoints(ent);
-      const rad = Math.max(0.004, ent.meta.brushRadius || 0.012);
-      const R = ent.meta.inertiaR || 0.14;
-      const bounce = ent.physics.bounce ?? 0.34;
+      const samplePts = ent.meta?.samplePts || buildRigidSamplePoints(ent);
+      const rad = Math.max(0.004, ent.meta?.brushRadius || 0.007);
+      const bounce = ent.physics.bounce ?? 0.32;
       const mu = 0.62;
+      const prevMat = ent.meta?._prevWorldMat;
 
       let hitCount = 0;
       const avgNormal = new V3();
       const avgContact = new V3();
       let maxPen = 0;
 
-      for (let i = 0; i < samplePts.length; i++) {
-        _pTmp.copy(samplePts[i]).applyMatrix4(ent.group.matrixWorld);
-        if (queryStaticSurface(_pTmp, rad, staticEnts, _pHit)) {
+      for (let si = 0; si < samplePts.length; si++) {
+        _pTmp.copy(samplePts[si]).applyMatrix4(ent.group.matrixWorld);
+        if (prevMat) _pPrevTmp.copy(samplePts[si]).applyMatrix4(prevMat);
+        if (queryEnvStaticSurface(_pTmp, rad, staticEnts, _pHit, prevMat ? _pPrevTmp : null)) {
           hitCount++;
           avgNormal.addScaledVector(_pHit.normal, _pHit.pen);
-          avgContact.add(_pHit.point);
-          if (_pHit.pen > maxPen) {
-            maxPen = _pHit.pen;
-          }
+          avgContact.addScaledVector(_pHit.point, _pHit.pen);
+          if (_pHit.pen > maxPen) maxPen = _pHit.pen;
         }
       }
 
       if (hitCount > 0 && avgNormal.lengthSq() > 1e-8) {
-        avgNormal.normalize();
-        avgContact.divideScalar(hitCount);
-        ent.group.position.addScaledVector(avgNormal, maxPen);
-        ent.group.updateMatrixWorld(true);
-
-        _pRel.subVectors(avgContact, ent.group.position);
-        const rotV = new V3().crossVectors(ent.physics.angVel, _pRel);
-        _pVelAt.copy(ent.physics.vel).add(rotV);
-
-        const vN = _pVelAt.dot(avgNormal);
-        if (vN < 0) {
-          const effBounce = Math.abs(vN) > 0.35 ? bounce : 0.0;
-          const jN = -(1 + effBounce) * vN;
-          ent.physics.vel.addScaledVector(avgNormal, jN);
-
-          // Torque from off-center contact
-          const torque = new V3().crossVectors(_pRel, avgNormal).multiplyScalar(jN / (0.65 * R * R));
-          ent.physics.angVel.addScaledVector(torque, 0.45);
-
-          // Tangent friction
-          _pTan.copy(_pVelAt).addScaledVector(avgNormal, -vN);
-          const tanLen = _pTan.length();
-          if (tanLen > 0.01) {
-            const maxF = Math.min(tanLen * 0.7, Math.max(0.08, jN * mu));
-            _pTan.multiplyScalar(-maxF / tanLen);
-            ent.physics.vel.add(_pTan);
-            const fTorque = new V3().crossVectors(_pRel, _pTan).multiplyScalar(0.55 / (0.65 * R * R));
-            ent.physics.angVel.add(fTorque);
-          }
-          if (ent.physics.angVel.length() > 12) ent.physics.angVel.setLength(12);
-        }
-
-        // Sleep damping when resting
-        if (ent.physics.vel.lengthSq() < 0.002 && ent.physics.angVel.lengthSq() < 0.01) {
-          ent.physics.vel.multiplyScalar(0.75);
-          ent.physics.angVel.multiplyScalar(0.75);
-        }
-        ent.physics.grounded = avgNormal.y > 0.5;
+        const wSum = avgNormal.length();
+        avgNormal.divideScalar(wSum);
+        avgContact.divideScalar(Math.max(1e-6, wSum));
+        applyStaticContactImpulse(ent, maxPen, avgNormal, avgContact, bounce, mu);
       }
+    }
+
+    // 3. Dynamic-vs-Dynamic rigidbody pair resolution (2 solver passes for stable stacking/pushing)
+    for (let iter = 0; iter < 2; iter++) {
+      for (let i = 0; i < dynamicEnts.length; i++) {
+        const entA = dynamicEnts[i];
+        for (let j = i + 1; j < dynamicEnts.length; j++) {
+          resolveDynamicPair(entA, dynamicEnts[j]);
+        }
+      }
+
+      // Re-clamp against floor/static after pair separation on final pass
+      if (iter === 1) {
+        for (let i = 0; i < dynamicEnts.length; i++) {
+          const ent = dynamicEnts[i];
+          if (ent.isHeld || ent.heldBy || ent.heldByBot) continue;
+          const samplePts = ent.meta?.samplePts;
+          if (!samplePts) continue;
+          const rad = Math.max(0.004, ent.meta?.brushRadius || 0.007);
+          let maxPen = 0;
+          const avgN = new V3(), avgC = new V3();
+          let hits = 0;
+          for (let si = 0; si < samplePts.length; si++) {
+            _pTmp.copy(samplePts[si]).applyMatrix4(ent.group.matrixWorld);
+            if (queryEnvStaticSurface(_pTmp, rad, staticEnts, _pHit, null)) {
+              hits++;
+              avgN.addScaledVector(_pHit.normal, _pHit.pen);
+              avgC.addScaledVector(_pHit.point, _pHit.pen);
+              if (_pHit.pen > maxPen) maxPen = _pHit.pen;
+            }
+          }
+          if (hits > 0 && avgN.lengthSq() > 1e-8) {
+            const wSum = avgN.length();
+            avgN.divideScalar(wSum);
+            avgC.divideScalar(Math.max(1e-6, wSum));
+            applyStaticContactImpulse(ent, maxPen, avgN, avgC, 0.0, 0.65);
+          }
+        }
+      }
+    }
+
+    // 4. Snapshot current world matrices for continuous swept tunneling prevention next frame
+    for (let i = 0; i < dynamicEnts.length; i++) {
+      const ent = dynamicEnts[i];
+      ent.group.updateMatrixWorld(true);
+      const m = ent.meta || (ent.meta = {});
+      if (!m._prevWorldMat) m._prevWorldMat = new THREE.Matrix4();
+      m._prevWorldMat.copy(ent.group.matrixWorld);
     }
   }
 
@@ -1024,7 +1968,7 @@
   }
 
   // ====================================================================
-  // 3. NATIVE 3D VR DRAWING TOOL (Multi-Brush, Zero Hand Hit While Drawing)
+  // 3. NATIVE 3D VR DRAWING TOOL (Multi-Brush, Zero Freeze, Zero Hand Hit While Drawing)
   // ====================================================================
   const vrDraw = {
     enabled: false,
@@ -1094,7 +2038,6 @@
       ent.category = 'drawing';
       ent.grabbable = false;
       ent.holdable = false;
-      // Strict hand-collision suppression while still drawing
       ent._drawingInProgress = true;
       ent._drawingLocked = true;
       ent._noHandCollision = true;
@@ -1102,8 +2045,7 @@
       ent.meta = Object.assign(ent.meta || {}, {
         brushStyle: style,
         brushRadius: radius,
-        uvTextures: vis.uvTextures,
-        pointLight: vis.pointLight,
+        pooledLight: vis.pooledLight,
         isStatic: false
       });
 
@@ -1129,8 +2071,7 @@
         mesh: vis.mesh,
         secondaryMesh: vis.secondaryMesh,
         mat: vis.mat,
-        pointLight: vis.pointLight,
-        uvTextures: vis.uvTextures,
+        pooledLight: vis.pooledLight,
         ent,
         radius,
         points: [pt.clone()],
@@ -1181,26 +2122,30 @@
 
       if (st.points.length >= 2) {
         const curve = new THREE.CatmullRomCurve3(st.points);
-        const segs = Math.min(200, st.points.length * 4);
-        const newGeo = new THREE.TubeGeometry(curve, segs, st.radius, 12, false);
-        st.mesh.geometry.dispose();
-        st.mesh.geometry = newGeo;
+        const segs = Math.min(180, st.points.length * 4);
+        const newGeo = new THREE.TubeGeometry(curve, segs, st.radius, 11, false);
 
-        if (st.secondaryMesh) {
-          const haloRad = st.style === 'light' ? st.radius * 2.15 : st.radius * 1.04;
-          const haloGeo = new THREE.TubeGeometry(curve, segs, haloRad, 10, false);
-          st.secondaryMesh.geometry.dispose();
-          st.secondaryMesh.geometry = haloGeo;
-        }
-        if (st.pointLight) st.pointLight.position.copy(st.points[Math.floor(st.points.length * 0.5)]);
-
-        // Scale UV repeat evenly along both stroke length and circumference so rust/rope never look stretched
         const len = curve.getLength();
         const circ = Math.max(0.03, 2 * Math.PI * st.radius);
         const scaleUnit = st.style === 'rope' ? Math.max(0.05, st.radius * 8.5) : 0.16;
         const repU = Math.max(0.06, len / scaleUnit);
         const repV = clamp(circ / scaleUnit, 0.35, 3.0);
-        for (const t of st.uvTextures || []) { t.repeat.set(repU, repV); }
+        scaleGeometryUVs(newGeo, repU, repV);
+
+        st.mesh.geometry.dispose();
+        st.mesh.geometry = newGeo;
+        st.mesh.visible = true;
+
+        if (st.secondaryMesh) {
+          const haloRad = st.style === 'light' ? st.radius * 2.15 : st.radius * 1.04;
+          const haloGeo = new THREE.TubeGeometry(curve, segs, haloRad, 9, false);
+          st.secondaryMesh.geometry.dispose();
+          st.secondaryMesh.geometry = haloGeo;
+          st.secondaryMesh.visible = true;
+        }
+        if (st.pooledLight) {
+          st.pooledLight.position.copy(st.points[Math.floor(st.points.length * 0.5)]);
+        }
 
         if (st.ent?.group?.userData) delete st.ent.group.userData._handCol;
       }
@@ -1219,6 +2164,7 @@
 
       if (st) {
         if (st.points.length < 2) {
+          if (st.pooledLight) releasePooledLight(st.pooledLight);
           if (APP.removeEntity && st.ent?.id) APP.removeEntity(st.ent, false);
           else {
             st.mesh.geometry?.dispose();
@@ -1238,10 +2184,23 @@
             box.getCenter(center);
             st.mesh.geometry.translate(-center.x, -center.y, -center.z);
             if (st.secondaryMesh) st.secondaryMesh.geometry.translate(-center.x, -center.y, -center.z);
-            if (st.pointLight) st.pointLight.position.sub(center);
             st.group.position.copy(center);
             st.group.updateMatrixWorld(true);
             st.ent.meta.worldPoints = st.points.map((p) => p.clone());
+
+            // Precompute dense centerline sample points in local space for accurate dynamic/static collision
+            const curve = new THREE.CatmullRomCurve3(st.points);
+            const curveLen = Math.max(0.02, curve.getLength());
+            const sampleCount = clamp(Math.round(curveLen / Math.max(0.014, st.radius * 1.4)) + 2, 6, 56);
+            const localCenterPts = [];
+            for (let si = 0; si < sampleCount; si++) {
+              localCenterPts.push(curve.getPoint(si / (sampleCount - 1)).sub(center));
+            }
+            st.ent.meta.localCenterPts = localCenterPts;
+            st.ent.meta.strokeLength = curveLen;
+            if (st.pooledLight) {
+              st.pooledLight.position.copy(center);
+            }
           } else {
             const sm = st.ent.meta.smokeData;
             if (sm && sm.count > 0) {
@@ -1275,7 +2234,6 @@
         }
       }
 
-      // Only unlock collision & activate real physics AFTER the user releases drawing input
       if (!keepSession && sessionId) {
         const makeDynamic = !!APP.drawingGravity;
         for (const ent of this.sessionEntities.get(sessionId) || []) {
@@ -1292,19 +2250,12 @@
             continue;
           }
 
-          // Every finished solid stroke can be grabbed. Static strokes are kinematic
-          // (no gravity); dynamic strokes receive a rigid-body state.
           ent.grabbable = true;
           ent.holdable = true;
           ent.meta.isStatic = !makeDynamic;
-          if (ent.physics) {
-            ent.physics.vel = ent.physics.vel?.isVector3 ? ent.physics.vel : new V3();
-            ent.physics.angVel = ent.physics.angVel?.isVector3 ? ent.physics.angVel : new V3();
-          }
 
           if (makeDynamic) {
             if (style === 'rope' && ent.meta.worldPoints?.length >= 2) {
-              // Convert drawn rope curve into a live Verlet physics chain
               const curve = new THREE.CatmullRomCurve3(ent.meta.worldPoints);
               const totalLen = Math.max(0.08, curve.getLength());
               const nodeCount = clamp(Math.round(totalLen / 0.045) + 1, 6, 26);
@@ -1319,20 +2270,32 @@
               let meshRef = null;
               ent.group.traverse((c) => { if (!meshRef && c.isMesh) meshRef = c; });
               ent.meta.verletRope = { nodes, segLens, radius: ent.meta.brushRadius || 0.011, mesh: meshRef, meshBuiltOnce: true };
-              ent.physics.enabled = false; // Handled directly by Verlet solver
+              ent.hasGravity = false;
+              ent.physics.enabled = false;
               ent.physics.gravity = false;
             } else {
+              const r = ent.meta.brushRadius || 0.011;
+              const L = ent.meta.strokeLength || 0.25;
+              const density = style === 'metal' ? 7800 : (style === 'glass' ? 2500 : 1200);
+              const vol = Math.PI * r * r * L;
               ent.hasGravity = true;
               ent.physics.enabled = true;
               ent.physics.gravity = true;
-              ent.physics.bounce = style === 'glass' ? 0.44 : (style === 'metal' ? 0.32 : 0.25);
+              ent.physics.mass = clamp(0.24 + vol * density, 0.24, 9.0);
+              ent.physics.bounce = style === 'glass' ? 0.42 : (style === 'metal' ? 0.28 : 0.24);
               ent.physics.friction = 0.88;
-              buildDynamicSamplePoints(ent);
+              ent.physics.vel = ent.physics.vel || new V3();
+              ent.physics.angVel = ent.physics.angVel || new V3();
+              buildRigidSamplePoints(ent);
             }
           } else {
             ent.hasGravity = false;
-            ent.physics.enabled = false;
-            ent.physics.gravity = false;
+            if (ent.physics) {
+              ent.physics.enabled = false;
+              ent.physics.gravity = false;
+              ent.physics.vel?.set(0, 0, 0);
+              ent.physics.angVel?.set(0, 0, 0);
+            }
           }
         }
         this.sessionEntities.delete(sessionId);
@@ -1344,6 +2307,7 @@
     undo() {
       const last = this.strokes.pop();
       if (last) {
+        if (last.meta?.pooledLight) releasePooledLight(last.meta.pooledLight);
         if (APP.removeEntity && last.id) APP.removeEntity(last, false);
         else if (last.group?.parent) last.group.parent.remove(last.group);
         APP.ui?.toast?.('تم التراجع عن آخر خط.', 1600);
@@ -1354,6 +2318,7 @@
       for (const hk of Array.from(this.activeByHand.keys())) this.finishStroke(hk, false);
       while (this.strokes.length) {
         const st = this.strokes.pop();
+        if (st.meta?.pooledLight) releasePooledLight(st.meta.pooledLight);
         if (APP.removeEntity && st.id) APP.removeEntity(st, false);
         else if (st.group?.parent) st.group.parent.remove(st.group);
       }
@@ -1390,7 +2355,14 @@
       APP._drawingHands.clear();
 
       animateSmokeRibbons(elapsed || performance.now() * 0.001);
-      stepDynamicStrokesPhysics(dt || 0.016);
+      stepRigidBodyPhysics(dt || 0.016);
+
+      // Keep pooled lights synced with moved/grabbed light strokes
+      for (const ent of this.strokes) {
+        if (ent?.meta?.pooledLight && ent.group?.parent) {
+          ent.meta.pooledLight.position.copy(ent.group.position);
+        }
+      }
 
       if (!this.enabled) return;
       const objectIsHeld = this.hasAnyHeldObject();
@@ -1413,6 +2385,16 @@
       }
     }
   };
+
+  // Pre-warm procedural brush textures & pooled lights asynchronously so first pinch has zero freeze
+  ensureLightPool();
+  setTimeout(() => {
+    try {
+      getDrawingRustTextures();
+      getDrawingRopeTextures();
+      getSmokePuffTexture();
+    } catch (_) {}
+  }, 150);
 
   // ====================================================================
   // 4. UNIFIED MINI-TOOLBAR REGISTRY & HELPER ACTIONS (ARABIC)
@@ -1912,7 +2894,6 @@
         paintHoloFrame(b, `${vrDraw.getStyleMeta().short} · ${vrDraw.getSizeLabel()}`);
         paintHoloBtn(b, 'md_close', 24, 21, 86, 40, 'إغلاق', { fontSize: 17, warn: true, action: () => setMiniOpen('draw', false) });
 
-        // Row 1: 6 Color Swatches
         const swW = 86, swGap = 16, sx0 = 42;
         DRAW_COLORS.forEach((hex, idx) => {
           const sx = sx0 + idx * (swW + swGap);
@@ -1921,7 +2902,6 @@
           b.addZone('md_col_' + idx, sx, 80, swW, 44, () => vrDraw.setColor(idx));
         });
 
-        // Row 2: 5 Brush Styles (Metal, Rope, Light, Glass, Dense Smoke)
         const px = 22, stGap = 8;
         const stW = (680 - px * 2 - stGap * (BRUSH_STYLES.length - 1)) / BRUSH_STYLES.length;
         BRUSH_STYLES.forEach((stMeta, idx) => {
@@ -1932,7 +2912,6 @@
           });
         });
 
-        // Row 3: Air Draw Toggle & Draw Gravity Toggle
         const g = 12, bw2 = (680 - px * 2 - g) / 2;
         paintHoloBtn(b, 'md_tog', px + bw2 + g, 204, bw2, 68, '✏️ الرسم بالهواء: ' + (vrDraw.enabled ? 'مُفعّل' : 'متوقف'), {
           active: vrDraw.enabled, fontSize: 20, action: () => vrDraw.toggle()
@@ -1941,7 +2920,6 @@
           active: !!APP.drawingGravity, fontSize: 20, action: () => APP.setDrawingGravity?.(!APP.drawingGravity)
         });
 
-        // Row 4: Continuous Brush Size Slider
         const bx = 34, by = 304, sliderW = 612, sliderH = 44;
         const ratio = (vrDraw.getRadius() - DRAW_SIZE_MIN) / (DRAW_SIZE_MAX - DRAW_SIZE_MIN);
         b.ctx.fillStyle = '#bae6fd'; b.ctx.font = 'bold 17px system-ui, sans-serif';
@@ -1959,7 +2937,6 @@
           vrDraw.setBrushRadius(DRAW_SIZE_MIN + pxHit * (DRAW_SIZE_MAX - DRAW_SIZE_MIN));
         }, true);
 
-        // Row 5: Pen, Undo, Clear
         const g3 = 10, bw3 = (680 - px * 2 - g3 * 2) / 3;
         paintHoloBtn(b, 'md_pen', px + (bw3 + g3) * 2, 362, bw3, 70, '🖊️ قلم 3D', { fontSize: 19, action: () => vrDraw.spawnPen() });
         paintHoloBtn(b, 'md_undo', px + (bw3 + g3), 362, bw3, 70, '↶ تراجع', { fontSize: 19, action: () => vrDraw.undo() });
@@ -3083,6 +4060,10 @@
     else APP.frameHooks?.delete(vrMenu.update);
     unsubs.forEach((u) => { try { u(); } catch (_) {} });
     vrMenu.dispose();
+    for (const pl of LIGHT_POOL) {
+      if (pl.parent) pl.parent.remove(pl);
+    }
+    LIGHT_POOL.length = 0;
     if (APP.pokeTargets) {
       for (const b of vrMenu.boards) {
         APP.pokeTargets.delete(b.screenMesh);
@@ -3107,5 +4088,3 @@
   });
 })();
 @end
-
-
