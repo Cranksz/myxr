@@ -265,37 +265,90 @@
   // ====================================================================
   // 1. NATIVE 3D VR DRAWING TOOL
   // ====================================================================
-  const DRAW_COLORS = ['#00f0b4', '#38bdf8', '#ef4444', '#f59e0b', '#a855f7', '#f8fafc'];
+  const DRAW_COLORS = ['#b9bdc0', '#00f0b4', '#38bdf8', '#ef4444', '#f59e0b', '#a855f7'];
   const DRAW_SIZE_MIN = 0.0015;
   const DRAW_SIZE_MAX = 0.060;
 
-  // Procedural steel/rust surface: no external texture assets required.
-  let DRAW_RUST_TEXTURE = null;
-  function getDrawingRustTexture() {
-    if (DRAW_RUST_TEXTURE) return DRAW_RUST_TEXTURE;
-    const canvas = document.createElement('canvas');
-    canvas.width = canvas.height = 256;
-    const ctx = canvas.getContext('2d');
-    const img = ctx.createImageData(256, 256);
-    for (let y = 0; y < 256; y++) for (let x = 0; x < 256; x++) {
-      const i = (y * 256 + x) * 4;
-      const n = (Math.sin(x * 0.113 + Math.sin(y * 0.071) * 2.4) + Math.sin(y * 0.137 + x * 0.031) + Math.sin((x + y) * 0.047)) / 3;
-      const grain = ((x * 37 + y * 71 + x * y * 13) % 29) / 29;
-      const spot = Math.max(0, Math.min(1, (n * 0.55 + grain * 0.52 - 0.48) * 3.2));
-      const rust = spot > 0.18;
-      const steel = 105 + Math.round((n + 1) * 17 + grain * 15);
-      img.data[i] = rust ? 94 + Math.round(86 * spot) : steel;
-      img.data[i + 1] = rust ? 38 + Math.round(48 * spot) : steel + 4;
-      img.data[i + 2] = rust ? 16 + Math.round(19 * spot) : steel + 8;
-      img.data[i + 3] = 255;
+  // Static, physically-scaled weathered steel: grey metal, irregular rust,
+  // fine scratches and shallow pits. Textures are generated once and cloned
+  // per stroke so extending one stroke never changes another stroke's UV scale.
+  let DRAW_RUST_TEXTURES = null;
+  function getDrawingRustTextures() {
+    if (DRAW_RUST_TEXTURES) return DRAW_RUST_TEXTURES;
+    const size = 512;
+    const colorCanvas = document.createElement('canvas');
+    const bumpCanvas = document.createElement('canvas');
+    colorCanvas.width = colorCanvas.height = bumpCanvas.width = bumpCanvas.height = size;
+    const colorCtx = colorCanvas.getContext('2d');
+    const bumpCtx = bumpCanvas.getContext('2d');
+    const colorImg = colorCtx.createImageData(size, size);
+    const bumpImg = bumpCtx.createImageData(size, size);
+    let seed = 0x5f3759df;
+    const rand = () => { seed = (seed * 1664525 + 1013904223) >>> 0; return seed / 4294967296; };
+    const rustSpots = [];
+    for (let i = 0; i < 36; i++) rustSpots.push({
+      x: rand() * size, y: rand() * size,
+      rx: 3 + rand() * 17, ry: 2 + rand() * 11,
+      strength: 0.45 + rand() * 0.55
+    });
+    for (let y = 0; y < size; y++) for (let x = 0; x < size; x++) {
+      const i = (y * size + x) * 4;
+      const fine = rand() - 0.5;
+      const grain = (Math.sin(x * 0.31 + Math.sin(y * 0.09) * 1.7) + Math.sin(y * 0.27 + x * 0.045)) * 2.2;
+      let rust = 0;
+      for (let k = 0; k < rustSpots.length; k++) {
+        const a = rustSpots[k], dx = Math.min(Math.abs(x-a.x), size-Math.abs(x-a.x)) / a.rx;
+        const dy = Math.min(Math.abs(y-a.y), size-Math.abs(y-a.y)) / a.ry;
+        const d = Math.sqrt(dx*dx + dy*dy);
+        if (d < 1.25) rust = Math.max(rust, Math.max(0, 1 - d/1.25) * a.strength);
+      }
+      const pitting = Math.max(0, Math.sin(x * 0.83 + y * 0.57) * Math.sin(y * 0.71 - x * 0.19));
+      const steel = 119 + grain + fine * 13 - pitting * 5;
+      const r = 92 + rust * 83, g = 43 + rust * 39, b = 22 + rust * 15;
+      const mix = Math.min(0.92, rust * 0.88);
+      colorImg.data[i] = Math.round(steel * (1-mix) + r * mix);
+      colorImg.data[i+1] = Math.round((steel+3) * (1-mix) + g * mix);
+      colorImg.data[i+2] = Math.round((steel+7) * (1-mix) + b * mix);
+      colorImg.data[i+3] = 255;
+      const height = Math.max(70, Math.min(205, 142 + grain * 2 + fine * 28 + pitting * 12 + rust * 24));
+      bumpImg.data[i] = bumpImg.data[i+1] = bumpImg.data[i+2] = height;
+      bumpImg.data[i+3] = 255;
     }
-    ctx.putImageData(img, 0, 0);
-    DRAW_RUST_TEXTURE = new THREE.CanvasTexture(canvas);
-    DRAW_RUST_TEXTURE.wrapS = DRAW_RUST_TEXTURE.wrapT = THREE.RepeatWrapping;
-    DRAW_RUST_TEXTURE.repeat.set(2.5, 1);
-    DRAW_RUST_TEXTURE.colorSpace = THREE.SRGBColorSpace;
-    DRAW_RUST_TEXTURE.needsUpdate = true;
-    return DRAW_RUST_TEXTURE;
+    colorCtx.putImageData(colorImg, 0, 0);
+    bumpCtx.putImageData(bumpImg, 0, 0);
+    // Hairline abrasion marks and small impact scratches, baked into the maps.
+    for (let i = 0; i < 115; i++) {
+      const x = rand()*size, y = rand()*size, len = 3 + rand()*34;
+      colorCtx.strokeStyle = rand() > 0.48 ? 'rgba(225,229,231,.42)' : 'rgba(28,32,35,.42)';
+      colorCtx.lineWidth = 0.35 + rand()*0.8;
+      colorCtx.beginPath(); colorCtx.moveTo(x,y); colorCtx.lineTo(x+len,y+(rand()-.5)*2.2); colorCtx.stroke();
+      bumpCtx.strokeStyle = 'rgba(220,220,220,.55)'; bumpCtx.lineWidth = 0.7;
+      bumpCtx.beginPath(); bumpCtx.moveTo(x,y); bumpCtx.lineTo(x+len,y+(rand()-.5)*2.2); bumpCtx.stroke();
+    }
+    const map = new THREE.CanvasTexture(colorCanvas);
+    const bump = new THREE.CanvasTexture(bumpCanvas);
+    for (const tex of [map, bump]) {
+      tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
+      tex.generateMipmaps = true;
+      tex.minFilter = THREE.LinearMipmapLinearFilter;
+      tex.magFilter = THREE.LinearFilter;
+      tex.needsUpdate = true;
+    }
+    map.colorSpace = THREE.SRGBColorSpace;
+    bump.colorSpace = THREE.NoColorSpace;
+    DRAW_RUST_TEXTURES = { map, bump };
+    return DRAW_RUST_TEXTURES;
+  }
+
+  function makeStrokeTextures() {
+    const base = getDrawingRustTextures();
+    const map = base.map.clone(), bump = base.bump.clone();
+    for (const tex of [map, bump]) {
+      tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
+      tex.repeat.set(0.05, 1);
+      tex.needsUpdate = true;
+    }
+    return { map, bump };
   }
 
   const vrDraw = {
@@ -335,13 +388,15 @@
       }
       const grp = new THREE.Group();
       grp.name = 'VR_Stroke_' + (this.strokes.length + 1);
+      const strokeTex = makeStrokeTextures();
       const mat = new THREE.MeshPhysicalMaterial({
-        color: new THREE.Color(this.getColor()), map: getDrawingRustTexture(), bumpMap: getDrawingRustTexture(),
-        bumpScale: 0.0018, roughness: 0.34, metalness: 0.76, clearcoat: 0.18, clearcoatRoughness: 0.32
+        color: new THREE.Color(this.getColor()), map: strokeTex.map, bumpMap: strokeTex.bump,
+        bumpScale: 0.00125, roughness: 0.29, metalness: 0.84,
+        clearcoat: 0.16, clearcoatRoughness: 0.24, envMapIntensity: 0.85
       });
       const mesh = new THREE.Mesh(new THREE.BufferGeometry(), mat);
       mesh.castShadow = true; mesh.receiveShadow = true; grp.add(mesh); APP.scene.add(grp);
-      this.activeByHand.set(handKey, { group: grp, mesh, mat, radius: this.getRadius(), points: [pt.clone()], sessionId });
+      this.activeByHand.set(handKey, { group: grp, mesh, mat, mapTex: strokeTex.map, bumpTex: strokeTex.bump, radius: this.getRadius(), points: [pt.clone()], sessionId });
     },
     extendStroke(handKey, pt) {
       const st = this.activeByHand.get(handKey);
@@ -353,6 +408,11 @@
         const curve = new THREE.CatmullRomCurve3(st.points);
         const newGeo = new THREE.TubeGeometry(curve, Math.min(220, st.points.length * 4), st.radius, 12, false);
         st.mesh.geometry.dispose(); st.mesh.geometry = newGeo;
+        // TubeGeometry's longitudinal UV runs 0..1; scale repeat with real
+        // stroke length so each point keeps the same physical texture location.
+        const texRepeat = Math.max(0.05, curve.getLength() / 0.18);
+        st.mapTex.repeat.set(texRepeat, 1);
+        st.bumpTex.repeat.set(texRepeat, 1);
       }
       // Keep every auto-split segment locked to the same drawing session.
       if (st.points.length >= 140) {
@@ -367,7 +427,7 @@
       const sessionId = st?.sessionId || this.sessionByHand.get(handKey);
       if (st) {
         if (st.points.length < 2) {
-          st.mesh.geometry.dispose(); st.mat.dispose();
+          st.mesh.geometry.dispose(); st.mat.dispose(); st.mapTex?.dispose(); st.bumpTex?.dispose();
           if (st.group.parent) st.group.parent.remove(st.group);
         } else {
           const box = new THREE.Box3().setFromObject(st.group), center = new V3();
