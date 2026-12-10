@@ -5,12 +5,12 @@
 #   - Zero object-to-object pushing (exact placement preserved)
 #   - True Invisible-Bone Rig Posing when Rig: ON (Desktop + VR)
 #   - Fine-Line Brush, Working Erase, Morph VFX
-#   - Two-Trigger Block Scene Scale+Rotate OR Grabbed Single-Model Scale+Rotate
+#   - Guarded Two-Trigger Scene / Single-Model Scale+Rotate
 # ======================================================================
 
 @ability: sculpt_manifest_core
 @autorun
-@desc: Core 3D spatial drawing & brush hub with zero object-pushing, interactive invisible-bone rig posing, fine-line brush, Erase Brush, VFX, and Two-Trigger scaling & rotation.
+@desc: Core 3D spatial drawing & brush hub with guarded two-trigger scaling/rotation, drawing-safe grab locks, and hand collision exclusion for live strokes.
 @match: sculpt manifest | spatial drawing | draw in the air | 3d drawing
 @code:
 (async function () {
@@ -68,7 +68,8 @@
     },
     cursors: new Map(), viewFwd: null, lastXr: 'none', pokeKey: '',
     lastDraw: 0, disposed: false, nameMode: 'auto', hint: null,
-    paintSessionActive: false
+    paintSessionActive: false,
+    grabLockEntities: new Set()
   };
 
   const disposers = [], listeners = [];
@@ -388,14 +389,19 @@
     const g = new THREE.BufferGeometry(); g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3)); g.setIndex(idx); g.computeVertexNormals(); return g;
   }
 
-  function newRawGroup() { const g = new THREE.Group(); g.name = 'sculpt_raw_strokes'; g.userData.grabbable = false; g.visible = true; APP.scene.add(g); S.rawGroup = g; return g; }
+  function markStrokeNonInteractive(node) {
+    if (!node) return;
+    node.userData = node.userData || {};
+    Object.assign(node.userData, { grabbable: false, noGrab: true, noHandCollision: true, noCollision: true, collider: false, physicsEnabled: false, _handCol: false });
+  }
+  function newRawGroup() { const g = new THREE.Group(); g.name = 'sculpt_raw_strokes'; markStrokeNonInteractive(g); g.visible = true; APP.scene.add(g); S.rawGroup = g; return g; }
   function strokeMesh(s) {
     if (s.pts.length < 2) return;
     if (!S.rawGroup || !S.rawGroup.parent) newRawGroup();
     const radial = (s.radii[0] || 0.01) < 0.003 ? 6 : 10;
     const g = buildTubeGeo(s.pts, s.radii, radial);
-    if (!s.mesh) { s.mat = makeStrokeMat(s.color); s.mesh = new THREE.Mesh(g, s.mat); s.mesh.frustumCulled = false; s.mesh.userData.grabbable = false; S.rawGroup.add(s.mesh); }
-    else { s.mesh.geometry.dispose(); s.mesh.geometry = g; }
+    if (!s.mesh) { s.mat = makeStrokeMat(s.color); s.mesh = new THREE.Mesh(g, s.mat); s.mesh.frustumCulled = false; markStrokeNonInteractive(s.mesh); S.rawGroup.add(s.mesh); }
+    else { s.mesh.geometry.dispose(); s.mesh.geometry = g; markStrokeNonInteractive(s.mesh); }
   }
   function startStroke(id, pos, pr) {
     if (!S.strokes.length && S.cur.size === 0) S.viewFwd = flatFwd();
@@ -480,6 +486,13 @@
       if (!hasAnc) out.push(r);
     }
     return out;
+  }
+
+  function areBothHandsGrabbing() {
+    const left = APP.hands?.left, right = APP.hands?.right;
+    const leftHeld = !!(left?.heldEntity || handGrabs.L.ent);
+    const rightHeld = !!(right?.heldEntity || handGrabs.R.ent);
+    return leftHeld && rightHeld;
   }
 
   function findGrabbedSingleEntity() {
@@ -1027,14 +1040,15 @@
       const thumbTip = getJointPos(slot.xrHand, 'thumb-tip'), idxTip = getJointPos(slot.xrHand, 'index-finger-tip'); if (!thumbTip || !idxTip) continue;
       const pinchDist = thumbTip.distanceTo(idxTip); hg.pinching = hg.pinching ? (pinchDist < 0.044) : (pinchDist < 0.024);
       const pinchMid = new V3().lerpVectors(thumbTip, idxTip, 0.5), handQuat = slot.quat ? slot.quat.clone() : new THREE.Quaternion();
+      const drawingInputActive = S.sculptOn && (S.state === 1 || hg.pinching);
       if (hg.ent) {
-        if (!hg.ent.group?.parent || isDrawingNow || !hg.pinching || (S.riggingOn && entityHasRig(hg.ent))) { releaseProceduralHandGrab(side); continue; }
+        if (!hg.ent.group?.parent || isDrawingNow || drawingInputActive || !hg.pinching || (S.riggingOn && entityHasRig(hg.ent))) { releaseProceduralHandGrab(side); continue; }
         hg.ent.group.position.lerp(hg.offPos.clone().applyQuaternion(handQuat).add(pinchMid), 0.88); hg.ent.group.quaternion.slerp(handQuat.clone().multiply(hg.offQuat), 0.88);
         hg.vel.lerp(hg.ent.group.position.clone().sub(hg.prevPos).divideScalar(safeDt), 0.45); hg.prevPos.copy(hg.ent.group.position);
         const qDelta = hg.ent.group.quaternion.clone().multiply(hg.prevQuat.clone().invert()), angAxis = new V3(qDelta.x, qDelta.y, qDelta.z), angLen = angAxis.length();
         if (angLen > 1e-5) hg.angVel.lerp(angAxis.divideScalar(angLen).multiplyScalar((2 * Math.atan2(angLen, qDelta.w)) / safeDt), 0.35); hg.prevQuat.copy(hg.ent.group.quaternion); continue;
       }
-      if (isDrawingNow || !hg.pinching || nowMs < hg.cooldownUntil) continue;
+      if (isDrawingNow || drawingInputActive || !hg.pinching || nowMs < hg.cooldownUntil) continue;
       let bestEnt = null, bestDist = Infinity;
       for (const ent of rigidBodies) {
         if (!ent.group?.parent || !ent.rb || ent.rb.handGrabbed || ent.isHeld || (S.riggingOn && entityHasRig(ent))) continue;
@@ -1054,6 +1068,16 @@
         onUpdate(dt) { if (ent.isHeld && ent._prevGrabPos) { const safeDt = Math.max(0.004, Math.min(0.05, dt || 0.016)); ent._throwVel.lerp(ent.group.position.clone().sub(ent._prevGrabPos).divideScalar(safeDt), 0.45); ent._prevGrabPos.copy(ent.group.position); const qd = ent.group.quaternion.clone().multiply(ent._prevGrabQuat.clone().invert()), ax = new V3(qd.x, qd.y, qd.z), al = ax.length(); if (al > 1e-5) ent._throwAngVel.lerp(ax.divideScalar(al).multiplyScalar((2 * Math.atan2(al, qd.w)) / safeDt), 0.35); ent._prevGrabQuat.copy(ent.group.quaternion); } }
       });
       initRigidBody(ent, root, !!snapMeta?.wearable); APP.emit?.('entity:created', ent);
+      if (ent) {
+        ent._origGrabbable = true;
+        ent._sculptGrabLockedUntilRelease = true;
+        ent.grabbable = false;
+        ent.userData = ent.userData || {};
+        Object.assign(ent.userData, { sculptGrabLockedUntilRelease: true, noHandCollision: true, noCollision: true, collider: false, _handCol: false });
+        root.userData = root.userData || {};
+        Object.assign(root.userData, { sculptGrabLockedUntilRelease: true, noHandCollision: true, noCollision: true, collider: false, _handCol: false });
+        S.grabLockEntities.add(ent);
+      }
       if (S.riggingOn && entityHasRig(ent)) { ent._origGrabbable = true; ent.grabbable = false; }
     } catch (_) {}
     if (rec) { rec.root = root; rec.entity = ent; rec.label = label; }
@@ -1571,18 +1595,34 @@
   }
 
   const uiHoveredSides = new Set();
+  function unlockSculptedEntitiesAfterRelease(ins) {
+    const anyDrawControlHeld = !!(S.state === 1 || S.keyG || S.mouse.down || ins.some((i) => i && (i.grip || i.trig)));
+    if (anyDrawControlHeld || !S.grabLockEntities.size) return;
+    for (const ent of S.grabLockEntities) {
+      if (!ent) continue;
+      ent._sculptGrabLockedUntilRelease = false;
+      if (ent.userData) { ent.userData.sculptGrabLockedUntilRelease = false; ent.userData.noHandCollision = false; ent.userData.noCollision = false; ent.userData.collider = true; ent.userData._handCol = true; }
+      if (ent.group?.userData) { ent.group.userData.sculptGrabLockedUntilRelease = false; ent.group.userData.noHandCollision = false; ent.group.userData.noCollision = false; ent.group.userData.collider = true; ent.group.userData._handCol = true; }
+      if (!S.riggingOn || !entityHasRig(ent)) ent.grabbable = ent._origGrabbable !== false;
+    }
+    S.grabLockEntities.clear();
+  }
   function tickSculpt() {
     if (!S.rawGroup || !S.rawGroup.parent) newRawGroup();
     if (!S.rawGroup.visible && !S.busy) S.rawGroup.visible = true;
     const lh = readHand(APP.hands?.left, 'L'), rh = readHand(APP.hands?.right, 'R'), ins = [lh, rh].filter(Boolean);
+    unlockSculptedEntitiesAfterRelease(ins);
 
     if (S.busy) {
       if (S.scalingActive) { S.scalingActive = false; finishTwoHandScale(); }
       endAllStrokes(); S.cursors.forEach((c) => (c.visible = false)); return;
     }
 
-    // Scene/model scale+rotate is controller-only. Hand pinches remain available for sculpt drawing.
-    const bothTriggersOn = !!(APP.xrMode !== 'none' && lh && rh && !lh.isHand && !rh.isHand && lh.rawTrig && rh.rawTrig && lh.tip && rh.tip && !uiHoveredSides.has('L') && !uiHoveredSides.has('R'));
+    // Scale/rotate is available only outside Sculpt Mode, with two tracked controllers,
+    // and only when neither hand is simultaneously holding an object.
+    const bothControllersTracked = !!(lh && rh && lh.h?.active && rh.h?.active && !lh.isHand && !rh.isHand && lh.tip && rh.tip);
+    const sculptBlocksTransform = S.sculptOn || S.state === 1 || S.busy;
+    const bothTriggersOn = !!(APP.xrMode !== 'none' && bothControllersTracked && !sculptBlocksTransform && !areBothHandsGrabbing() && lh.rawTrig && rh.rawTrig && !uiHoveredSides.has('L') && !uiHoveredSides.has('R'));
     if (bothTriggersOn) {
       for (const [id, st] of Array.from(S.cur.entries())) {
         if (st.pts.length <= 4) {
@@ -1668,7 +1708,7 @@
       return;
     }
 
-    if (S.scalingActive) { S.scalingActive = false; finishTwoHandScale(); }
+    if (S.scalingActive) { S.scalingActive = false; finishTwoHandScale(); S.scaleWaitRelease = true; }
     if (S.scaleWaitRelease) {
       if ((lh && lh.rawTrig) || (rh && rh.rawTrig)) { S.cursors.forEach((c) => (c.visible = false)); return; }
       S.scaleWaitRelease = false;
@@ -1884,7 +1924,7 @@
           C: 'Dynamic Mode: Physics-reactive animated creations'
         }[S.mode] || ''), 46, 654);
     c.fillStyle = '#64748b';
-    c.fillText('Both Triggers/Pinches: Scale & Rotate Scene (or Grabbed Model) · Rig ON: Pose Bones', 46, 700);
+    c.fillText('Both controller triggers: Scale/Rotate (Sculpt OFF, both controllers tracked, no two-hand grab)', 46, 700);
     P.tex.needsUpdate = true;
   }
 
@@ -1989,7 +2029,7 @@
   voiceRow.appendChild(hudIn); hudBody.appendChild(voiceRow);
 
   const hudStatus = document.createElement('div'); hudStatus.style.cssText = 'margin-top:6px;color:#7dd3fc;font-size:11px;font-weight:600;'; hudBody.appendChild(hudStatus);
-  const hudHint = document.createElement('div'); hudHint.style.cssText = 'color:#64748b;font-size:10.5px;margin-top:2px;'; hudHint.textContent = 'Hold G+drag: Draw/Edit · Rig ON: drag limbs to pose · VR: 2 triggers scale+rotate'; hudBody.appendChild(hudHint);
+  const hudHint = document.createElement('div'); hudHint.style.cssText = 'color:#64748b;font-size:10.5px;margin-top:2px;'; hudHint.textContent = 'Hold G+drag: Draw/Edit · release pinch/trigger before grabbing a new drawing · 2 triggers scale/rotate only when Sculpt is OFF'; hudBody.appendChild(hudHint);
   document.body.appendChild(hud);
 
   function refreshHud() {
@@ -2107,6 +2147,7 @@
     S.scaleTarget = null;
     releaseRigPose('L'); releaseRigPose('R'); releaseRigPose('M');
     releaseProceduralHandGrab('L'); releaseProceduralHandGrab('R');
+    S.grabLockEntities.clear();
     listeners.forEach((fn) => { try { fn(); } catch (_) {} });
     try { if (worker) worker.terminate(); } catch (_) {} pend.forEach((p) => p.rej(new Error('disposed'))); pend.clear(); worker = null;
     APP.sculptVFX?.clearBursts?.(); endAllStrokes(); S.cursors.forEach((c) => APP.scene.remove(c)); S.cursors.clear();
@@ -2120,7 +2161,7 @@
     try { APP.renderer.localClippingEnabled = !!S.prevLocal; } catch (_) {}
     if (APP._inst4 && APP._inst4.state === S) APP._inst4 = null;
   };
-  toast('Sculpt v15.2 ready — Block Scene & Single-Model Scale/Rotate!', 3000);
+  toast('Sculpt v15.2 ready — guarded two-trigger Scale/Rotate!', 3000);
 })();
 @end
 

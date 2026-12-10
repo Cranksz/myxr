@@ -10,7 +10,7 @@
 
 @ability: visual_world_fx
 @autorun
-@desc: Fast environment-aware SH lighting & occlusion spill, photorealistic materials, WebXR + browser camera/object motion blur & depth blur, real-floor shadows, resizing, 360° photos/videos, GLB & Gaussian splats.
+@desc: Lightweight phone-camera realism, environment-aware lighting, soft light bleed and edge highlights, real-floor shadows, subtle grain, resizing, 360° photos/videos, GLB & Gaussian splats. No motion blur or depth blur.
 @match: environment | passthrough | matrix mode | matrix black | training environment | training mode | تدريب | construct mode | construct gray | default room | 360 | glb scene | splat | ply | spz | sog | scene | realism | photorealism | smoke | clouds | motion blur | depth of field | focus | الواقعية | بيئة ماتريكس | الغرفة البيضاء | الواقع المعزز
 @code:
 (function () {
@@ -22,7 +22,7 @@
   const ENV_MODES = ['default', 'matrix_black', 'training'];
   let currentEnv = APP.activeEnv || 'default', current360Name = '', currentGLBEnvName = '', currentSplatEnvName = '';
   if (currentEnv === 'construct_gray') currentEnv = 'training';
-  let realismEnabled = false, smokeEnabled = true;
+  let realismEnabled = true, smokeEnabled = true;
 
   if (typeof APP._visualCleanup === 'function') {
     try { APP._visualCleanup(); } catch (err) { console.warn('[VisualRealism] Cleanup warning:', err); }
@@ -77,7 +77,7 @@
     maxMotionUV: 0.085,
     motionSmooth: 0.72,
     exposureAdaptSpeed: 1.85,
-    grainScale: 0.75
+    grainScale: 0.34
   };
 
   // ====================================================================
@@ -538,7 +538,7 @@
       '    outCol=vec4(blended.rgb+mix(uEdgeColB,uEdgeColA,razor)*(halo*0.95+razor*2.2)+seamGlyphs*halo*1.4,max(blended.a,halo*0.95));',
       '  }',
       '  if(outCol.a<0.01) discard;',
-      '  if(uVRGrain>0.5&&uRealism>0.5&&uModeB<2.5) outCol.rgb=max(vec3(0.0),outCol.rgb+vec3((screenHash(floor(gl_FragCoord.xy*0.5)+fract(uTime*19.7)*97.0)-0.5)*0.018));',
+      '  if(uVRGrain>0.5&&uRealism>0.5&&uModeB<2.5) outCol.rgb=max(vec3(0.0),outCol.rgb+vec3((screenHash(floor(gl_FragCoord.xy*0.5)+fract(uTime*19.7)*97.0)-0.5)*0.006));',
       '  gl_FragColor=outCol;',
       '  if(uApplyOutput>0.5){',
       '    if(uModeB<2.5||uProgress<0.998){',
@@ -564,20 +564,25 @@
   const arFloor = new THREE.Mesh(new THREE.PlaneGeometry(42, 42), new THREE.ShadowMaterial({ opacity: 0.42, depthWrite: false }));
   arFloor.rotation.x = -Math.PI / 2; arFloor.receiveShadow = true; arFloor.userData.skipRealism = true; envGroup.add(arFloor);
 
-  function getRealFloorY(entX, entZ, maxObjY) {
+  function getRealFloorY(entX, entZ, maxObjY, floorOnly = false) {
     let floorY = 0.0;
     const planes = APP.planes;
     if (planes && planes.length) {
-      let bestFloor = null, bestSupport = null;
+      let bestFloor = null, lowestHorizontal = null, bestSupport = null;
       for (let i = 0; i < planes.length; i++) {
         const pl = planes[i];
-        if (!pl || pl.orientation !== 'horizontal') continue;
+        if (!pl || pl.orientation !== 'horizontal' || !pl.pos || !Number.isFinite(pl.pos.y)) continue;
+        if (lowestHorizontal === null || pl.pos.y < lowestHorizontal) lowestHorizontal = pl.pos.y;
         if (pl.semantic === 'floor' && (bestFloor === null || pl.pos.y < bestFloor)) bestFloor = pl.pos.y;
-        if (typeof entX === 'number' && typeof entZ === 'number' && pl.box && entX >= pl.box.min.x && entX <= pl.box.max.x && entZ >= pl.box.min.z && entZ <= pl.box.max.z && pl.pos.y <= (typeof maxObjY === 'number' ? maxObjY + 0.08 : 10)) {
+        if (!floorOnly && typeof entX === 'number' && typeof entZ === 'number' && pl.box &&
+            entX >= pl.box.min.x && entX <= pl.box.max.x && entZ >= pl.box.min.z && entZ <= pl.box.max.z &&
+            pl.pos.y <= (typeof maxObjY === 'number' ? maxObjY + 0.08 : 10)) {
           if (bestSupport === null || pl.pos.y > bestSupport) bestSupport = pl.pos.y;
         }
       }
-      if (bestSupport !== null) floorY = bestSupport;
+      // Environment anchors must never mistake a tabletop/shelf for the room floor.
+      if (floorOnly) floorY = bestFloor !== null ? bestFloor : (lowestHorizontal !== null ? lowestHorizontal : 0.0);
+      else if (bestSupport !== null) floorY = bestSupport;
       else if (bestFloor !== null) floorY = bestFloor;
     }
     return floorY;
@@ -623,7 +628,7 @@
         '  }',
         '  col+=uMajor*gridBloom(vWPos.xz,1.0)*0.24*uRealism*uGridOpacity*(0.65+pulse*0.75);',
         '  col=mix(uHorizonBg,mix(col,uMajor*(0.85+pulse*0.70),gMaj*0.82*uGridOpacity),fade*uOpacity);',
-        '  if(uVRGrain>0.5&&uRealism>0.5) col=max(vec3(0.0),col+vec3((screenHash(floor(gl_FragCoord.xy*0.5)+fract(uTime*19.7)*97.0)-0.5)*0.018));',
+        '  if(uVRGrain>0.5&&uRealism>0.5) col=max(vec3(0.0),col+vec3((screenHash(floor(gl_FragCoord.xy*0.5)+fract(uTime*19.7)*97.0)-0.5)*0.006));',
         '  gl_FragColor=vec4(col,1.0);',
         '  if(uApplyOutput>0.5){',
         '#include <tonemapping_fragment>',
@@ -1004,7 +1009,7 @@
         'if (uRealism > 0.5 && uVRGrain > 0.5) {',
         '  vec2 cell = floor(gl_FragCoord.xy * 0.5);',
         '  float gG = realScreenHash(cell + fract(uRealTime * 19.7) * 97.0 + 13.7) - 0.5;',
-        '  float amp = mix(0.022, 0.008, clamp(dot(gl_FragColor.rgb, vec3(0.299, 0.587, 0.114)) * 1.3, 0.0, 1.0));',
+        '  float amp = mix(0.009, 0.003, clamp(dot(gl_FragColor.rgb, vec3(0.299, 0.587, 0.114)) * 1.3, 0.0, 1.0));',
         '  gl_FragColor.rgb = clamp(gl_FragColor.rgb + vec3(gG) * amp, 0.0, 1.0);',
         '}',
         '#include <dithering_fragment>'
@@ -1078,7 +1083,7 @@
   }
 
   const xrPostState = {
-    enabled: true, desktopPostEnabled: true, dofEnabled: true, autoFocus: true, motionBlurEnabled: true,
+    enabled: true, desktopPostEnabled: false, dofEnabled: false, autoFocus: false, motionBlurEnabled: false,
     qualityScale: 0.64, desktopQualityScale: 0.85, tapMode: 0, focusDist: 1.35, targetFocusDist: 1.35, lastFocusRayTime: 0, insideRender: false
   };
 
@@ -1334,7 +1339,7 @@
       if (sparkRendererRef) sparkRendererRef.preUpdate = !inXR;
 
       // 1) WEBXR STEREO PER-EYE PIPELINE (Live XR Pose Velocity + Object Velocity + Fast Comfort DOF)
-      if (inXR && realismEnabled && xrPostState.enabled && !xrPostState.insideRender && curTarget === null && targetScene === scene) {
+      if (inXR && realismEnabled && xrPostState.enabled && (xrPostState.dofEnabled || xrPostState.motionBlurEnabled) && !xrPostState.insideRender && curTarget === null && targetScene === scene) {
         try { if (targetCam && typeof renderer.xr.updateCamera === 'function') renderer.xr.updateCamera(targetCam); } catch (_) {}
         const xrCam = renderer.xr.getCamera();
         const cams = (xrCam && xrCam.isArrayCamera && xrCam.cameras && xrCam.cameras.length > 0) ? xrCam.cameras : [xrCam || targetCam];
@@ -1612,15 +1617,15 @@
   // ====================================================================
   // TRAINING ENVIRONMENT: physical-looking workshop / interaction area
   // ====================================================================
-  const trainingSet = { root: null, props: [], built: false };
+  const trainingSet = { root: null, props: [], built: false, anchorY: 0 };
   function buildTrainingEnvironment() {
     if (trainingSet.built) return;
     const root = new THREE.Group(); root.name = 'APP_TRAINING_ENVIRONMENT'; root.userData.skipRealism = true;
     const hp = APP.headPos || new THREE.Vector3(0, 1.55, 0);
     const fwd = (APP.headFwd || new THREE.Vector3(0, 0, -1)).clone(); fwd.y = 0;
     if (fwd.lengthSq() < 0.001) fwd.set(0, 0, -1); fwd.normalize();
-    const floorY = getRealFloorY(hp.x, hp.z);
-    root.position.set(hp.x, floorY, hp.z);
+    const floorY = getRealFloorY(hp.x, hp.z, undefined, true);
+    root.position.set(hp.x, floorY, hp.z); trainingSet.anchorY = floorY;
     root.rotation.y = Math.atan2(-fwd.x, -fwd.z);
     scene.add(root); trainingSet.root = root;
 
@@ -1636,7 +1641,18 @@
       if (rotation) mesh.rotation.copy(rotation); mesh.castShadow = true; mesh.receiveShadow = true;
       parent.add(mesh); return mesh;
     };
-    const box = (parent, size, material, position, rotation) => addMesh(parent, new THREE.BoxGeometry(size[0], size[1], size[2]), material, new THREE.Vector3(...position), rotation);
+    const softBoxGeometry = (w, h, d) => {
+      const r = Math.max(0.006, Math.min(w, h, d) * 0.025);
+      const sh = new THREE.Shape();
+      sh.moveTo(-w / 2 + r, -h / 2); sh.lineTo(w / 2 - r, -h / 2);
+      sh.quadraticCurveTo(w / 2, -h / 2, w / 2, -h / 2 + r);
+      sh.lineTo(w / 2, h / 2 - r); sh.quadraticCurveTo(w / 2, h / 2, w / 2 - r, h / 2);
+      sh.lineTo(-w / 2 + r, h / 2); sh.quadraticCurveTo(-w / 2, h / 2, -w / 2, h / 2 - r);
+      sh.lineTo(-w / 2, -h / 2 + r); sh.quadraticCurveTo(-w / 2, -h / 2, -w / 2 + r, -h / 2);
+      const geo = new THREE.ExtrudeGeometry(sh, { depth: Math.max(0.01, d - r * 0.7), bevelEnabled: true, bevelSegments: 2, steps: 1, bevelSize: r * 0.35, bevelThickness: r * 0.35, curveSegments: 3 });
+      geo.translate(0, 0, -d / 2); geo.computeVertexNormals(); return geo;
+    };
+    const box = (parent, size, material, position, rotation) => addMesh(parent, softBoxGeometry(size[0], size[1], size[2]), material, new THREE.Vector3(...position), rotation);
     const cylinder = (parent, radiusTop, radiusBottom, height, material, position, rotation) => addMesh(parent, new THREE.CylinderGeometry(radiusTop, radiusBottom, height, 20), material, new THREE.Vector3(...position), rotation);
 
     // Back wall, side returns and a large, legible Arabic training sign.
@@ -1705,7 +1721,7 @@
     // Different-size carryable crates / boxes, with visible seams and hand-friendly proportions.
     const makeBoxProp = (name, dims, color, pos) => {
       const g = new THREE.Group();
-      const body = new THREE.Mesh(new THREE.BoxGeometry(dims[0], dims[1], dims[2]), mat(color, 0.84)); body.castShadow = true; body.receiveShadow = true; g.add(body);
+      const body = new THREE.Mesh(softBoxGeometry(dims[0], dims[1], dims[2]), mat(color, 0.84)); body.castShadow = true; body.receiveShadow = true; g.add(body);
       const edgeMat = materials.woodDark;
       for (const y of [-dims[1] * 0.5, dims[1] * 0.5]) {
         const edge = new THREE.Mesh(new THREE.BoxGeometry(dims[0] * 1.015, 0.025, dims[2] * 1.015), edgeMat); edge.position.y = y; g.add(edge);
@@ -1719,30 +1735,56 @@
     makeBoxProp('Large carry box', [0.88, 0.72, 0.72], 0x9a6840, [2.65, 0.36, -2.25]);
     makeBoxProp('Long carry crate', [1.12, 0.34, 0.42], 0x64748b, [-2.75, 0.18, -2.1]);
 
-    // Shapes on the workbench: cube, sphere, cylinder, cone, torus and a faceted polyhedron.
-    addCarryable('Blue cube', new THREE.BoxGeometry(0.34, 0.34, 0.34), materials.blue, [-0.82, 1.20, -1.52]);
-    addCarryable('Orange sphere', new THREE.SphereGeometry(0.19, 24, 16), materials.orange, [-0.30, 1.20, -1.52]);
-    addCarryable('Steel cylinder', new THREE.CylinderGeometry(0.15, 0.15, 0.34, 24), materials.steel, [0.18, 1.20, -1.52]);
-    addCarryable('Training cone', new THREE.ConeGeometry(0.20, 0.40, 24), materials.yellow, [0.68, 1.22, -1.52]);
-    addCarryable('Green torus', new THREE.TorusGeometry(0.19, 0.065, 12, 28), materials.green, [-0.45, 1.22, -2.02], [1, 1, 1], new THREE.Euler(Math.PI / 2, 0, 0));
-    addCarryable('Faceted training shape', new THREE.DodecahedronGeometry(0.22, 0), materials.red, [0.34, 1.22, -2.02]);
+    // Three practical challenge stations: repair, logistics and emergency response.
+    // These are task props to inspect, carry, sort and assemble, not a shape gallery.
+    const challengeBoard = (title, subtitle, x, z) => {
+      const c = document.createElement('canvas'); c.width = 768; c.height = 220;
+      const cx = c.getContext('2d');
+      const grad = cx.createLinearGradient(0, 0, 768, 220); grad.addColorStop(0, '#172b3c'); grad.addColorStop(1, '#344c5b');
+      cx.fillStyle = grad; cx.fillRect(0, 0, 768, 220);
+      cx.strokeStyle = '#d2ad70'; cx.lineWidth = 8; cx.strokeRect(8, 8, 752, 204);
+      cx.fillStyle = '#f6f0df'; cx.textAlign = 'center'; cx.textBaseline = 'middle';
+      cx.font = 'bold 48px Arial'; cx.fillText(title, 384, 82);
+      cx.font = '26px Arial'; cx.fillStyle = '#cbd5df'; cx.fillText(subtitle, 384, 150);
+      const tex = new THREE.CanvasTexture(c); if (THREE.SRGBColorSpace) tex.colorSpace = THREE.SRGBColorSpace;
+      const boardMat = new THREE.MeshStandardMaterial({ map: tex, roughness: 0.82, metalness: 0.04 });
+      const board = new THREE.Mesh(new THREE.PlaneGeometry(1.48, 0.42), boardMat);
+      board.position.set(x, 2.45, z); root.add(board);
+    };
+    challengeBoard('01  REPAIR BAY', 'Find the fault • fit the parts • test the valve', -2.65, -5.555);
+    challengeBoard('02  CARGO SORT', 'Move each parcel to its marked zone', 0, -5.555);
+    challengeBoard('03  RESCUE KIT', 'Collect and organize the emergency gear', 2.65, -5.555);
 
-    // Simple, recognizable hand tools with separate mesh parts, each carried as one object.
+    // Repair bay: pipe sections, valve wheel, battery pack and hand tools.
+    const pipeMat = mat(0x71808b, 0.38, 0.68);
+    addCarryable('Pipe section', new THREE.CylinderGeometry(0.055, 0.055, 0.52, 20), pipeMat, [-2.7, 1.16, -1.55], [1, 1, 1], new THREE.Euler(0, 0, Math.PI / 2));
+    addCarryable('Valve wheel', new THREE.TorusGeometry(0.15, 0.025, 10, 28), materials.red, [-2.2, 1.18, -1.55], [1, 1, 1], new THREE.Euler(Math.PI / 2, 0, 0));
+    addCarryable('Battery pack', softBoxGeometry(0.30, 0.22, 0.20), materials.dark, [-2.75, 1.16, -2.08]);
+    addCarryable('Adjustable wrench', new THREE.TorusGeometry(0.13, 0.032, 8, 24, Math.PI * 1.55), materials.steel, [-2.15, 1.16, -2.08], [1, 1, 1], new THREE.Euler(0, 0, Math.PI / 2));
+    addCarryable('Screwdriver', new THREE.CylinderGeometry(0.026, 0.018, 0.38, 16), materials.orange, [-1.65, 1.16, -2.08], [1, 1, 1], new THREE.Euler(0, 0, Math.PI / 2));
+
+    // Cargo sorting: packages and destination bins with clearly different sizes.
+    const binMatA = mat(0x356b78, 0.72, 0.12), binMatB = mat(0xb36b38, 0.72, 0.08);
+    box(root, [0.72, 0.48, 0.58], binMatA, [-0.72, 0.24, -3.0]);
+    box(root, [0.72, 0.48, 0.58], binMatB, [0.72, 0.24, -3.0]);
+    addCarryable('Parcel A', new THREE.BoxGeometry(0.30, 0.24, 0.28), materials.wood, [-0.75, 0.16, -2.18]);
+    addCarryable('Parcel B', new THREE.BoxGeometry(0.42, 0.30, 0.34), materials.blue, [-0.15, 0.20, -2.65]);
+    addCarryable('Parcel C', new THREE.BoxGeometry(0.24, 0.34, 0.24), materials.orange, [0.50, 0.18, -2.18]);
+    addCarryable('Parcel D', new THREE.BoxGeometry(0.36, 0.22, 0.30), materials.green, [1.05, 0.14, -2.65]);
+
+    // Rescue kit: backpack, first-aid case, flashlight and traffic marker.
+    addCarryable('Rescue backpack', softBoxGeometry(0.34, 0.46, 0.20), materials.red, [2.45, 0.24, -1.55]);
+    addCarryable('First aid case', softBoxGeometry(0.32, 0.22, 0.22), materials.white, [2.95, 0.12, -2.12]);
+    addCarryable('Flashlight', new THREE.CylinderGeometry(0.045, 0.035, 0.28, 16), materials.steel, [3.45, 0.14, -1.62], [1, 1, 1], new THREE.Euler(0, 0, Math.PI / 2));
+    addCarryable('Traffic marker', new THREE.ConeGeometry(0.14, 0.34, 20), materials.orange, [3.45, 0.17, -2.22]);
+
+    // A compact set of recognizable tools remains available on the bench.
     const hammerParts = new THREE.Group();
-    const hammerHandle = new THREE.Mesh(new THREE.CylinderGeometry(0.035, 0.045, 0.46, 12), materials.wood); hammerHandle.position.y = -0.08; hammerParts.add(hammerHandle);
-    const hammerHead = new THREE.Mesh(new THREE.BoxGeometry(0.34, 0.12, 0.13), materials.steel); hammerHead.position.y = 0.18; hammerParts.add(hammerHead);
-    const hammerWorld = root.localToWorld(new THREE.Vector3(-0.92, 1.18, -2.22)); hammerParts.position.copy(hammerWorld); hammerParts.quaternion.copy(rootQuat); scene.add(hammerParts);
+    const hammerHandle = new THREE.Mesh(new THREE.CylinderGeometry(0.032, 0.042, 0.42, 16), materials.wood); hammerHandle.position.y = -0.06; hammerParts.add(hammerHandle);
+    const hammerHead = new THREE.Mesh(softBoxGeometry(0.30, 0.105, 0.12), materials.steel); hammerHead.position.y = 0.16; hammerParts.add(hammerHead);
+    const hammerWorld = root.localToWorld(new THREE.Vector3(-0.72, 1.16, -2.22)); hammerParts.position.copy(hammerWorld); hammerParts.quaternion.copy(rootQuat); scene.add(hammerParts);
     let hammerEntity = null; try { if (APP.registerEntity) hammerEntity = APP.registerEntity(hammerParts, { name: 'Hammer', category: 'training_tool', grabbable: true, physics: { enabled: true, gravity: true } }); } catch (err) { console.warn('[Training] Hammer registration failed', err); }
     trainingSet.props.push({ group: hammerParts, entity: hammerEntity });
-    // Add a few more tool silhouettes as grabbable, single-piece objects.
-    addCarryable('Wrench', new THREE.TorusGeometry(0.13, 0.035, 8, 20, Math.PI * 1.55), materials.steel, [-0.05, 1.18, -2.18], [1.0, 1.0, 1.0], new THREE.Euler(0, 0, Math.PI / 2));
-    addCarryable('Screwdriver', new THREE.CylinderGeometry(0.035, 0.025, 0.42, 12), materials.orange, [0.78, 1.18, -2.18], [1, 1, 1], new THREE.Euler(0, 0, Math.PI / 2));
-    addCarryable('Rubber mallet', new THREE.CylinderGeometry(0.075, 0.075, 0.34, 16), materials.rubber, [1.05, 1.18, -1.55], [1, 1, 1], new THREE.Euler(0, 0, Math.PI / 2));
-
-    // A few hanging rope loops and rings for grabbing / manipulation.
-    const ring = new THREE.TorusGeometry(0.16, 0.035, 10, 28);
-    addCarryable('Hanging metal ring', ring, materials.steel, [-1.55, 1.82, -3.25], [1, 1, 1], new THREE.Euler(Math.PI / 2, 0, 0));
-    addCarryable('Rope loop', new THREE.TorusGeometry(0.18, 0.025, 8, 28), ropeMat, [1.55, 1.75, -3.25], [1, 1, 1], new THREE.Euler(Math.PI / 2, 0, 0));
 
     trainingSet.built = true;
   }
@@ -1784,10 +1826,10 @@
       globalRealismUniforms.uBounceStrength.value = 0.90; globalRealismUniforms.uRimStrength.value = 0.72;
     } else if (showTraining) {
       globalRealismUniforms.uEnvBounceCol.value.setHex(0x7894ad); globalRealismUniforms.uEnvRimCol.value.setHex(0xe2f2ff);
-      globalRealismUniforms.uBounceStrength.value = 0.52; globalRealismUniforms.uRimStrength.value = 0.30;
+      globalRealismUniforms.uBounceStrength.value = 0.42; globalRealismUniforms.uRimStrength.value = 0.24;
     } else {
       globalRealismUniforms.uEnvBounceCol.value.setHex(0x64748b); globalRealismUniforms.uEnvRimCol.value.setHex(0xe0f2fe);
-      globalRealismUniforms.uBounceStrength.value = 0.55; globalRealismUniforms.uRimStrength.value = 0.32;
+      globalRealismUniforms.uBounceStrength.value = 0.44; globalRealismUniforms.uRimStrength.value = 0.26;
     }
     scene.fog = null; syncLightingForEnv(currentEnv);
   }
@@ -2040,8 +2082,7 @@
       envMenu.appendChild(row);
     };
     addHeader('Optics & Realism Controls');
-    addRow('Motion Blur: ' + (xrPostState.motionBlurEnabled ? 'ON' : 'OFF'), xrPostState.motionBlurEnabled, () => { xrPostState.motionBlurEnabled = !xrPostState.motionBlurEnabled; });
-    addRow('Depth of Field (DOF): ' + (xrPostState.dofEnabled ? 'ON' : 'OFF'), xrPostState.dofEnabled, () => { xrPostState.dofEnabled = !xrPostState.dofEnabled; });
+    addRow('Phone-camera realism: LIGHT (no blur)', true, () => { xrPostState.motionBlurEnabled = false; xrPostState.dofEnabled = false; xrPostState.desktopPostEnabled = false; });
     addHeader('Built-in Environments');
     addRow('Default Studio / AR', currentEnv === 'default', () => setEnvironment('default'));
     addRow('Matrix Black', currentEnv === 'matrix_black', () => setEnvironment('matrix_black'));
@@ -2099,7 +2140,11 @@
     document.body.appendChild(btn); realismBtn = btn; updateRealismButtonUI();
   }
   function setRealism(enabled) {
-    realismEnabled = Boolean(enabled); diag.realismEnabled = realismEnabled;
+    realismEnabled = Boolean(enabled);
+    // Lightweight phone-camera look: keep lighting, shadows, subtle grain and edge bleed;
+    // temporal blur and depth-of-field are deliberately disabled for mobile XR.
+    xrPostState.motionBlurEnabled = false; xrPostState.dofEnabled = false; xrPostState.autoFocus = false;
+    xrPostState.desktopPostEnabled = false; diag.realismEnabled = realismEnabled;
     const val = realismEnabled ? 1.0 : 0.0;
     globalRealismUniforms.uRealism.value = val; skyUniforms.uRealism.value = val; studioDeck.uniforms.uRealism.value = val; matrixDeck.uniforms.uRealism.value = val; trainingDeck.uniforms.uRealism.value = val;
     if (!realismEnabled && renderer && origRendererState) {
@@ -2287,11 +2332,19 @@
   let lastXRHeavyUpdate = 0;
   function update(dt, elapsed) {
     const delta = Math.min(0.05, dt || 0.016), now = elapsed || (performance.now() * 0.001);
-    const floorY = getRealFloorY(APP.headPos?.x, APP.headPos?.z); diag.realFloorY = Number(floorY.toFixed(3));
+    const floorY = getRealFloorY(APP.headPos?.x, APP.headPos?.z, undefined, true); diag.realFloorY = Number(floorY.toFixed(3));
     if (APP.headPos) {
       skyDome.position.copy(APP.headPos);
-      studioFloor.position.set(APP.headPos.x, -0.005, APP.headPos.z); matrixFloor.position.set(APP.headPos.x, -0.005, APP.headPos.z); trainingFloor.position.set(APP.headPos.x, -0.005, APP.headPos.z);
-      deckShadowFloor.position.set(APP.headPos.x, -0.002, APP.headPos.z); arFloor.position.set(APP.headPos.x, floorY + 0.001, APP.headPos.z);
+      studioFloor.position.set(APP.headPos.x, floorY - 0.005, APP.headPos.z); matrixFloor.position.set(APP.headPos.x, floorY - 0.005, APP.headPos.z); trainingFloor.position.set(APP.headPos.x, floorY - 0.005, APP.headPos.z);
+      deckShadowFloor.position.set(APP.headPos.x, floorY - 0.002, APP.headPos.z); arFloor.position.set(APP.headPos.x, floorY + 0.001, APP.headPos.z);
+      if (trainingSet.root && Number.isFinite(floorY)) {
+        const dy = floorY - trainingSet.anchorY;
+        if (Math.abs(dy) > 0.0005) {
+          trainingSet.root.position.y += dy;
+          for (const p of trainingSet.props) if (p.group) p.group.position.y += dy;
+          trainingSet.anchorY = floorY;
+        }
+      }
       studioDeck.uniforms.uCenterXZ.value.set(APP.headPos.x, APP.headPos.z); matrixDeck.uniforms.uCenterXZ.value.set(APP.headPos.x, APP.headPos.z); trainingDeck.uniforms.uCenterXZ.value.set(APP.headPos.x, APP.headPos.z);
     }
     skyUniforms.uTime.value = now; studioDeck.uniforms.uTime.value = now; matrixDeck.uniforms.uTime.value = now; trainingDeck.uniforms.uTime.value = now;
@@ -2421,8 +2474,8 @@
     ENV_MODES, setEnvironment, set360Environment, set360VideoEnvironment, setGLBEnvironment, setSplatEnvironment, spawnGaussianSplat, cycleEnvironment,
     getEnvironment: () => currentEnv, onXRModeChange: () => { resetMotionHistory(); syncFloorVisibility(1.0); updateRealismButtonUI(); },
     setRealism, toggleRealism, isRealismEnabled: () => realismEnabled, setSmokeClouds, isSmokeCloudsEnabled: () => smokeEnabled,
-    setXRDOF: (v) => { xrPostState.dofEnabled = Boolean(v); return xrPostState.dofEnabled; },
-    setXRMotionBlur: (v) => { xrPostState.motionBlurEnabled = Boolean(v); return xrPostState.motionBlurEnabled; },
+    setXRDOF: (v) => { xrPostState.dofEnabled = false; xrPostState.autoFocus = false; return false; },
+    setXRMotionBlur: (v) => { xrPostState.motionBlurEnabled = false; return false; },
     setXRPost: (v) => { xrPostState.enabled = Boolean(v); return xrPostState.enabled; },
     setDesktopPost: (v) => { xrPostState.desktopPostEnabled = Boolean(v); return xrPostState.desktopPostEnabled; },
     setAutoFocus: (v) => { xrPostState.autoFocus = Boolean(v); return xrPostState.autoFocus; },
@@ -2433,20 +2486,12 @@
     applyDissolveShader, dissolveAndRemove, materializeObject, dissolveObject, startGenerationFX, stopGenerationFX, update
   };
 
-  createRealismToggleButton(); scanExtendedRepoAssets(); setRealism(false); diag.initialized = true; logDiag('init_complete');
+  createRealismToggleButton(); scanExtendedRepoAssets(); setRealism(true); diag.initialized = true; logDiag('init_complete');
 
   APP.registerAbilityHandler?.('visual_world_fx', async function (text) {
     const low = String(text || '').toLowerCase();
-    if (low.includes('motion blur')) {
-      if (low.includes('off') || low.includes('disable')) { xrPostState.motionBlurEnabled = false; return { ok: true, message: 'Motion Blur: OFF' }; }
-      if (low.includes('on') || low.includes('enable')) { xrPostState.motionBlurEnabled = true; return { ok: true, message: 'Motion Blur: ON' }; }
-      xrPostState.motionBlurEnabled = !xrPostState.motionBlurEnabled; return { ok: true, message: 'Motion Blur: ' + (xrPostState.motionBlurEnabled ? 'ON' : 'OFF') };
-    }
-    if (low.includes('depth of field') || low.includes('depth blur') || low.includes('dof')) {
-      if (low.includes('off') || low.includes('disable')) { xrPostState.dofEnabled = false; return { ok: true, message: 'Depth of Field: OFF' }; }
-      if (low.includes('on') || low.includes('enable')) { xrPostState.dofEnabled = true; return { ok: true, message: 'Depth of Field: ON' }; }
-      xrPostState.dofEnabled = !xrPostState.dofEnabled; return { ok: true, message: 'Depth of Field: ' + (xrPostState.dofEnabled ? 'ON' : 'OFF') };
-    }
+    if (low.includes('motion blur')) { xrPostState.motionBlurEnabled = false; return { ok: true, message: 'Motion Blur is disabled in the lightweight mobile realism profile.' }; }
+    if (low.includes('depth of field') || low.includes('depth blur') || low.includes('dof')) { xrPostState.dofEnabled = false; xrPostState.autoFocus = false; return { ok: true, message: 'Depth blur is disabled in the lightweight mobile realism profile.' }; }
     if (low.includes('focus')) {
       if (low.includes('auto')) return { ok: true, message: 'Focus: auto (' + APP.visual.setFocusDistance('auto') + ')' };
       const fm = low.match(/focus(?:\s+at|\s+distance)?\s+([0-9]+(?:\.[0-9]+)?)/i);
