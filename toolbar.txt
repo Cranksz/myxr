@@ -266,69 +266,134 @@
   // 1. NATIVE 3D VR DRAWING TOOL
   // ====================================================================
   const DRAW_COLORS = ['#00f0b4', '#38bdf8', '#ef4444', '#f59e0b', '#a855f7', '#f8fafc'];
-  const DRAW_SIZES = [
-    { label: 'رفيع', radius: 0.005 },
-    { label: 'متوسط', radius: 0.011 },
-    { label: 'سميك', radius: 0.022 }
-  ];
+  const DRAW_SIZE_MIN = 0.0015;
+  const DRAW_SIZE_MAX = 0.060;
+
+  // Procedural steel/rust surface: no external texture assets required.
+  let DRAW_RUST_TEXTURE = null;
+  function getDrawingRustTexture() {
+    if (DRAW_RUST_TEXTURE) return DRAW_RUST_TEXTURE;
+    const canvas = document.createElement('canvas');
+    canvas.width = canvas.height = 256;
+    const ctx = canvas.getContext('2d');
+    const img = ctx.createImageData(256, 256);
+    for (let y = 0; y < 256; y++) for (let x = 0; x < 256; x++) {
+      const i = (y * 256 + x) * 4;
+      const n = (Math.sin(x * 0.113 + Math.sin(y * 0.071) * 2.4) + Math.sin(y * 0.137 + x * 0.031) + Math.sin((x + y) * 0.047)) / 3;
+      const grain = ((x * 37 + y * 71 + x * y * 13) % 29) / 29;
+      const spot = Math.max(0, Math.min(1, (n * 0.55 + grain * 0.52 - 0.48) * 3.2));
+      const rust = spot > 0.18;
+      const steel = 105 + Math.round((n + 1) * 17 + grain * 15);
+      img.data[i] = rust ? 94 + Math.round(86 * spot) : steel;
+      img.data[i + 1] = rust ? 38 + Math.round(48 * spot) : steel + 4;
+      img.data[i + 2] = rust ? 16 + Math.round(19 * spot) : steel + 8;
+      img.data[i + 3] = 255;
+    }
+    ctx.putImageData(img, 0, 0);
+    DRAW_RUST_TEXTURE = new THREE.CanvasTexture(canvas);
+    DRAW_RUST_TEXTURE.wrapS = DRAW_RUST_TEXTURE.wrapT = THREE.RepeatWrapping;
+    DRAW_RUST_TEXTURE.repeat.set(2.5, 1);
+    DRAW_RUST_TEXTURE.colorSpace = THREE.SRGBColorSpace;
+    DRAW_RUST_TEXTURE.needsUpdate = true;
+    return DRAW_RUST_TEXTURE;
+  }
 
   const vrDraw = {
     enabled: false,
     colorIdx: 0,
-    sizeIdx: 1,
+    brushRadius: 0.011,
     strokes: [],
     activeByHand: new Map(),
+    sessionByHand: new Map(),
+    sessionEntities: new Map(),
+    nextSessionId: 1,
     getColor() { return DRAW_COLORS[this.colorIdx % DRAW_COLORS.length]; },
-    getRadius() { return DRAW_SIZES[this.sizeIdx % DRAW_SIZES.length].radius; },
-    getSizeLabel() { return DRAW_SIZES[this.sizeIdx % DRAW_SIZES.length].label; },
+    getRadius() { return this.brushRadius; },
+    getSizeLabel() { return (this.brushRadius * 2000).toFixed(1) + ' mm'; },
+    setBrushRadius(value) {
+      this.brushRadius = Math.max(DRAW_SIZE_MIN, Math.min(DRAW_SIZE_MAX, Number(value) || 0.011));
+    },
     cycleColor() { this.colorIdx = (this.colorIdx + 1) % DRAW_COLORS.length; },
     setColor(idx) { this.colorIdx = ((idx % DRAW_COLORS.length) + DRAW_COLORS.length) % DRAW_COLORS.length; },
-    cycleSize() { this.sizeIdx = (this.sizeIdx + 1) % DRAW_SIZES.length; },
+    cycleSize() {
+      const presets = [0.003, 0.006, 0.011, 0.022, 0.038, 0.055];
+      let nearest = 0;
+      for (let i = 1; i < presets.length; i++) if (Math.abs(presets[i] - this.brushRadius) < Math.abs(presets[nearest] - this.brushRadius)) nearest = i;
+      this.setBrushRadius(presets[(nearest + 1) % presets.length]);
+    },
     toggle() {
       this.enabled = !this.enabled;
       if (!this.enabled) for (const hk of Array.from(this.activeByHand.keys())) this.finishStroke(hk);
       if (typeof APP.setDrawingMode === 'function') { try { APP.setDrawingMode(this.enabled); } catch (_) {} }
       APP.ui?.toast?.('الرسم بالهواء: ' + (this.enabled ? 'مُفعّل (اضغط الزناد أو اقرص للرسم)' : 'متوقف'), 2200);
     },
-    startStroke(handKey, pt) {
+    startStroke(handKey, pt, sessionId = null) {
+      if (!sessionId) {
+        sessionId = 'draw-session-' + this.nextSessionId++;
+        this.sessionByHand.set(handKey, sessionId);
+        this.sessionEntities.set(sessionId, []);
+      }
       const grp = new THREE.Group();
       grp.name = 'VR_Stroke_' + (this.strokes.length + 1);
-      const col = new THREE.Color(this.getColor());
-      const mat = new THREE.MeshStandardMaterial({ color: col, roughness: 0.35, metalness: 0.25 });
+      const mat = new THREE.MeshPhysicalMaterial({
+        color: new THREE.Color(this.getColor()), map: getDrawingRustTexture(), bumpMap: getDrawingRustTexture(),
+        bumpScale: 0.0018, roughness: 0.34, metalness: 0.76, clearcoat: 0.18, clearcoatRoughness: 0.32
+      });
       const mesh = new THREE.Mesh(new THREE.BufferGeometry(), mat);
-      mesh.castShadow = true; grp.add(mesh); APP.scene.add(grp);
-      this.activeByHand.set(handKey, { group: grp, mesh, mat, radius: this.getRadius(), points: [pt.clone()] });
+      mesh.castShadow = true; mesh.receiveShadow = true; grp.add(mesh); APP.scene.add(grp);
+      this.activeByHand.set(handKey, { group: grp, mesh, mat, radius: this.getRadius(), points: [pt.clone()], sessionId });
     },
     extendStroke(handKey, pt) {
       const st = this.activeByHand.get(handKey);
       if (!st) return;
       const last = st.points[st.points.length - 1];
-      if (last.distanceTo(pt) < Math.max(0.012, st.radius * 1.1)) return;
+      if (last.distanceTo(pt) < Math.max(0.004, st.radius * 0.65)) return;
       st.points.push(pt.clone());
       if (st.points.length >= 2) {
         const curve = new THREE.CatmullRomCurve3(st.points);
-        const newGeo = new THREE.TubeGeometry(curve, Math.min(180, st.points.length * 4), st.radius, 12, false);
+        const newGeo = new THREE.TubeGeometry(curve, Math.min(220, st.points.length * 4), st.radius, 12, false);
         st.mesh.geometry.dispose(); st.mesh.geometry = newGeo;
       }
-      if (st.points.length >= 140) { const tail = pt.clone(); this.finishStroke(handKey); this.startStroke(handKey, tail); }
+      // Keep every auto-split segment locked to the same drawing session.
+      if (st.points.length >= 140) {
+        const tail = pt.clone(), sessionId = st.sessionId;
+        this.finishStroke(handKey, true);
+        this.startStroke(handKey, tail, sessionId);
+      }
     },
-    finishStroke(handKey) {
+    finishStroke(handKey, keepSession = false) {
       const st = this.activeByHand.get(handKey);
       this.activeByHand.delete(handKey);
-      if (!st) return;
-      if (st.points.length < 2) {
-        st.mesh.geometry.dispose(); st.mat.dispose();
-        if (st.group.parent) st.group.parent.remove(st.group);
-        return;
+      const sessionId = st?.sessionId || this.sessionByHand.get(handKey);
+      if (st) {
+        if (st.points.length < 2) {
+          st.mesh.geometry.dispose(); st.mat.dispose();
+          if (st.group.parent) st.group.parent.remove(st.group);
+        } else {
+          const box = new THREE.Box3().setFromObject(st.group), center = new V3();
+          box.getCenter(center); st.mesh.geometry.translate(-center.x, -center.y, -center.z);
+          st.group.position.copy(center);
+          const ent = APP.registerEntity ? APP.registerEntity(st.group, {
+            name: st.group.name, category: 'drawing', isPen: false, grabbable: false, holdable: false,
+            hasGravity: !!APP.drawingGravity, physics: { enabled: !!APP.drawingGravity, gravity: !!APP.drawingGravity }
+          }) : { group: st.group, category: 'drawing' };
+          // Enforce the lock even if registerEntity applies defaults.
+          ent.category = 'drawing'; ent.grabbable = false; ent.holdable = false; ent._drawingLocked = true;
+          ent._drawingSessionId = sessionId;
+          this.strokes.push(ent);
+          if (!this.sessionEntities.has(sessionId)) this.sessionEntities.set(sessionId, []);
+          this.sessionEntities.get(sessionId).push(ent);
+        }
       }
-      const box = new THREE.Box3().setFromObject(st.group), center = new V3();
-      box.getCenter(center); st.mesh.geometry.translate(-center.x, -center.y, -center.z);
-      st.group.position.copy(center);
-      const ent = APP.registerEntity ? APP.registerEntity(st.group, {
-        name: st.group.name, category: 'drawing', isPen: false, grabbable: true, holdable: true,
-        hasGravity: !!APP.drawingGravity, physics: { enabled: !!APP.drawingGravity, gravity: !!APP.drawingGravity }
-      }) : { group: st.group };
-      this.strokes.push(ent);
+      if (!keepSession && sessionId) {
+        // Unlock only after the input has been released; block same-frame reacquisition.
+        for (const ent of this.sessionEntities.get(sessionId) || []) {
+          ent._drawingLocked = false; ent.grabbable = true; ent.holdable = true;
+        }
+        this.sessionEntities.delete(sessionId);
+        this.sessionByHand.delete(handKey);
+        APP._drawingGrabBlockUntil = Date.now() + 220;
+      }
     },
     undo() {
       const last = this.strokes.pop();
@@ -345,6 +410,7 @@
         if (APP.removeEntity && st.id) APP.removeEntity(st, false);
         else if (st.group?.parent) st.group.parent.remove(st.group);
       }
+      this.sessionEntities.clear(); this.sessionByHand.clear();
       try { APP.clearDrawings?.(); } catch (_) {}
       APP.ui?.toast?.('تم مسح الرسومات.', 1600);
     },
@@ -359,6 +425,8 @@
       APP.registerEntity?.(penG, { name: 'قلم ثلاثي الأبعاد', category: 'tool', isPen: true, grabbable: true, holdable: true, physics: { enabled: false } });
     },
     update(isMenuBlockedFn) {
+      APP._drawingHands = APP._drawingHands || new Set();
+      APP._drawingHands.clear();
       if (!this.enabled) return;
       for (const [hk, hand] of Object.entries(APP.hands || {})) {
         if (!hand || !hand.active || (isMenuBlockedFn && isMenuBlockedFn(hk))) { this.finishStroke(hk); continue; }
@@ -369,6 +437,7 @@
         else if (hand.rayOrigin && hand.rayDir) tipPt = hand.rayOrigin.clone().addScaledVector(hand.rayDir.clone().normalize(), 0.06);
         else if (hand.pos) tipPt = hand.pos;
         if (drawingNow && tipPt) {
+          APP._drawingHands.add(hk);
           if (!this.activeByHand.has(hk)) this.startStroke(hk, tipPt);
           else this.extendStroke(hk, tipPt);
         } else this.finishStroke(hk);
@@ -965,17 +1034,29 @@
           active: !!APP.drawingGravity, fontSize: 20, action: () => APP.setDrawingGravity?.(!APP.drawingGravity)
         });
 
-        paintHoloBtn(b, 'md_size', px + bw + g, 256, bw, bh, '📏 سمك الخط: ' + vrDraw.getSizeLabel(), {
-          fontSize: 20, action: () => vrDraw.cycleSize()
+        // Tap anywhere along this continuous slider to set brush radius.
+        const bx = 34, by = 264, sliderW = 612, sliderH = 42;
+        const ratio = (vrDraw.getRadius() - DRAW_SIZE_MIN) / (DRAW_SIZE_MAX - DRAW_SIZE_MIN);
+        drawChamferRect(b.ctx, bx, by, sliderW, sliderH, 12, 'rgba(8,25,40,.92)', '#38bdf8', 2.5);
+        b.ctx.fillStyle = 'rgba(0,245,160,.24)';
+        b.ctx.fillRect(bx + 12, by + 17, (sliderW - 24) * ratio, 8);
+        b.ctx.beginPath(); b.ctx.arc(bx + 12 + (sliderW - 24) * ratio, by + 21, 11, 0, Math.PI * 2);
+        b.ctx.fillStyle = '#e2e8f0'; b.ctx.fill(); b.ctx.strokeStyle = '#00f5a0'; b.ctx.lineWidth = 3; b.ctx.stroke();
+        drawText(b.ctx, 'رفيع', bx + 16, by + 36, 'left', 60);
+        drawText(b.ctx, 'سميك', bx + sliderW - 16, by + 36, 'right', 60);
+        drawText(b.ctx, 'حجم الفرشاة: ' + vrDraw.getSizeLabel(), 340, by - 8, 'center', 300);
+        b.addZone('md_brush_slider', bx, by, sliderW, sliderH, (uHit) => {
+          const pxHit = Math.max(0, Math.min(1, (uHit * 680 - bx) / sliderW));
+          vrDraw.setBrushRadius(DRAW_SIZE_MIN + pxHit * (DRAW_SIZE_MAX - DRAW_SIZE_MIN));
         });
-        paintHoloBtn(b, 'md_pen', px, 256, bw, bh, '🖊️ إحضار قلم 3D', {
+        paintHoloBtn(b, 'md_pen', px, 320, bw, 72, '🖊️ إحضار قلم 3D', {
           fontSize: 20, action: () => vrDraw.spawnPen()
         });
 
-        paintHoloBtn(b, 'md_undo', px + bw + g, 354, bw, bh, '↶ تراجع عن آخر خط', {
+        paintHoloBtn(b, 'md_undo', px + bw + g, 404, bw, 72, '↶ تراجع عن آخر خط', {
           fontSize: 20, action: () => vrDraw.undo()
         });
-        paintHoloBtn(b, 'md_clr', px, 354, bw, bh, '🗑️ مسح الرسومات', {
+        paintHoloBtn(b, 'md_clr', px, 404, bw, 72, '🗑️ مسح الرسومات', {
           warn: true, fontSize: 20, action: () => vrDraw.clearAll()
         });
       }
@@ -1735,6 +1816,17 @@
         colRow.appendChild(sw);
       });
       card.appendChild(colRow);
+      const brushBox = document.createElement('label');
+      brushBox.style.cssText = 'display:flex;align-items:center;gap:10px;width:100%;padding:7px 9px;margin:2px 0 8px;border:1px solid rgba(56,189,248,.35);border-radius:10px;background:rgba(8,25,40,.72);color:#dbeafe;font-size:12px;';
+      const brushText = document.createElement('span');
+      brushText.textContent = 'حجم الفرشاة: ' + vrDraw.getSizeLabel();
+      brushText.style.minWidth = '112px';
+      const brushRange = document.createElement('input');
+      brushRange.type = 'range'; brushRange.min = String(DRAW_SIZE_MIN); brushRange.max = String(DRAW_SIZE_MAX);
+      brushRange.step = '0.0005'; brushRange.value = String(vrDraw.getRadius());
+      brushRange.style.cssText = 'flex:1;min-width:90px;accent-color:#00f5a0;';
+      brushRange.oninput = () => { vrDraw.setBrushRadius(brushRange.value); brushText.textContent = 'حجم الفرشاة: ' + vrDraw.getSizeLabel(); };
+      brushBox.append(brushText, brushRange); card.appendChild(brushBox);
       grid.append(
         mk2DBtn('✏️ الرسم بالهواء: ' + (vrDraw.enabled ? 'تشغيل' : 'إيقاف'), vrDraw.enabled, false, () => vrDraw.toggle()),
         mk2DBtn('🪨 جاذبية الرسم: ' + (APP.drawingGravity ? 'تشغيل' : 'إيقاف'), !!APP.drawingGravity, false, () => APP.setDrawingGravity?.(!APP.drawingGravity)),
