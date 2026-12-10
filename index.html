@@ -319,11 +319,8 @@
     });
     physicsWorld.broadphase = new CANNON.SAPBroadphase(physicsWorld);
     physicsWorld.allowSleep = true;
-    // Split solver resolves resting piles island-by-island: steadier stacks and less work per step
-    const gsSolver = new CANNON.GSSolver();
-    gsSolver.iterations = 12;
-    gsSolver.tolerance = 0.001;
-    physicsWorld.solver = new CANNON.SplitSolver(gsSolver);
+    physicsWorld.solver.iterations = 12;
+    physicsWorld.solver.tolerance = 0.001;
 
     const physDefaultMat = new CANNON.Material('default');
     const physFloorMat = new CANNON.Material('floor');
@@ -343,6 +340,7 @@
     // Physics always advances in fixed 60 Hz steps; meshes are drawn between the last two physics states (interpolation),
     // so motion stays smooth whatever the headset/display refresh rate is.
     const PHYS_DT = 1 / 60;
+    const PHYS_INTERP = new URLSearchParams(location.search).get('interp') !== '0';
     let physAcc = 0;
     let physAlpha = 1;
     const floorBody = new CANNON.Body({ mass: 0, material: physFloorMat });
@@ -734,6 +732,17 @@
       return { size, localCenter, minY, hasSphereGeo, hasCylinderGeo };
     }
 
+    let _cylAlongZ = null;
+    function cylinderIsAlongZ() {
+      if (_cylAlongZ === null) {
+        const t = new CANNON.Cylinder(1, 1, 4, 8);
+        let zMin = Infinity, zMax = -Infinity, yMin = Infinity, yMax = -Infinity;
+        for (const v of t.vertices) { zMin = Math.min(zMin, v.z); zMax = Math.max(zMax, v.z); yMin = Math.min(yMin, v.y); yMax = Math.max(yMax, v.y); }
+        _cylAlongZ = (zMax - zMin) > (yMax - yMin);
+      }
+      return _cylAlongZ;
+    }
+
     function attachCannonBodyToEntity(ent) {
       if (!ent || !ent.group || !ent.physics?.enabled) return null;
       if (ent.physics.body) {
@@ -777,8 +786,9 @@
         body.addShape(new CANNON.Sphere(Math.max(0.025, maxD * 0.5)));
       } else if (isCylinder) {
         const r = Math.max(0.02, Math.max(sx, sz) * 0.5);
-        // cannon-es cylinders run along local Z; rotate so they stand upright like the mesh (was lying on their side)
-        body.addShape(new CANNON.Cylinder(r, r, sy, 12), new CANNON.Vec3(0, 0, 0), new CANNON.Quaternion().setFromEuler(Math.PI / 2, 0, 0));
+        const cyl = new CANNON.Cylinder(r, r, sy, 12);
+        if (cylinderIsAlongZ()) body.addShape(cyl, new CANNON.Vec3(0, 0, 0), new CANNON.Quaternion().setFromEuler(Math.PI / 2, 0, 0));
+        else body.addShape(cyl);
       } else {
         body.addShape(new CANNON.Box(new CANNON.Vec3(sx * 0.5, sy * 0.5, sz * 0.5)));
       }
@@ -832,7 +842,7 @@
       // Interpolate between the last two physics states so motion is smooth between 60 Hz steps
       const pp = ent.physics._prevPos, pq = ent.physics._prevQuat;
       const cp = body.position, cq = body.quaternion;
-      if (pp && pq && physAlpha < 1) {
+      if (PHYS_INTERP && pp && pq && physAlpha < 1) {
         _rbIPos.set(pp.x + (cp.x - pp.x) * physAlpha, pp.y + (cp.y - pp.y) * physAlpha, pp.z + (cp.z - pp.z) * physAlpha);
         _rbIQuat.copy(pq).slerp(_rbCurQuat.set(cq.x, cq.y, cq.z, cq.w), physAlpha);
       } else {
@@ -3241,11 +3251,20 @@
             physicsWorld.addBody(b);
             xrPlaneBodies.push(b);
           } else {
-            b.shapes[0].halfExtents.set(hx, 0.025, hz);
-            b.shapes[0].updateConvexPolyhedronRepresentation?.();
-            b.updateBoundingRadius();
+            const he = b.shapes[0].halfExtents;
+            if (Math.abs(he.x - hx) > 0.02 || Math.abs(he.z - hz) > 0.02) {
+              he.set(hx, 0.025, hz);
+              b.shapes[0].updateConvexPolyhedronRepresentation?.();
+              b.updateBoundingRadius();
+              b.aabbNeedsUpdate = true;
+            }
           }
-          b.position.set((p.box.min.x + p.box.max.x) * 0.5, p.pos.y - 0.025, (p.box.min.z + p.box.max.z) * 0.5);
+          const tx = (p.box.min.x + p.box.max.x) * 0.5, ty = p.pos.y - 0.025, tz = (p.box.min.z + p.box.max.z) * 0.5;
+          if (!b._placed || Math.abs(b.position.x - tx) > 0.01 || Math.abs(b.position.y - ty) > 0.005 || Math.abs(b.position.z - tz) > 0.01) {
+            b.position.set(tx, ty, tz);
+            b._placed = true;
+            b.aabbNeedsUpdate = true;
+          }
         }
       } else if (xrPlaneBodies.length) {
         while (xrPlaneBodies.length) {
@@ -3285,10 +3304,14 @@
           const pen = minR - Math.sqrt(dSq);
           const pbody = ent.physics.body;
           if (pbody && pbody.type === CANNON.Body.DYNAMIC) {
-            const sp = Math.min(1.5, pen * 6);
-            pbody.velocity.x += _capToC.x * sp;
-            pbody.velocity.y += _capToC.y * sp;
-            pbody.velocity.z += _capToC.z * sp;
+            const want = Math.min(1.5, pen * 6);
+            const vn = pbody.velocity.x * _capToC.x + pbody.velocity.y * _capToC.y + pbody.velocity.z * _capToC.z;
+            if (vn < want) {
+              const d = want - vn;
+              pbody.velocity.x += _capToC.x * d;
+              pbody.velocity.y += _capToC.y * d;
+              pbody.velocity.z += _capToC.z * d;
+            }
             pbody.wakeUp();
           }
           _objCenter.addScaledVector(_capToC, pen);
@@ -3399,9 +3422,6 @@
         if (!ent.physics.gravity) {
           body.linearDamping = 0.65;
           body.angularDamping = 0.65;
-          if (body.sleepState !== CANNON.Body.SLEEPING) {
-            body.force.y += body.mass * 9.81;
-          }
         } else {
           body.linearDamping = 0.06;
           body.angularDamping = 0.16;
@@ -3418,6 +3438,13 @@
           if (pb && pe.physics._prevPos) {
             pe.physics._prevPos.set(pb.position.x, pb.position.y, pb.position.z);
             pe.physics._prevQuat.set(pb.quaternion.x, pb.quaternion.y, pb.quaternion.z, pb.quaternion.w);
+          }
+        }
+        for (let i = 0; i < APP.entities.length; i++) {
+          const le = APP.entities[i];
+          const lb = le.physics?.body;
+          if (lb && lb.type === CANNON.Body.DYNAMIC && le.physics.enabled && !le.physics.gravity && lb.sleepState !== CANNON.Body.SLEEPING) {
+            lb.force.y += lb.mass * 9.81;
           }
         }
         physicsWorld.step(PHYS_DT);
