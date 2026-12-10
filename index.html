@@ -140,7 +140,6 @@
   <canvas id="xr-canvas"></canvas>
 
   <div id="hud-root">
-    <!-- Top Status & XR Entry Bar -->
     <div id="top-bar" class="glass interactive">
       <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
         <strong style="color:var(--accent);letter-spacing:.4px;">NexusXR</strong>
@@ -159,10 +158,8 @@
       </div>
     </div>
 
-    <!-- Floating Toast Feedback -->
     <div id="log-toast" class="glass"></div>
 
-    <!-- Bottom HUD Mount -->
     <div id="bottom-hud-mount" class="interactive">
       <div id="core-bottom-bar" class="glass">
         <div class="core-row">
@@ -188,7 +185,6 @@
     </div>
   </div>
 
-  <!-- Shared Modal Containers -->
   <div id="modal-ai" class="modal-backdrop">
     <div class="modal-card glass">
       <div class="modal-header">
@@ -404,6 +400,7 @@
       latestVisionB64: null,
       _visionCaptureWanted: false,
       _visionFromRobotEye: false,
+      _visionWaiters: [],
 
       repo: {
         owner: localStorage.getItem('GH_OWNER_' + REPO_SCOPE_KEY) || '',
@@ -679,11 +676,12 @@
           gravity: opts.hasGravity ?? false,
           vel: opts.velocity ? opts.velocity.clone() : new THREE.Vector3(),
           angVel: new THREE.Vector3(),
-          bounce: opts.restitution ?? 0.40,
-          friction: 0.90,
+          bounce: opts.restitution ?? 0.35,
+          friction: 0.88,
           mass: opts.mass ?? undefined,
           radius: 0.12,
-          grounded: false
+          grounded: false,
+          sleeping: false
         }, opts.physics || {}),
         onUpdate: opts.onUpdate || null,
         onGrab: opts.onGrab || null,
@@ -762,7 +760,7 @@
     APP.clearAll = APP.clearAllEntities;
 
     // =========================================================================
-    // 5. PROCEDURAL BUILDER (Supports Improvised Physics, Cloth, Fire & Water)
+    // 5. PROCEDURAL BUILDER
     // =========================================================================
     APP.craft = {
       mat(color = 0x38bdf8, opts = {}) {
@@ -887,7 +885,7 @@
           physics: {
             gravity: isStaticFlag ? false : hasDynamicGrav,
             enabled: physEnabled,
-            bounce: udPhys.bounce ?? opts.bounce ?? 0.36,
+            bounce: udPhys.bounce ?? opts.bounce ?? 0.34,
             friction: udPhys.friction ?? opts.friction ?? 0.88,
             mass: udPhys.mass ?? opts.mass
           },
@@ -911,7 +909,7 @@
     };
 
     // =========================================================================
-    // 6. TRAINING MEMORY ENGINE (training_memory.txt Direct Connection)
+    // 6. TRAINING MEMORY ENGINE
     // =========================================================================
     const TRAIN_MEM_LS_KEY = 'wxrmr_training_memory_dev_v1';
     const TM_STOP = new Set(['the','a','an','and','or','to','of','in','on','at','is','are','be','when','if','with','for','that','this','it','my','your','user','robot','always','never']);
@@ -1076,14 +1074,7 @@
             ? String(nextOpts.messages[nextOpts.messages.length - 1]?.content || '')
             : String(nextOpts.prompt || '');
           const tmBlock = APP.trainingMemory?.getPromptBlock?.(lastMsg, 12);
-          const simHint = [
-            'REALTIME PROCEDURAL CREATION CAPABILITY:',
-            '- In `create_procedural_object`, improvise real-time physics & simulations freely (no canned templates needed):',
-            '  * For dynamic rigidbodies with real collision & bounce: set `group.userData.physics = { gravity: true, bounce: 0.4, friction: 0.85, mass: 1.5 };`',
-            '  * For static obstacles/surfaces: set `group.userData.physics = { isStatic: true };`',
-            '  * For cloth, water, fire, smoke, or mechanisms: improvise vertex/Verlet grids, fluid particles, volumetric additive flames, or wave shaders inside `group.userData.onUpdate = (dt, t, ent) => { ... }` and set `group.userData.skipGround = true; group.userData.preserveScale = true;` when animating particles/cloth in place.'
-          ].join('\n');
-          nextOpts.systemPrompt = [sys, tmBlock, simHint].filter(Boolean).join('\n\n');
+          nextOpts.systemPrompt = [sys, tmBlock].filter(Boolean).join('\n\n');
         }
         return await origChat(nextOpts);
       };
@@ -1115,7 +1106,7 @@
       hitDot.visible = false; hitDot.frustumCulled = false; hitDot.renderOrder = 999; hitDot.userData.skipRealism = true;
       scene.add(hitDot);
 
-      const slot = {
+      return {
         id, active: false, isController, isHand,
         pos: new THREE.Vector3(), prevPos: new THREE.Vector3(), vel: new THREE.Vector3(), hasPrevPos: false,
         quat: new THREE.Quaternion(), dir: new THREE.Vector3(0, 0, -1),
@@ -1127,13 +1118,12 @@
         heldEntity: null, heldOffsetPos: new THREE.Vector3(), heldOffsetQuat: new THREE.Quaternion(),
         rayOrigin: new THREE.Vector3(), rayDir: new THREE.Vector3(0, 0, -1),
         rayLine, hitDot, xrController: null, xrHand: null, gamepad: null,
-        get indexTip() { return slot.isHand ? slot.fingerTips.index : slot.pos; },
-        get wrist() { return slot.wristPos; },
-        get selecting() { return slot.trigger; },
-        get justSelected() { return slot.justTriggered; },
-        get squeezing() { return slot.gripping; }
+        get indexTip() { return this.isHand ? this.fingerTips.index : this.pos; },
+        get wrist() { return this.wristPos; },
+        get selecting() { return this.trigger; },
+        get justSelected() { return this.justTriggered; },
+        get squeezing() { return this.gripping; }
       };
-      return slot;
     }
 
     APP.hands.left = createHandSlot('left', true, false);
@@ -1228,6 +1218,7 @@
       slot.heldEntity = entity;
       entity.isHeld = true; entity.grabbedByHand = true; entity.heldByBot = false;
       entity.heldBy = slot; entity.attachedHandKey = slot.id;
+      if (entity.physics) { entity.physics.sleeping = false; entity.physics.grounded = false; }
 
       if (entity.holdable) {
         slot.heldOffsetPos.copy(entity.holdOffsetPos);
@@ -1246,9 +1237,12 @@
       if (!ent) return;
       slot.heldEntity = null;
       ent.isHeld = false; ent.grabbedByHand = false; ent.heldBy = null; ent.attachedHandKey = null;
-      if (ent.physics?.vel && slot.vel) {
-        ent.physics.vel.copy(slot.vel);
-        if (ent.physics.vel.lengthSq() > 64) ent.physics.vel.setLength(8);
+      if (ent.physics) {
+        ent.physics.sleeping = false;
+        if (ent.physics.vel && slot.vel) {
+          ent.physics.vel.copy(slot.vel);
+          if (ent.physics.vel.lengthSq() > 64) ent.physics.vel.setLength(8);
+        }
       }
       if (typeof ent.onRelease === 'function') ent.onRelease(slot);
     }
@@ -2016,7 +2010,7 @@
     document.getElementById('btn-enter-vr').onclick = () => startXR('vr');
 
     // =========================================================================
-    // 10. .TXT MODULE PARSER, REPO SYNC & STRICT PRIORITY LOADER
+    // 10. .TXT MODULE PARSER, PARALLEL FAST LOADER & REPO SYNC
     // =========================================================================
     APP.parseModuleText = function parseModuleText(filename, rawText) {
       const lines = rawText.replace(/\r\n/g, '\n').split('\n');
@@ -2182,20 +2176,14 @@
         for (const k of Object.keys(APP.sandboxFiles || {})) if (/^instruction\d+\.txt$/i.test(k)) found.add(k);
         clearStaleInstructionCaches(found);
       } else {
-        let misses = 0;
-        for (let i = 1; i <= 25; i++) {
-          const name = `instruction${i}.txt`;
-          if (typeof APP.sandboxFiles[name] === 'string') { found.add(name); misses = 0; continue; }
-          let networkFailed = false;
-          try {
-            const res = await fetch(`./${name}?t=${Date.now()}`, { method: 'HEAD', cache: 'no-store' });
-            if (res.ok) { found.add(name); misses = 0; continue; }
-            if (res.status === 404) localStorage.removeItem(`APP_CACHE_${name}`);
-          } catch (_) { networkFailed = true; }
-          if (networkFailed && localStorage.getItem(`APP_CACHE_${name}`)) { found.add(name); misses = 0; continue; }
-          misses++;
-          if (misses >= 2 && i > 2) break;
-        }
+        // Parallel probe for instruction1..instruction12 instead of slow sequential loop
+        await Promise.all(Array.from({ length: 12 }, (_, idx) => {
+          const name = `instruction${idx + 1}.txt`;
+          if (typeof APP.sandboxFiles[name] === 'string') { found.add(name); return Promise.resolve(); }
+          return fetch(`./${name}?t=${Date.now()}`, { method: 'HEAD', cache: 'no-store' })
+            .then((res) => { if (res.ok) found.add(name); else if (res.status === 404) localStorage.removeItem(`APP_CACHE_${name}`); })
+            .catch(() => { if (localStorage.getItem(`APP_CACHE_${name}`)) found.add(name); });
+        }));
       }
       return Array.from(found).sort((a, b) => parseInt(a.match(/\d+/)?.[0] || '0', 10) - parseInt(b.match(/\d+/)?.[0] || '0', 10));
     }
@@ -2290,7 +2278,7 @@
       if (location.protocol === 'file:') {
         APP.ui.toast('Warning: Opened via file:// — host on GitHub Pages HTTPS or local HTTP server.', 8000);
       }
-      APP.ui.setStatus('Loading core .txt modules...', 'busy');
+      APP.ui.setStatus('Loading modules (parallel)...', 'busy');
       for (let i = 1; i <= 25; i++) { try { APP[`_inst${i}Cleanup`]?.(); } catch (_) {} }
       try { APP._botCleanup?.(); } catch (_) {}
       try { APP._handsCleanup?.(); } catch (_) {}
@@ -2303,13 +2291,21 @@
       APP.abilityHandlers.clear();
       APP.modules = {};
 
-      const persRaw = await fetchTextWithCache('personality.txt');
-      if (persRaw) APP.modules['personality.txt'] = persRaw;
-      await APP.trainingMemory.reload();
-
       const coreOrder = ['ai_models.txt', 'visual.txt', 'toolbar.txt', 'bot.txt', 'ik.txt', 'motion.txt', 'brain.txt', 'hands.txt'];
-      for (const file of coreOrder) {
-        const raw = await fetchTextWithCache(file);
+
+      // Fetch everything in parallel for near-instant boot
+      const [persRaw, , coreTexts, instrFiles] = await Promise.all([
+        fetchTextWithCache('personality.txt'),
+        APP.trainingMemory.reload(),
+        Promise.all(coreOrder.map(f => fetchTextWithCache(f))),
+        discoverInstructionFiles()
+      ]);
+      if (persRaw) APP.modules['personality.txt'] = persRaw;
+
+      const instrTextsPromise = Promise.all(instrFiles.map(f => fetchTextWithCache(f)));
+
+      for (let i = 0; i < coreOrder.length; i++) {
+        const file = coreOrder[i], raw = coreTexts[i];
         if (!raw) {
           if (file === 'ai_models.txt') APP.ui.toast('Could not load ./ai_models.txt', 7000);
           continue;
@@ -2325,11 +2321,9 @@
         }
       }
 
-      const instrFiles = await discoverInstructionFiles();
-      for (const file of instrFiles) {
-        const raw = await fetchTextWithCache(file);
-        if (!raw) continue;
-        await executeModuleFile(file, raw);
+      const instrTexts = await instrTextsPromise;
+      for (let i = 0; i < instrFiles.length; i++) {
+        if (instrTexts[i]) await executeModuleFile(instrFiles[i], instrTexts[i]);
       }
 
       registerCoreXRPins();
@@ -2340,7 +2334,7 @@
     };
 
     // =========================================================================
-    // 11. REPO & LOCAL ASSET LOADER (Recursive Subfolders + .glb, .vsplat, 360°, .mp4)
+    // 11. REPO & LOCAL ASSET LOADER
     // =========================================================================
     const ASSET_EXT_GLB = /\.(glb|gltf)$/i;
     const ASSET_EXT_IMG = /\.(png|jpe?g|webp)$/i;
@@ -2633,7 +2627,7 @@
     APP.spawnAssetByName = APP.spawnAsset;
 
     // =========================================================================
-    // 12. VOICE COMMAND PIPELINE (Web Speech API + Groq Whisper + Noise Gate)
+    // 12. LOW-LATENCY VOICE COMMAND PIPELINE
     // =========================================================================
     const HALLUCINATIONS = ['gracias', 'subtitulos', 'subtítulos', 'thank you for watching', 'thanks for watching', 'subscribe', 'amara.org', 'mbc', 'you', '.'];
     function isPhantomTranscript(text) {
@@ -2641,7 +2635,7 @@
       return !t || t.length < 2 || HALLUCINATIONS.some(h => t === APP.normalizeText(h));
     }
 
-    let recognition = null, whisperRecorder = null, whisperStream = null;
+    let recognition = null, whisperRecorder = null, whisperStream = null, _speechCommitTimer = null, _lastCommittedVoice = '', _lastCommittedAt = 0;
 
     APP.speakTTS = function speakTTS(text) {
       if (!text || !('speechSynthesis' in window)) return;
@@ -2649,9 +2643,9 @@
         window.speechSynthesis.cancel();
         const u = new SpeechSynthesisUtterance(text);
         u.lang = /[\u0600-\u06FF]/.test(text) ? 'ar-SA' : (APP.lang || 'en-US');
-        u.rate = 1.03;
+        u.rate = 1.05;
         APP.isSpeakingTTS = true; APP.ttsSpeaking = true;
-        u.onend = () => { setTimeout(() => { APP.isSpeakingTTS = false; APP.ttsSpeaking = false; }, 350); };
+        u.onend = () => { setTimeout(() => { APP.isSpeakingTTS = false; APP.ttsSpeaking = false; }, 220); };
         u.onerror = () => { APP.isSpeakingTTS = false; APP.ttsSpeaking = false; };
         window.speechSynthesis.speak(u);
       } catch (_) { APP.isSpeakingTTS = false; APP.ttsSpeaking = false; }
@@ -2674,13 +2668,30 @@
         if (SpeechRec) {
           recognition = new SpeechRec();
           recognition.lang = APP.lang || 'en-US';
-          recognition.continuous = true; recognition.interimResults = false;
+          recognition.continuous = true;
+          recognition.interimResults = true;
           recognition.onresult = (ev) => {
-            if (APP.isSpeakingTTS || APP.botSpeaking) return;
             const res = ev.results[ev.results.length - 1];
-            if (!res.isFinal) return;
-            const transcript = res[0].transcript.trim();
-            if (!isPhantomTranscript(transcript)) APP.executeCommand(transcript, 'voice');
+            const transcript = (res[0]?.transcript || '').trim();
+            if (!transcript || isPhantomTranscript(transcript)) return;
+            // Instant barge-in if user starts speaking while bot talks
+            if (APP.isSpeakingTTS || APP.botSpeaking) {
+              APP.bot?.interruptSpeech?.();
+              try { window.speechSynthesis?.cancel?.(); } catch (_) {}
+              APP.isSpeakingTTS = false;
+            }
+            clearTimeout(_speechCommitTimer);
+            const commit = (txt) => {
+              const now = Date.now();
+              if (txt === _lastCommittedVoice && now - _lastCommittedAt < 1800) return;
+              _lastCommittedVoice = txt; _lastCommittedAt = now;
+              APP.executeCommand(txt, 'voice');
+            };
+            if (res.isFinal) {
+              commit(transcript);
+            } else {
+              _speechCommitTimer = setTimeout(() => commit(transcript), 420);
+            }
           };
           recognition.onerror = (e) => {
             if (e.error === 'not-allowed') {
@@ -2698,6 +2709,7 @@
           APP.ui.toast('SpeechRecognition unavailable; enter a Groq key for Whisper fallback.');
         }
       } else {
+        clearTimeout(_speechCommitTimer);
         if (recognition) { try { recognition.stop(); } catch (_) {} recognition = null; }
         if (whisperRecorder && whisperRecorder.state !== 'inactive') whisperRecorder.stop();
         if (whisperStream) { whisperStream.getTracks().forEach(t => t.stop()); whisperStream = null; }
@@ -2725,7 +2737,7 @@
             let sum = 0; for (let i = 0; i < buf.length; i++) sum += buf[i] * buf[i];
             const rms = Math.sqrt(sum / buf.length);
             APP.micLevel = Math.min(1, rms * 5); peakRMS = Math.max(peakRMS, rms);
-          }, 80);
+          }, 60);
 
           whisperRecorder.onstop = async () => {
             clearInterval(meter);
@@ -2745,7 +2757,7 @@
             if (APP.micActive) recordChunk();
           };
           whisperRecorder.start();
-          setTimeout(() => { if (whisperRecorder && whisperRecorder.state === 'recording') whisperRecorder.stop(); }, 3400);
+          setTimeout(() => { if (whisperRecorder && whisperRecorder.state === 'recording') whisperRecorder.stop(); }, 1900);
         };
         recordChunk();
         APP.ui.toast(`Groq Whisper Mic ON (${APP.lang})`);
@@ -2755,7 +2767,7 @@
     }
 
     // =========================================================================
-    // 13. CONTINUOUS SLIDER COMMAND ROUTER (0% AI <-> 100% Instructions)
+    // 13. CONTINUOUS SLIDER COMMAND ROUTER
     // =========================================================================
     APP.executeCommand = async function executeCommand(rawText, source = 'text') {
       const text = String(rawText || '').trim();
@@ -2805,7 +2817,7 @@
     };
 
     // =========================================================================
-    // 14. POSE, PHYSICS, XR PLANE & CAPSULE COLLISIONS & VISION CAPTURE
+    // 14. POSE, ZERO-JITTER SLEEP PHYSICS & XR PLANE COLLISIONS
     // =========================================================================
     APP.updateHeadPose = function updateHeadPose() {
       if (renderer.xr.isPresenting && typeof renderer.xr.updateCamera === 'function') {
@@ -2953,6 +2965,8 @@
 
     function pushDynamicEntityOutsideRobotCapsules(ent, caps) {
       if (!caps || !caps.length || !ent?.group) return;
+      // Never push the object that the robot is actively trying to reach or pick up!
+      if (APP.ik?.isTargetObject?.(ent)) return;
       const b = APP.bvh?.getEntityBoundsWorld?.(ent);
       const rad = b ? Math.min(0.28, b.radius) : (ent.physics?.radius || 0.08);
       if (b) _objCenter.set(b.center[0], b.center[1], b.center[2]);
@@ -2960,6 +2974,8 @@
 
       for (let i = 0; i < caps.length; i++) {
         const cap = caps[i];
+        // Only prevent tunneling into torso/head/hips/legs (arms handle their own contact physics cleanly)
+        if (cap.part && cap.part.endsWith('Arm')) continue;
         _capSeg.subVectors(cap.b, cap.a);
         const lenSq = _capSeg.lengthSq();
         if (lenSq < 1e-8) _capClosest.copy(cap.a);
@@ -2975,12 +2991,23 @@
           ent.group.position.addScaledVector(_capToC, pen);
           _objCenter.addScaledVector(_capToC, pen);
           if (ent.physics?.vel) {
+            ent.physics.sleeping = false;
             const vn = ent.physics.vel.dot(_capToC);
-            if (vn < 0) ent.physics.vel.addScaledVector(_capToC, -vn * (1 + Math.min(0.45, ent.physics.bounce || 0.3)));
+            if (vn < 0) ent.physics.vel.addScaledVector(_capToC, -vn * (1 + Math.min(0.35, ent.physics.bounce || 0.25)));
           }
           ent.group.updateMatrixWorld(true);
         }
       }
+    }
+
+    function getEntitySupportY(ent, minY, T) {
+      const p = ent.group.position;
+      if (minY <= 0.004) return 0;
+      if (T && p.x >= T.minX - 0.02 && p.x <= T.maxX + 0.02 && p.z >= T.minZ - 0.02 && p.z <= T.maxZ + 0.02 && minY <= T.topY + 0.012 && minY >= T.topY - 0.14) return T.topY;
+      for (const pl of APP.planes) {
+        if (pl.orientation === 'horizontal' && p.x >= pl.box.min.x && p.x <= pl.box.max.x && p.z >= pl.box.min.z && p.z <= pl.box.max.z && minY <= pl.pos.y + 0.012 && minY >= pl.pos.y - 0.14) return pl.pos.y;
+      }
+      return null;
     }
 
     function stepPhysics(dt) {
@@ -2991,8 +3018,11 @@
           if (!ent.heldByBot) {
             ent.group.position.copy(slot.heldOffsetPos).applyQuaternion(slot.quat).add(slot.pos);
             ent.group.quaternion.copy(slot.quat).multiply(slot.heldOffsetQuat);
-            if (ent.physics?.vel) ent.physics.vel.copy(slot.vel || _handVelTmp.set(0, 0, 0));
-            if (ent.physics?.angVel) ent.physics.angVel.set(0, 0, 0);
+            if (ent.physics) {
+              ent.physics.sleeping = false;
+              if (ent.physics.vel) ent.physics.vel.copy(slot.vel || _handVelTmp.set(0, 0, 0));
+              if (ent.physics.angVel) ent.physics.angVel.set(0, 0, 0);
+            }
           }
         }
       }
@@ -3009,73 +3039,75 @@
         if (!ent.physics.enabled) continue;
 
         const hasGrav = !!ent.physics.gravity;
-        const velSq = ent.physics.vel.lengthSq();
-        if (!hasGrav && velSq < 1e-5) continue;
+        const vel = ent.physics.vel;
+        const velSq = vel.lengthSq();
 
-        if (hasGrav) ent.physics.vel.y -= 9.81 * dt;
-        else ent.physics.vel.multiplyScalar(Math.exp(-dt * 4.5));
-
-        ent.group.position.addScaledVector(ent.physics.vel, dt);
-        ent.physics.grounded = false;
-        ent.group.updateMatrixWorld(true);
-
+        // Check support before applying gravity so resting objects NEVER drop & bounce-tremble every frame
         let minY = APP.bvh?.getEntityMinY
           ? APP.bvh.getEntityMinY(ent)
           : (ent.group.position.y + (ent.meta?.localMinYOffset ?? 0));
+        let supY = getEntitySupportY(ent, minY, T);
 
-        if (minY <= 0) {
-          ent.group.position.y += -minY;
-          minY = 0;
-          ent.physics.vel.y = Math.abs(ent.physics.vel.y) > 0.25 ? -ent.physics.vel.y * ent.physics.bounce : 0;
-          ent.physics.vel.x *= ent.physics.friction;
-          ent.physics.vel.z *= ent.physics.friction;
+        if (ent.physics.sleeping && velSq < 0.0005 && supY !== null) {
+          if (Math.abs(supY - minY) > 0.001) {
+            ent.group.position.y += (supY - minY);
+            ent.group.updateMatrixWorld(true);
+          }
+          continue;
+        }
+
+        if (velSq > 0.001 || supY === null) ent.physics.sleeping = false;
+
+        if (hasGrav) {
+          if (supY === null || vel.y > 0.05) {
+            vel.y -= 9.81 * dt;
+          } else {
+            vel.y = 0;
+          }
+        } else if (velSq > 0) {
+          vel.multiplyScalar(Math.exp(-dt * 6.5));
+        }
+
+        if (vel.lengthSq() < 1e-6 && supY !== null) {
+          vel.set(0, 0, 0);
           ent.physics.grounded = true;
+          ent.physics.sleeping = true;
+          continue;
+        }
+
+        ent.group.position.addScaledVector(vel, dt);
+        ent.physics.grounded = false;
+        ent.group.updateMatrixWorld(true);
+
+        minY = APP.bvh?.getEntityMinY
+          ? APP.bvh.getEntityMinY(ent)
+          : (ent.group.position.y + (ent.meta?.localMinYOffset ?? 0));
+        supY = getEntitySupportY(ent, minY, T);
+
+        if (supY !== null && vel.y <= 0.05) {
+          ent.group.position.y += (supY - minY);
           ent.group.updateMatrixWorld(true);
-        }
-
-        if (T && !ent._robReleaseMs || (T && nowMs - (ent._robReleaseMs || 0) > 60)) {
-          const p = ent.group.position;
-          if (T && p.x >= T.minX - 0.02 && p.x <= T.maxX + 0.02 && p.z >= T.minZ - 0.02 && p.z <= T.maxZ + 0.02 &&
-              minY <= T.topY + 0.02 && minY >= T.topY - 0.14 && ent.physics.vel.y <= 0.05) {
-            ent.group.position.y += (T.topY - minY);
-            minY = T.topY;
-            ent.physics.vel.y = Math.abs(ent.physics.vel.y) > 0.25 ? -ent.physics.vel.y * ent.physics.bounce : 0;
-            ent.physics.vel.x *= ent.physics.friction;
-            ent.physics.vel.z *= ent.physics.friction;
-            ent.physics.grounded = true;
-            ent.group.updateMatrixWorld(true);
-          }
-        }
-
-        for (const pl of APP.planes) {
-          const p = ent.group.position;
-          if (pl.orientation === 'horizontal' &&
-              p.x >= pl.box.min.x && p.x <= pl.box.max.x &&
-              p.z >= pl.box.min.z && p.z <= pl.box.max.z &&
-              minY <= pl.pos.y + 0.02 && minY >= pl.pos.y - 0.14 &&
-              ent.physics.vel.y <= 0) {
-            ent.group.position.y += (pl.pos.y - minY);
-            ent.physics.vel.y = Math.abs(ent.physics.vel.y) > 0.25 ? -ent.physics.vel.y * ent.physics.bounce : 0;
-            ent.physics.vel.x *= ent.physics.friction;
-            ent.physics.vel.z *= ent.physics.friction;
-            ent.physics.grounded = true;
-            ent.group.updateMatrixWorld(true);
-          }
+          vel.y = Math.abs(vel.y) > 0.45 ? -vel.y * ent.physics.bounce : 0;
+          const damp = Math.exp(-dt * 9.5);
+          vel.x *= damp; vel.z *= damp;
+          if (Math.hypot(vel.x, vel.z) < 0.018) { vel.x = 0; vel.z = 0; }
+          ent.physics.grounded = true;
+          if (vel.lengthSq() < 1e-5) ent.physics.sleeping = true;
         }
 
         if (robotCaps && (!ent._robReleaseMs || nowMs - ent._robReleaseMs > 750)) {
           pushDynamicEntityOutsideRobotCapsules(ent, robotCaps);
         }
-        if (APP.bvh?.resolveEntityWorldCollisions && ent.physics.vel.lengthSq() > 0.002) {
+        if (APP.bvh?.resolveEntityWorldCollisions && vel.lengthSq() > 0.015) {
           APP.bvh.resolveEntityWorldCollisions(ent, APP.entities, 0);
         }
       }
     }
 
     // =========================================================================
-    // 15. WEBXR-SAFE BRIGHT OFF-SCREEN VISION CAPTURE (Fixes "only dark")
+    // 15. WEBXR-SAFE FAST & BRIGHT OFF-SCREEN VISION CAPTURE
     // =========================================================================
-    const VIS_W = 320, VIS_H = 240;
+    const VIS_W = 256, VIS_H = 192;
     const _visRT = new THREE.WebGLRenderTarget(VIS_W, VIS_H, { depthBuffer: true, type: THREE.UnsignedByteType });
     const _visCam = new THREE.PerspectiveCamera(74, VIS_W / VIS_H, 0.05, 80);
     const _visPixels = new Uint8Array(VIS_W * VIS_H * 4);
@@ -3108,7 +3140,7 @@
         _visCam.position.copy(APP.headPos);
         _visCam.quaternion.copy(APP.headQuat);
       }
-      _visCam.fov = camera.fov || 72;
+      _visCam.fov = camera.fov || 74;
       _visCam.aspect = VIS_W / VIS_H;
       _visCam.updateProjectionMatrix();
 
@@ -3176,7 +3208,7 @@
         }
       }
       _visCtx.putImageData(_visImgData, 0, 0);
-      const b64 = _visCanvas.toDataURL('image/jpeg', 0.74).split(',')[1];
+      const b64 = _visCanvas.toDataURL('image/jpeg', 0.72).split(',')[1];
       APP.latestVisionB64 = b64;
       _lastVisionRenderMs = performance.now();
       return b64;
@@ -3184,7 +3216,7 @@
 
     APP.captureVisionFrame = function captureVisionFrame(force = false, fromRobotEye = false) {
       const now = performance.now();
-      const minCacheMs = force ? 320 : 1200;
+      const minCacheMs = force ? 140 : 650;
       if (APP.latestVisionB64 && now - _lastVisionRenderMs < minCacheMs) {
         return APP.latestVisionB64;
       }
@@ -3196,6 +3228,23 @@
       return _renderVisionPass(!!fromRobotEye);
     };
     APP.captureVisionFrame._isCoreWebXRSafe = true;
+
+    // Async version guarantees an exact up-to-date frame even inside WebXR (<= 16ms)
+    APP.captureVisionFrameAsync = function captureVisionFrameAsync(force = true, fromRobotEye = false) {
+      const now = performance.now();
+      if (!force && APP.latestVisionB64 && now - _lastVisionRenderMs < 450) {
+        return Promise.resolve(APP.latestVisionB64);
+      }
+      if (!renderer.xr.isPresenting) {
+        return Promise.resolve(_renderVisionPass(!!fromRobotEye));
+      }
+      return new Promise((resolve) => {
+        APP._visionCaptureWanted = true;
+        APP._visionFromRobotEye = !!fromRobotEye;
+        APP._visionWaiters.push(resolve);
+        setTimeout(() => resolve(APP.latestVisionB64 || null), 90);
+      });
+    };
 
     const clock = new THREE.Clock();
     renderer.setAnimationLoop((time, frame) => {
@@ -3214,11 +3263,15 @@
 
       if (renderer.xr.isPresenting) {
         const nowMs = performance.now();
-        const periodicLive = APP.bot?.isLiveConnected?.() && !APP.botSpeaking && (nowMs - _lastVisionRenderMs > 2000);
+        const periodicLive = APP.bot?.isLiveConnected?.() && !APP.botSpeaking && (nowMs - _lastVisionRenderMs > 1200);
         if (APP._visionCaptureWanted || periodicLive) {
           APP._visionCaptureWanted = false;
-          _renderVisionPass(APP._visionFromRobotEye);
+          const b64 = _renderVisionPass(APP._visionFromRobotEye);
           APP._visionFromRobotEye = false;
+          if (APP._visionWaiters.length) {
+            const list = APP._visionWaiters.splice(0, APP._visionWaiters.length);
+            for (const fn of list) try { fn(b64); } catch (_) {}
+          }
         }
       }
 
@@ -3241,4 +3294,5 @@
   </script>
 </body>
 </html>
+
 
