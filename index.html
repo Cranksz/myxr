@@ -2351,33 +2351,83 @@
 
     async function probeAssetExists(url) {
       try {
-        const head = await fetch(url, { method: 'HEAD' });
+        const head = await fetch(url, { method: 'HEAD', credentials: 'omit' });
         if (head.ok) return true;
-        if (head.status === 405) {
-          const get = await fetch(url, { method: 'GET', headers: { Range: 'bytes=0-0' } });
-          return get.ok;
+        if (head.status === 405 || head.status === 403 || head.status === 501) {
+          const get = await fetch(url, { method: 'GET', headers: { Range: 'bytes=0-0' }, credentials: 'omit' });
+          if (get.ok || get.status === 206 || get.status === 416) return true;
         }
       } catch (_) {}
       return false;
     }
 
-    async function scanFolderContentsRecursive(folderPath, headers, br, depth = 0) {
-      if (depth > 4) return;
+    async function fetchGhJsonWithFallback(url) {
+      const hasPat = !!(APP.repo.pat);
+      const headers = hasPat ? { Authorization: `Bearer ${APP.repo.pat}` } : {};
+      let res = await fetch(url, { cache: 'no-store', headers });
+      if ((res.status === 401 || res.status === 403) && hasPat) {
+        res = await fetch(url, { cache: 'no-store' });
+      }
+      return res;
+    }
+
+    async function scanFolderContentsRecursive(folderPath, br, depth = 0) {
+      if (depth > 4) return false;
       try {
         const apiPath = folderPath ? `contents/${folderPath}` : 'contents';
-        const res = await fetch(
-          `https://api.github.com/repos/${encodeURIComponent(APP.repo.owner)}/${encodeURIComponent(APP.repo.name)}/${apiPath}?ref=${br}&t=${Date.now()}`,
-          { cache: 'no-store', headers }
+        const res = await fetchGhJsonWithFallback(
+          `https://api.github.com/repos/${encodeURIComponent(APP.repo.owner)}/${encodeURIComponent(APP.repo.name)}/${apiPath}?ref=${br}&t=${Date.now()}`
         );
-        if (!res.ok) return;
+        if (!res.ok) return false;
         const items = await res.json();
-        if (!Array.isArray(items)) return;
+        if (!Array.isArray(items)) return false;
         for (const it of items) {
           if (it.type === 'dir' && (folderPath !== '' || it.name === 'assets')) {
-            await scanFolderContentsRecursive(it.path, headers, br, depth + 1);
+            await scanFolderContentsRecursive(it.path, br, depth + 1);
           } else if (it.type === 'file' && (ASSET_EXT_GLB.test(it.name) || ASSET_EXT_IMG.test(it.name) || ASSET_EXT_VID.test(it.name) || ASSET_EXT_SPLAT.test(it.name))) {
             const relUrl = './' + it.path.split('/').map(encodeURIComponent).join('/');
             registerAssetRecord(it.name, relUrl, it.name.split('.').pop(), it.path);
+          }
+        }
+        return true;
+      } catch (_) { return false; }
+    }
+
+    async function scanLocalDirectoryIndex(dirPath, depth = 0) {
+      if (depth > 2) return;
+      try {
+        const res = await fetch(`./${dirPath}/?t=${Date.now()}`, { cache: 'no-store' });
+        if (!res.ok) return;
+        const ct = res.headers.get('content-type') || '';
+        if (!ct.includes('html') && !ct.includes('json')) return;
+        const txt = await res.text();
+        if (ct.includes('json')) {
+          const arr = JSON.parse(txt);
+          if (Array.isArray(arr)) {
+            for (const p of arr) {
+              const s = String(p || '');
+              const name = s.split('/').pop();
+              if (ASSET_EXT_GLB.test(name) || ASSET_EXT_IMG.test(name) || ASSET_EXT_VID.test(name) || ASSET_EXT_SPLAT.test(name)) {
+                const clean = s.replace(/^\.?\//, '');
+                registerAssetRecord(name, './' + clean.split('/').map(encodeURIComponent).join('/'), name.split('.').pop(), clean);
+              }
+            }
+          }
+          return;
+        }
+        const hrefRe = /href=["']([^"'#?]+)["']/gi;
+        let m;
+        while ((m = hrefRe.exec(txt)) !== null) {
+          const href = decodeURIComponent(m[1]).replace(/^\.?\//, '');
+          if (!href || href.startsWith('..') || href.startsWith('http')) continue;
+          const clean = href.startsWith(dirPath + '/') ? href : `${dirPath}/${href}`.replace(/\/+/g, '/');
+          if (href.endsWith('/')) {
+            await scanLocalDirectoryIndex(clean.replace(/\/$/, ''), depth + 1);
+          } else {
+            const name = clean.split('/').pop();
+            if (ASSET_EXT_GLB.test(name) || ASSET_EXT_IMG.test(name) || ASSET_EXT_VID.test(name) || ASSET_EXT_SPLAT.test(name)) {
+              registerAssetRecord(name, './' + clean.split('/').map(encodeURIComponent).join('/'), name.split('.').pop(), clean);
+            }
           }
         }
       } catch (_) {}
@@ -2389,37 +2439,51 @@
       clearNonLocalAssets(APP.importedVideos);
       clearNonLocalAssets(APP.importedSplats);
 
-      if (APP.repo.owner && APP.repo.name) {
-        const headers = APP.repo.pat ? { Authorization: `Bearer ${APP.repo.pat}` } : {};
-        const br = encodeURIComponent(APP.repo.branch || 'main');
-        let usedTree = false;
+      let scannedOk = false;
+      const cacheKey = `APP_ASSETS_CACHE_${APP.repo.owner || 'local'}_${APP.repo.name || 'repo'}`;
 
+      if (APP.repo.owner && APP.repo.name) {
+        const br = encodeURIComponent(APP.repo.branch || 'main');
         try {
-          const treeRes = await fetch(
-            `https://api.github.com/repos/${encodeURIComponent(APP.repo.owner)}/${encodeURIComponent(APP.repo.name)}/git/trees/${br}?recursive=1&t=${Date.now()}`,
-            { cache: 'no-store', headers }
+          const treeRes = await fetchGhJsonWithFallback(
+            `https://api.github.com/repos/${encodeURIComponent(APP.repo.owner)}/${encodeURIComponent(APP.repo.name)}/git/trees/${br}?recursive=1&t=${Date.now()}`
           );
           if (treeRes.ok) {
             const data = await treeRes.json();
             if (Array.isArray(data?.tree)) {
-              usedTree = true;
+              scannedOk = true;
+              const cachedList = [];
               for (const it of data.tree) {
                 if (it.type !== 'blob') continue;
                 const fileName = it.path.split('/').pop();
                 if (ASSET_EXT_GLB.test(fileName) || ASSET_EXT_IMG.test(fileName) || ASSET_EXT_VID.test(fileName) || ASSET_EXT_SPLAT.test(fileName)) {
                   const relUrl = './' + it.path.split('/').map(encodeURIComponent).join('/');
                   registerAssetRecord(fileName, relUrl, fileName.split('.').pop(), it.path);
+                  cachedList.push({ name: fileName, relUrl, ext: fileName.split('.').pop(), relPath: it.path });
                 }
               }
+              try { localStorage.setItem(cacheKey, JSON.stringify(cachedList)); } catch (_) {}
             }
+          } else if (treeRes.status === 403) {
+            console.warn('[Assets] GitHub API returned 403 (rate limit or token). Falling back to local/cached scan.');
           }
         } catch (_) {}
 
-        if (!usedTree) {
-          await scanFolderContentsRecursive('assets', headers, br, 0);
-          await scanFolderContentsRecursive('', headers, br, 0);
+        if (!scannedOk) {
+          scannedOk = await scanFolderContentsRecursive('assets', br, 0);
         }
       }
+
+      if (!scannedOk) {
+        await scanLocalDirectoryIndex('assets', 0);
+        try {
+          const cached = JSON.parse(localStorage.getItem(cacheKey) || '[]');
+          if (Array.isArray(cached)) {
+            for (const c of cached) registerAssetRecord(c.name, c.relUrl, c.ext, c.relPath);
+          }
+        } catch (_) {}
+      }
+
       APP.renderAssetTray();
       APP.xrUI?.refreshAssets();
     };
@@ -2462,6 +2526,43 @@
       APP.ui.toast(`Imported ${files.length} local asset(s).`);
     });
 
+    async function loadGLTFWith403Fallback(glbRec) {
+      const loadUrl = (u) => new Promise((res, rej) => gltfLoader.load(u, res, undefined, rej));
+      try {
+        return await loadUrl(glbRec.url);
+      } catch (primaryErr) {
+        const rel = (glbRec.relPath || glbRec.url || '').replace(/^\.?\//, '');
+        const candidates = [];
+        if (glbRec.url && !glbRec.url.startsWith('blob:')) {
+          candidates.push({ url: glbRec.url, opts: { credentials: 'omit' } });
+        }
+        if (rel && APP.repo.owner && APP.repo.name) {
+          const br = encodeURIComponent(APP.repo.branch || 'main');
+          const encPath = rel.split('/').map(encodeURIComponent).join('/');
+          candidates.push({
+            url: `https://raw.githubusercontent.com/${encodeURIComponent(APP.repo.owner)}/${encodeURIComponent(APP.repo.name)}/${br}/${encPath}`,
+            opts: { credentials: 'omit' }
+          });
+          if (APP.repo.pat) {
+            candidates.push({
+              url: `https://api.github.com/repos/${encodeURIComponent(APP.repo.owner)}/${encodeURIComponent(APP.repo.name)}/contents/${encPath}?ref=${br}`,
+              opts: { headers: { Accept: 'application/vnd.github.raw+json', Authorization: `Bearer ${APP.repo.pat}` } }
+            });
+          }
+        }
+        for (const cand of candidates) {
+          try {
+            const resp = await fetch(cand.url, cand.opts);
+            if (!resp.ok) continue;
+            const buf = await resp.arrayBuffer();
+            const blobUrl = URL.createObjectURL(new Blob([buf], { type: 'model/gltf-binary' }));
+            try { return await loadUrl(blobUrl); } finally { URL.revokeObjectURL(blobUrl); }
+          } catch (_) {}
+        }
+        throw primaryErr;
+      }
+    }
+
     APP.spawnAsset = async function spawnAsset(queryName, opts = {}) {
       const rawInput = String(queryName || '').trim();
       const rawBase = rawInput.replace(/\.[^.]+$/, '');
@@ -2493,6 +2594,7 @@
             const enc = encodeURIComponent(nm);
             probeExts.push(
               { path: `./assets/glb/${enc}.glb`, type: 'glb' }, { path: `./assets/glb/${enc}.gltf`, type: 'glb' },
+              { path: `./assets/models/${enc}.glb`, type: 'glb' }, { path: `./assets/robots/${enc}.glb`, type: 'glb' },
               { path: `./assets/${enc}.glb`, type: 'glb' }, { path: `./assets/${enc}.gltf`, type: 'glb' },
               { path: `./${enc}.glb`, type: 'glb' },
               { path: `./assets/360/${enc}.jpg`, type: 'img' }, { path: `./assets/360/${enc}.png`, type: 'img' },
@@ -2504,7 +2606,7 @@
           }
           for (const c of probeExts) {
             if (await probeAssetExists(c.path)) {
-              const rec = { name: decodeURIComponent(c.path.split('/').pop()), cleanName: key, url: c.path, ext: c.type };
+              const rec = { name: decodeURIComponent(c.path.split('/').pop()), cleanName: key, url: c.path, relPath: c.path.replace(/^\.\//, ''), ext: c.type };
               if (c.type === 'glb') glbRec = rec; else if (c.type === 'img') imgRec = rec; else vidRec = rec;
               break;
             }
@@ -2515,49 +2617,44 @@
       const spawnPos = opts.position || APP.getSpawnPosition(1.15, true);
 
       if (glbRec) {
-        return new Promise((resolve) => {
+        try {
           APP.ui.setStatus(`Loading ${glbRec.name}...`, 'busy');
-          gltfLoader.load(glbRec.url, (gltf) => {
-            try {
-              const group = new THREE.Group();
-              const model = gltf.scene || gltf.scenes?.[0];
-              if (!model) throw new Error('GLB contained no scene.');
-              group.add(model);
+          const gltf = await loadGLTFWith403Fallback(glbRec);
+          const group = new THREE.Group();
+          const model = gltf.scene || gltf.scenes?.[0];
+          if (!model) throw new Error('GLB contained no scene.');
+          group.add(model);
 
-              group.updateMatrixWorld(true);
-              const box = new THREE.Box3().setFromObject(model);
-              if (!box.isEmpty() && isFinite(box.min.y)) {
-                const size = new THREE.Vector3(); box.getSize(size);
-                const maxDim = Math.max(size.x, size.y, size.z) || 1;
-                model.scale.multiplyScalar((opts.targetSize || 0.52) / maxDim);
-                group.updateMatrixWorld(true);
-                const box2 = new THREE.Box3().setFromObject(model);
-                if (!box2.isEmpty() && isFinite(box2.min.y)) {
-                  model.position.y -= box2.min.y;
-                  const center = new THREE.Vector3(); box2.getCenter(center);
-                  model.position.x -= center.x; model.position.z -= center.z;
-                }
-              }
-
-              group.position.copy(spawnPos);
-              const ent = APP.registerEntity(group, { name: glbRec.cleanName, category: 'asset_glb', physics: { gravity: !!opts.gravity } });
-              try {
-                if (APP.visual?.applyDissolveShader) APP.visual.applyDissolveShader(group, 'materialize');
-                else if (typeof APP.materializeObject === 'function') APP.materializeObject(group);
-              } catch (_) {}
-              APP.emit('entity:created', ent);
-              if (APP.bot?.onEntityCreated) APP.bot.onEntityCreated(ent);
-              APP.ui.setStatus('Ready', 'ok');
-              resolve({ ok: true, entity: ent });
-            } catch (procErr) {
-              APP.ui.setStatus('Asset process error', 'err');
-              resolve({ ok: false, error: procErr.message });
+          group.updateMatrixWorld(true);
+          const box = new THREE.Box3().setFromObject(model);
+          if (!box.isEmpty() && isFinite(box.min.y)) {
+            const size = new THREE.Vector3(); box.getSize(size);
+            const maxDim = Math.max(size.x, size.y, size.z) || 1;
+            model.scale.multiplyScalar((opts.targetSize || 0.52) / maxDim);
+            group.updateMatrixWorld(true);
+            const box2 = new THREE.Box3().setFromObject(model);
+            if (!box2.isEmpty() && isFinite(box2.min.y)) {
+              model.position.y -= box2.min.y;
+              const center = new THREE.Vector3(); box2.getCenter(center);
+              model.position.x -= center.x; model.position.z -= center.z;
             }
-          }, undefined, (err) => {
-            APP.ui.setStatus('Asset load error', 'err');
-            resolve({ ok: false, error: `Failed to load ${glbRec.name}: ${err?.message || err}` });
-          });
-        });
+          }
+
+          group.position.copy(spawnPos);
+          const ent = APP.registerEntity(group, { name: glbRec.cleanName, category: 'asset_glb', physics: { gravity: !!opts.gravity } });
+          try {
+            if (APP.visual?.applyDissolveShader) APP.visual.applyDissolveShader(group, 'materialize');
+            else if (typeof APP.materializeObject === 'function') APP.materializeObject(group);
+          } catch (_) {}
+          APP.emit('entity:created', ent);
+          if (APP.bot?.onEntityCreated) APP.bot.onEntityCreated(ent);
+          APP.ui.setStatus('Ready', 'ok');
+          return { ok: true, entity: ent };
+        } catch (err) {
+          APP.ui.setStatus('Asset load error', 'err');
+          APP.ui.toast(`Failed to load ${glbRec.name}: ${err?.message || err}`, 4500);
+          return { ok: false, error: `Failed to load ${glbRec.name}: ${err?.message || err}` };
+        }
       }
 
       if (imgRec) {
