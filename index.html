@@ -131,7 +131,8 @@
   {
     "imports": {
       "three": "https://cdn.jsdelivr.net/npm/three@0.173.0/build/three.module.js",
-      "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.173.0/examples/jsm/"
+      "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.173.0/examples/jsm/",
+      "cannon-es": "https://cdn.jsdelivr.net/npm/cannon-es@0.20.0/dist/cannon-es.js"
     }
   }
   </script>
@@ -230,6 +231,7 @@
 
   <script type="module">
     import * as THREE from 'three';
+    import * as CANNON from 'cannon-es';
     import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
     import { DRACOLoader } from 'three/addons/loaders/DRACOLoader.js';
     import { MeshoptDecoder } from 'three/addons/libs/meshopt_decoder.module.js';
@@ -240,7 +242,7 @@
     import { RoundedBoxGeometry } from 'three/addons/geometries/RoundedBoxGeometry.js';
 
     // =========================================================================
-    // 1. RENDERER, SCENE, LIGHTING & REFLECTIONS
+    // 1. RENDERER, SCENE, LIGHTING & REAL RIGIDBODY PHYSICS (CANNON-ES)
     // =========================================================================
     const canvas = document.getElementById('xr-canvas');
     const renderer = new THREE.WebGLRenderer({
@@ -311,6 +313,39 @@
       });
     } catch (_) {}
 
+    // Real RigidBody Physics World (cannon-es)
+    const physicsWorld = new CANNON.World({
+      gravity: new CANNON.Vec3(0, -9.81, 0)
+    });
+    physicsWorld.broadphase = new CANNON.SAPBroadphase(physicsWorld);
+    physicsWorld.allowSleep = true;
+    physicsWorld.solver.iterations = 12;
+    physicsWorld.solver.tolerance = 0.001;
+
+    const physDefaultMat = new CANNON.Material('default');
+    const physFloorMat = new CANNON.Material('floor');
+    physicsWorld.defaultContactMaterial = new CANNON.ContactMaterial(physDefaultMat, physDefaultMat, {
+      friction: 0.55,
+      restitution: 0.22,
+      contactEquationStiffness: 1e7,
+      contactEquationRelaxation: 4
+    });
+    physicsWorld.addContactMaterial(new CANNON.ContactMaterial(physFloorMat, physDefaultMat, {
+      friction: 0.68,
+      restitution: 0.24,
+      contactEquationStiffness: 1e7,
+      contactEquationRelaxation: 4
+    }));
+
+    const floorBody = new CANNON.Body({ mass: 0, material: physFloorMat });
+    floorBody.addShape(new CANNON.Plane());
+    floorBody.quaternion.setFromEuler(-Math.PI / 2, 0, 0);
+    physicsWorld.addBody(floorBody);
+
+    let tableBody = null;
+    let tableSig = '';
+    const xrPlaneBodies = [];
+
     const dracoLoader = new DRACOLoader();
     dracoLoader.setDecoderPath('https://cdn.jsdelivr.net/npm/three@0.173.0/examples/jsm/libs/draco/gltf/');
     const gltfLoader = new GLTFLoader();
@@ -335,6 +370,8 @@
 
     const APP = window.APP = {
       THREE,
+      CANNON,
+      physicsWorld,
       GLTFLoader,
       DRACOLoader,
       MeshoptDecoder,
@@ -622,7 +659,7 @@
     syncCoreHUD();
 
     // =========================================================================
-    // 4. THREE.JS RESOURCE CLEANUP & ENTITY REGISTRY
+    // 4. THREE.JS RESOURCE CLEANUP, RIGIDBODY CREATION & ENTITY REGISTRY
     // =========================================================================
     APP.disposeObject3D = function disposeObject3D(root) {
       if (!root) return;
@@ -650,13 +687,165 @@
       });
     };
 
+    const _rbPosTmp = new THREE.Vector3();
+    const _rbQuatTmp = new THREE.Quaternion();
+    const _rbOffTmp = new THREE.Vector3();
+    const _rbSizeTmp = new THREE.Vector3();
+
+    function computeLocalGeometryMetrics(group) {
+      _rbPosTmp.copy(group.position);
+      _rbQuatTmp.copy(group.quaternion);
+      group.position.set(0, 0, 0);
+      group.quaternion.identity();
+      group.updateMatrixWorld(true);
+
+      const box = new THREE.Box3().setFromObject(group);
+      let hasSphereGeo = false, hasCylinderGeo = false;
+      group.traverse((c) => {
+        if (c.isMesh && c.geometry) {
+          const gt = c.geometry.type || '';
+          if (gt === 'SphereGeometry' || gt === 'IcosahedronGeometry' || gt === 'DodecahedronGeometry') hasSphereGeo = true;
+          else if (gt === 'CylinderGeometry') hasCylinderGeo = true;
+        }
+      });
+
+      const localCenter = new THREE.Vector3(0, 0.06, 0);
+      const size = new THREE.Vector3(0.12, 0.12, 0.12);
+      let minY = 0;
+
+      if (!box.isEmpty() && isFinite(box.min.y)) {
+        box.getSize(size);
+        box.getCenter(localCenter);
+        minY = box.min.y;
+      }
+
+      group.position.copy(_rbPosTmp);
+      group.quaternion.copy(_rbQuatTmp);
+      group.updateMatrixWorld(true);
+
+      return { size, localCenter, minY, hasSphereGeo, hasCylinderGeo };
+    }
+
+    function attachCannonBodyToEntity(ent) {
+      if (!ent || !ent.group || !ent.physics?.enabled) return null;
+      if (ent.physics.body) {
+        try { physicsWorld.removeBody(ent.physics.body); } catch (_) {}
+        ent.physics.body = null;
+      }
+
+      const m = computeLocalGeometryMetrics(ent.group);
+      const sx = Math.max(0.03, m.size.x);
+      const sy = Math.max(0.03, m.size.y);
+      const sz = Math.max(0.03, m.size.z);
+
+      ent.meta.localCenter = m.localCenter.clone();
+      ent.meta.localMinYOffset = m.minY;
+      ent.meta.halfHeight = sy * 0.5;
+      ent.physics.radius = Math.max(0.04, Math.min(sx, sz) * 0.45);
+
+      const isStatic = !!ent.meta?.isStatic;
+      const vol = sx * sy * sz;
+      const massVal = isStatic ? 0 : (Number.isFinite(ent.physics.mass) ? Math.max(0.15, ent.physics.mass) : Math.max(0.25, Math.min(18, 0.35 + vol * 16.0)));
+      ent.physics._mass = massVal;
+      ent.physics.mass = massVal;
+
+      const body = new CANNON.Body({
+        mass: massVal,
+        type: isStatic ? CANNON.Body.STATIC : CANNON.Body.DYNAMIC,
+        material: physDefaultMat,
+        linearDamping: ent.physics.gravity ? 0.08 : 0.65,
+        angularDamping: ent.physics.gravity ? 0.18 : 0.65,
+        allowSleep: !isStatic,
+        sleepSpeedLimit: 0.12,
+        sleepTimeLimit: 0.45
+      });
+
+      const nameLow = `${ent.name || ''} ${ent.category || ''}`.toLowerCase();
+      const minD = Math.min(sx, sy, sz), maxD = Math.max(sx, sy, sz);
+      const isSphere = (m.hasSphereGeo || /\b(ball|sphere|orb)\b/.test(nameLow)) && (minD / maxD > 0.76);
+      const isCylinder = !isSphere && (m.hasCylinderGeo || /\b(cup|mug|bottle|can|barrel|cylinder|jar)\b/.test(nameLow)) && (Math.abs(sx - sz) / Math.max(sx, sz) < 0.22);
+
+      if (isSphere) {
+        body.addShape(new CANNON.Sphere(Math.max(0.025, maxD * 0.5)));
+      } else if (isCylinder) {
+        const r = Math.max(0.02, Math.max(sx, sz) * 0.5);
+        body.addShape(new CANNON.Cylinder(r, r, sy, 12));
+      } else {
+        body.addShape(new CANNON.Box(new CANNON.Vec3(sx * 0.5, sy * 0.5, sz * 0.5)));
+      }
+
+      // Sync initial world center of mass from Three.js group
+      _rbOffTmp.copy(m.localCenter).applyQuaternion(ent.group.quaternion);
+      body.position.set(
+        ent.group.position.x + _rbOffTmp.x,
+        ent.group.position.y + _rbOffTmp.y,
+        ent.group.position.z + _rbOffTmp.z
+      );
+      body.quaternion.set(ent.group.quaternion.x, ent.group.quaternion.y, ent.group.quaternion.z, ent.group.quaternion.w);
+      if (ent.physics.vel) body.velocity.set(ent.physics.vel.x, ent.physics.vel.y, ent.physics.vel.z);
+
+      ent.physics._lastSyncedPos = ent.group.position.clone();
+      ent.physics._lastSyncedQuat = ent.group.quaternion.clone();
+      ent.physics._lastSyncedVel = ent.physics.vel.clone();
+      ent.physics._wasHeld = false;
+      ent.physics.body = body;
+
+      physicsWorld.addBody(body);
+      return body;
+    }
+
+    function syncGroupToCannonBody(ent, wake = true) {
+      const body = ent?.physics?.body;
+      if (!body) return;
+      const lc = ent.meta?.localCenter || _rbSizeTmp.set(0, 0, 0);
+      _rbOffTmp.copy(lc).applyQuaternion(ent.group.quaternion);
+      body.position.set(
+        ent.group.position.x + _rbOffTmp.x,
+        ent.group.position.y + _rbOffTmp.y,
+        ent.group.position.z + _rbOffTmp.z
+      );
+      body.quaternion.set(ent.group.quaternion.x, ent.group.quaternion.y, ent.group.quaternion.z, ent.group.quaternion.w);
+      if (wake && body.type === CANNON.Body.DYNAMIC) body.wakeUp();
+      ent.physics._lastSyncedPos.copy(ent.group.position);
+      ent.physics._lastSyncedQuat.copy(ent.group.quaternion);
+    }
+
+    function syncCannonBodyToGroup(ent) {
+      const body = ent?.physics?.body;
+      if (!body) return;
+      ent.group.quaternion.set(body.quaternion.x, body.quaternion.y, body.quaternion.z, body.quaternion.w);
+      const lc = ent.meta?.localCenter || _rbSizeTmp.set(0, 0, 0);
+      _rbOffTmp.copy(lc).applyQuaternion(ent.group.quaternion);
+      ent.group.position.set(
+        body.position.x - _rbOffTmp.x,
+        body.position.y - _rbOffTmp.y,
+        body.position.z - _rbOffTmp.z
+      );
+      ent.group.updateMatrixWorld(true);
+      ent.physics.vel.set(body.velocity.x, body.velocity.y, body.velocity.z);
+      ent.physics.angVel.set(body.angularVelocity.x, body.angularVelocity.y, body.angularVelocity.z);
+      ent.physics.sleeping = (body.sleepState === CANNON.Body.SLEEPING);
+      ent.physics.grounded = (ent.group.position.y + (ent.meta?.localMinYOffset ?? 0) <= 0.03) && Math.abs(body.velocity.y) < 0.12;
+      ent.physics._lastSyncedPos.copy(ent.group.position);
+      ent.physics._lastSyncedQuat.copy(ent.group.quaternion);
+      ent.physics._lastSyncedVel.copy(ent.physics.vel);
+    }
+
+    const NON_RIGID_CATEGORIES = new Set(['world_fx', 'portal', 'sign', 'asset_image', 'asset_video', 'stroke']);
+
     let entityCounter = 0;
     APP.registerEntity = function registerEntity(group, opts = {}) {
       const id = opts.id || `ent_${++entityCounter}`;
+      const category = opts.category || 'object';
+      const isNonRigid = NON_RIGID_CATEGORIES.has(category) || !!opts.isStroke || !!opts.floating || !!group.userData?.floating || !!opts.meta?.verletRope || !!opts.meta?.isCloth || !!opts.meta?.isFluid || opts.physics === false || opts.physics?.enabled === false;
+      const isStatic = !!opts.meta?.isStatic || !!opts.physics?.isStatic || !!group.userData?.isStatic;
+      const defaultGrav = (isNonRigid || isStatic) ? false : true;
+      const resolvedGrav = (opts.physics?.gravity !== undefined) ? !!opts.physics.gravity : (opts.hasGravity !== undefined ? !!opts.hasGravity : defaultGrav);
+
       const record = {
         id,
         name: opts.name || id,
-        category: opts.category || 'object',
+        category,
         group,
         mesh: group,
         grabbable: opts.grabbable !== false,
@@ -672,35 +861,27 @@
         grabbedByHand: false,
         attachedHandKey: null,
         physics: Object.assign({
-          enabled: true,
-          gravity: opts.hasGravity ?? false,
+          enabled: !isNonRigid,
+          gravity: resolvedGrav,
           vel: opts.velocity ? opts.velocity.clone() : new THREE.Vector3(),
           angVel: new THREE.Vector3(),
-          bounce: opts.restitution ?? 0.28,
-          friction: 0.88,
+          bounce: opts.restitution ?? 0.24,
+          friction: 0.65,
           mass: opts.mass ?? undefined,
           radius: 0.12,
           grounded: false,
-          sleeping: false
+          sleeping: false,
+          body: null
         }, opts.physics || {}),
         onUpdate: opts.onUpdate || null,
         onGrab: opts.onGrab || null,
         onRelease: opts.onRelease || null,
-        meta: Object.assign({}, opts.meta || {})
+        meta: Object.assign({ isStatic }, opts.meta || {})
       };
 
-      group.updateMatrixWorld(true);
-      if (!opts.physics?.radius) {
-        const box = new THREE.Box3().setFromObject(group);
-        if (!box.isEmpty()) {
-          const size = new THREE.Vector3();
-          box.getSize(size);
-          record.physics.radius = Math.max(0.04, Math.min(size.x, size.z) * 0.45);
-          record.meta.halfHeight = size.y * 0.5;
-          record.meta.localMinYOffset = box.min.y - group.position.y;
-        }
-      }
+      if (isStatic) { record.physics.enabled = true; record.physics.gravity = false; }
 
+      group.updateMatrixWorld(true);
       group.userData.entity = record;
       group.traverse((c) => {
         if (c.isMesh) {
@@ -712,8 +893,25 @@
 
       if (!group.parent) scene.add(group);
       APP.entities.push(record);
+
+      if (record.physics.enabled) {
+        attachCannonBodyToEntity(record);
+      } else {
+        const m = computeLocalGeometryMetrics(group);
+        record.meta.localCenter = m.localCenter;
+        record.meta.localMinYOffset = m.minY;
+        record.meta.halfHeight = m.size.y * 0.5;
+        record.physics.radius = Math.max(0.04, Math.min(m.size.x, m.size.z) * 0.45);
+      }
+
       APP.emit('entity:registered', record);
       return record;
+    };
+
+    APP.rebuildEntityPhysics = function rebuildEntityPhysics(entOrId) {
+      const ent = APP.findEntity(entOrId);
+      if (!ent) return null;
+      return attachCannonBodyToEntity(ent);
     };
 
     APP.findEntity = function findEntity(query) {
@@ -734,6 +932,11 @@
       if (!ent) return false;
       const idx = APP.entities.indexOf(ent);
       if (idx !== -1) APP.entities.splice(idx, 1);
+
+      if (ent.physics?.body) {
+        try { physicsWorld.removeBody(ent.physics.body); } catch (_) {}
+        ent.physics.body = null;
+      }
 
       if (ent.heldBy && typeof ent.heldBy === 'object' && ent.heldBy.heldEntity === ent) ent.heldBy.heldEntity = null;
       if (APP.bot && APP.bot.heldEntity === ent) APP.bot.heldEntity = null;
@@ -815,7 +1018,7 @@
       if (fwdFlat.lengthSq() < 0.001) fwdFlat.set(0, 0, -1);
       fwdFlat.normalize();
       const pos = APP.headPos.clone().addScaledVector(fwdFlat, dist);
-      pos.y = groundY ? 0 : Math.max(0.2, APP.headPos.y - 0.18);
+      pos.y = groundY ? 0 : Math.max(0.25, APP.headPos.y - 0.18);
       return pos;
     };
 
@@ -866,18 +1069,24 @@
           }
         }
 
-        const isFloating = !!(opts.floating || group.userData.floating);
-        if (opts.position) group.position.copy(opts.position);
-        else if (group.position.lengthSq() < 0.0001) group.position.copy(APP.getSpawnPosition(opts.distance || 1.1, !isFloating));
-
         const userOnUpdate = typeof group.userData.onUpdate === 'function' ? group.userData.onUpdate : null;
         const wrappedUpdate = userOnUpdate
           ? (dt, ent) => userOnUpdate(dt, performance.now() * 0.001, ent)
           : null;
 
-        const hasDynamicGrav = (udPhys.gravity !== undefined) ? !!udPhys.gravity : (opts.gravity ?? false);
+        const isFloating = !!(opts.floating || group.userData.floating);
         const isStaticFlag = (udPhys.isStatic !== undefined) ? !!udPhys.isStatic : (!!group.userData.isStatic || !!opts.isStatic);
-        const physEnabled = isStaticFlag ? false : (udPhys.enabled !== undefined ? !!udPhys.enabled : (opts.physics !== false));
+        const isCustomSim = !!(group.userData.skipGround && userOnUpdate);
+        const defaultGrav = (!isFloating && !isStaticFlag && !isCustomSim);
+        const hasDynamicGrav = (udPhys.gravity !== undefined) ? !!udPhys.gravity : (opts.gravity !== undefined ? !!opts.gravity : defaultGrav);
+        const physEnabled = isStaticFlag ? true : (udPhys.enabled !== undefined ? !!udPhys.enabled : (opts.physics !== false && !isCustomSim && !isFloating));
+
+        if (opts.position) group.position.copy(opts.position);
+        else if (group.position.lengthSq() < 0.0001) {
+          group.position.copy(APP.getSpawnPosition(opts.distance || 1.1, !isFloating));
+          // Slight drop height if dynamic gravity is active so you see natural settling unless positioned explicitly
+          if (hasDynamicGrav && !skipGround && !isStaticFlag) group.position.y = Math.max(group.position.y, 0.05);
+        }
 
         const entity = APP.registerEntity(group, {
           name: opts.name || group.userData.name || 'procedural_object',
@@ -888,8 +1097,8 @@
           physics: {
             gravity: isStaticFlag ? false : hasDynamicGrav,
             enabled: physEnabled,
-            bounce: udPhys.bounce ?? opts.bounce ?? 0.28,
-            friction: udPhys.friction ?? opts.friction ?? 0.88,
+            bounce: udPhys.bounce ?? opts.bounce ?? 0.24,
+            friction: udPhys.friction ?? opts.friction ?? 0.65,
             mass: udPhys.mass ?? opts.mass
           },
           meta: { isStatic: isStaticFlag },
@@ -1244,7 +1453,7 @@
         ent.physics.sleeping = false;
         if (ent.physics.vel && slot.vel) {
           ent.physics.vel.copy(slot.vel);
-          if (ent.physics.vel.lengthSq() > 64) ent.physics.vel.setLength(8);
+          if (ent.physics.vel.lengthSq() > 100) ent.physics.vel.setLength(10);
         }
       }
       if (typeof ent.onRelease === 'function') ent.onRelease(slot);
@@ -2156,9 +2365,16 @@
 
     async function discoverInstructionFiles() {
       const found = new Set();
-      let repoScanOk = false;
+      // Local parallel HEAD probe first (much faster than unauthenticated GitHub REST API)
+      await Promise.all(Array.from({ length: 12 }, (_, idx) => {
+        const name = `instruction${idx + 1}.txt`;
+        if (typeof APP.sandboxFiles[name] === 'string') { found.add(name); return Promise.resolve(); }
+        return fetch(`./${name}?t=${Date.now()}`, { method: 'HEAD', cache: 'no-store' })
+          .then((res) => { if (res.ok) found.add(name); else if (res.status === 404) localStorage.removeItem(`APP_CACHE_${name}`); })
+          .catch(() => { if (localStorage.getItem(`APP_CACHE_${name}`)) found.add(name); });
+      }));
 
-      if (APP.repo.owner && APP.repo.name) {
+      if (!found.size && APP.repo.owner && APP.repo.name) {
         try {
           const headers = APP.repo.pat ? { Authorization: `Bearer ${APP.repo.pat}` } : {};
           const res = await fetch(
@@ -2168,24 +2384,11 @@
           if (res.ok) {
             const items = await res.json();
             if (Array.isArray(items)) {
-              repoScanOk = true;
               items.forEach(it => { if (/^instruction\d+\.txt$/i.test(it.name)) found.add(it.name); });
+              clearStaleInstructionCaches(found);
             }
           }
         } catch (_) {}
-      }
-
-      if (repoScanOk) {
-        for (const k of Object.keys(APP.sandboxFiles || {})) if (/^instruction\d+\.txt$/i.test(k)) found.add(k);
-        clearStaleInstructionCaches(found);
-      } else {
-        await Promise.all(Array.from({ length: 12 }, (_, idx) => {
-          const name = `instruction${idx + 1}.txt`;
-          if (typeof APP.sandboxFiles[name] === 'string') { found.add(name); return Promise.resolve(); }
-          return fetch(`./${name}?t=${Date.now()}`, { method: 'HEAD', cache: 'no-store' })
-            .then((res) => { if (res.ok) found.add(name); else if (res.status === 404) localStorage.removeItem(`APP_CACHE_${name}`); })
-            .catch(() => { if (localStorage.getItem(`APP_CACHE_${name}`)) found.add(name); });
-        }));
       }
       return Array.from(found).sort((a, b) => parseInt(a.match(/\d+/)?.[0] || '0', 10) - parseInt(b.match(/\d+/)?.[0] || '0', 10));
     }
@@ -2295,15 +2498,17 @@
 
       const coreOrder = ['ai_models.txt', 'visual.txt', 'toolbar.txt', 'bot.txt', 'ik.txt', 'motion.txt', 'brain.txt', 'hands.txt'];
 
-      const [persRaw, , coreTexts, instrFiles] = await Promise.all([
+      const instrFilesPromise = discoverInstructionFiles();
+      const [persRaw, , coreTexts] = await Promise.all([
         fetchTextWithCache('personality.txt'),
         APP.trainingMemory.reload(),
-        Promise.all(coreOrder.map(f => fetchTextWithCache(f))),
-        discoverInstructionFiles()
+        Promise.all(coreOrder.map(f => fetchTextWithCache(f)))
       ]);
       if (persRaw) APP.modules['personality.txt'] = persRaw;
 
-      const instrTextsPromise = Promise.all(instrFiles.map(f => fetchTextWithCache(f)));
+      const instrTextsPromise = instrFilesPromise.then((files) =>
+        Promise.all(files.map(f => fetchTextWithCache(f))).then((texts) => ({ files, texts }))
+      );
 
       for (let i = 0; i < coreOrder.length; i++) {
         const file = coreOrder[i], raw = coreTexts[i];
@@ -2322,7 +2527,7 @@
         }
       }
 
-      const instrTexts = await instrTextsPromise;
+      const { files: instrFiles, texts: instrTexts } = await instrTextsPromise;
       for (let i = 0; i < instrFiles.length; i++) {
         if (instrTexts[i]) await executeModuleFile(instrFiles[i], instrTexts[i]);
       }
@@ -2335,7 +2540,7 @@
     };
 
     // =========================================================================
-    // 11. REPO & LOCAL ASSET LOADER (Parallel Probing)
+    // 11. REPO & LOCAL ASSET LOADER (Parallel Probing + Real Physics)
     // =========================================================================
     const ASSET_EXT_GLB = /\.(glb|gltf)$/i;
     const ASSET_EXT_IMG = /\.(png|jpe?g|webp)$/i;
@@ -2571,7 +2776,13 @@
               }
 
               group.position.copy(spawnPos);
-              const ent = APP.registerEntity(group, { name: glbRec.cleanName, category: 'asset_glb', physics: { gravity: !!opts.gravity } });
+              if (opts.gravity !== false) group.position.y = Math.max(group.position.y, 0.04);
+
+              const ent = APP.registerEntity(group, {
+                name: glbRec.cleanName,
+                category: 'asset_glb',
+                physics: { gravity: opts.gravity !== false, enabled: true }
+              });
               try {
                 if (APP.visual?.applyDissolveShader) APP.visual.applyDissolveShader(group, 'materialize');
                 else if (typeof APP.materializeObject === 'function') APP.materializeObject(group);
@@ -2599,7 +2810,7 @@
           const group = new THREE.Group();
           const mesh = new THREE.Mesh(new THREE.PlaneGeometry(w, h), new THREE.MeshBasicMaterial({ map: tex, side: THREE.DoubleSide, transparent: true }));
           mesh.position.y = h * 0.5 + 0.15; group.add(mesh); group.position.copy(spawnPos);
-          const ent = APP.registerEntity(group, { name: imgRec.cleanName, category: 'asset_image' });
+          const ent = APP.registerEntity(group, { name: imgRec.cleanName, category: 'asset_image', physics: { enabled: false, gravity: false } });
           if (APP.visual?.applyDissolveShader) APP.visual.applyDissolveShader(group, 'materialize');
           APP.emit('entity:created', ent);
           if (APP.bot?.onEntityCreated) APP.bot.onEntityCreated(ent);
@@ -2616,7 +2827,7 @@
           const group = new THREE.Group();
           const mesh = new THREE.Mesh(new THREE.PlaneGeometry(0.8, 0.45), new THREE.MeshBasicMaterial({ map: tex, side: THREE.DoubleSide }));
           mesh.position.y = 0.45; group.add(mesh); group.position.copy(spawnPos);
-          const ent = APP.registerEntity(group, { name: vidRec.cleanName, category: 'asset_video' });
+          const ent = APP.registerEntity(group, { name: vidRec.cleanName, category: 'asset_video', physics: { enabled: false, gravity: false } });
           if (APP.visual?.applyDissolveShader) APP.visual.applyDissolveShader(group, 'materialize');
           APP.emit('entity:created', ent);
           if (APP.bot?.onEntityCreated) APP.bot.onEntityCreated(ent);
@@ -2818,7 +3029,7 @@
     };
 
     // =========================================================================
-    // 14. POSE, ZERO-JITTER SLEEP PHYSICS & XR PLANE COLLISIONS
+    // 14. POSE, REAL RIGIDBODY STEPPING (CANNON-ES) & XR PLANE COLLISIONS
     // =========================================================================
     APP.updateHeadPose = function updateHeadPose() {
       if (renderer.xr.isPresenting && typeof renderer.xr.updateCamera === 'function') {
@@ -2839,8 +3050,8 @@
       if (!slot.hasPrevPos) { slot.prevPos.copy(slot.pos); slot.hasPrevPos = true; slot.vel.set(0, 0, 0); return; }
       if (dt > 1e-4) {
         _handVelTmp.subVectors(slot.pos, slot.prevPos).divideScalar(dt);
-        if (_handVelTmp.lengthSq() > 100) _handVelTmp.setLength(10);
-        slot.vel.lerp(_handVelTmp, 0.42);
+        if (_handVelTmp.lengthSq() > 144) _handVelTmp.setLength(12);
+        slot.vel.lerp(_handVelTmp, 0.45);
       }
       slot.prevPos.copy(slot.pos);
     }
@@ -2962,6 +3173,54 @@
       APP.xrPlanes = APP.planes;
     }
 
+    function syncStaticEnvColliders() {
+      const T = APP.TABLE;
+      const sig = T ? `${T.minX.toFixed(3)},${T.maxX.toFixed(3)},${T.topY.toFixed(3)},${T.minZ.toFixed(3)},${T.maxZ.toFixed(3)}` : '';
+      if (sig !== tableSig) {
+        tableSig = sig;
+        if (tableBody) { try { physicsWorld.removeBody(tableBody); } catch (_) {} tableBody = null; }
+        if (T) {
+          const w = Math.max(0.1, T.maxX - T.minX), d = Math.max(0.1, T.maxZ - T.minZ);
+          const h = Math.max(0.04, (T.topY - (T.bottomY ?? T.topY - 0.06)));
+          tableBody = new CANNON.Body({ mass: 0, material: physDefaultMat });
+          tableBody.addShape(new CANNON.Box(new CANNON.Vec3(w * 0.5, h * 0.5, d * 0.5)));
+          tableBody.position.set((T.minX + T.maxX) * 0.5, T.topY - h * 0.5, (T.minZ + T.maxZ) * 0.5);
+          physicsWorld.addBody(tableBody);
+        }
+      }
+
+      // Sync horizontal XR planes above floor (e.g. real-world tables/desks in Quest AR)
+      if (APP.xrMode !== 'none') {
+        const horiz = APP.planes.filter(p => p.orientation === 'horizontal' && p.pos.y > 0.12);
+        while (xrPlaneBodies.length > horiz.length) {
+          const b = xrPlaneBodies.pop();
+          try { physicsWorld.removeBody(b); } catch (_) {}
+        }
+        for (let i = 0; i < horiz.length; i++) {
+          const p = horiz[i];
+          const hx = Math.max(0.08, (p.box.max.x - p.box.min.x) * 0.5);
+          const hz = Math.max(0.08, (p.box.max.z - p.box.min.z) * 0.5);
+          let b = xrPlaneBodies[i];
+          if (!b) {
+            b = new CANNON.Body({ mass: 0, material: physDefaultMat });
+            b.addShape(new CANNON.Box(new CANNON.Vec3(hx, 0.025, hz)));
+            physicsWorld.addBody(b);
+            xrPlaneBodies.push(b);
+          } else {
+            b.shapes[0].halfExtents.set(hx, 0.025, hz);
+            b.shapes[0].updateConvexPolyhedronRepresentation?.();
+            b.updateBoundingRadius();
+          }
+          b.position.set((p.box.min.x + p.box.max.x) * 0.5, p.pos.y - 0.025, (p.box.min.z + p.box.max.z) * 0.5);
+        }
+      } else if (xrPlaneBodies.length) {
+        while (xrPlaneBodies.length) {
+          const b = xrPlaneBodies.pop();
+          try { physicsWorld.removeBody(b); } catch (_) {}
+        }
+      }
+    }
+
     const _capSeg = new THREE.Vector3(), _capToC = new THREE.Vector3(), _capClosest = new THREE.Vector3(), _objCenter = new THREE.Vector3();
 
     function pushDynamicEntityOutsideRobotCapsules(ent, caps) {
@@ -2972,9 +3231,9 @@
       if (b) _objCenter.set(b.center[0], b.center[1], b.center[2]);
       else ent.group.getWorldPosition(_objCenter);
 
+      let pushed = false;
       for (let i = 0; i < caps.length; i++) {
         const cap = caps[i];
-        // Ignore all robot arm/hand/finger capsules so hands never punt target objects before BVH contact/grasp
         if (cap.part && /arm|hand|wrist|finger|elbow/i.test(cap.part)) continue;
         _capSeg.subVectors(cap.b, cap.a);
         const lenSq = _capSeg.lengthSq();
@@ -2992,42 +3251,17 @@
           const pen = minR - Math.sqrt(dSq);
           ent.group.position.addScaledVector(_capToC, pen);
           _objCenter.addScaledVector(_capToC, pen);
-          if (ent.physics?.vel) {
-            ent.physics.sleeping = false;
-            const vn = ent.physics.vel.dot(_capToC);
-            if (vn < 0) ent.physics.vel.addScaledVector(_capToC, -vn * (1 + Math.min(0.3, ent.physics.bounce || 0.25)));
-          }
-          ent.group.updateMatrixWorld(true);
+          pushed = true;
         }
       }
-    }
-
-    function getEntitySupportY(ent, minY, T, b) {
-      if (minY <= 0.014) return 0;
-      const cx = b ? b.center[0] : ent.group.position.x;
-      const cz = b ? b.center[2] : ent.group.position.z;
-      if (T && cx >= T.minX - 0.03 && cx <= T.maxX + 0.03 && cz >= T.minZ - 0.03 && cz <= T.maxZ + 0.03 && minY <= T.topY + 0.018 && minY >= T.topY - 0.14) return T.topY;
-      for (const pl of APP.planes) {
-        if (pl.orientation === 'horizontal' && cx >= pl.box.min.x && cx <= pl.box.max.x && cz >= pl.box.min.z && cz <= pl.box.max.z && minY <= pl.pos.y + 0.018 && minY >= pl.pos.y - 0.14) return pl.pos.y;
+      if (pushed) {
+        ent.group.updateMatrixWorld(true);
+        syncGroupToCannonBody(ent, true);
       }
-      // Support on other static or sleeping entities (prevents stacking jitter!)
-      let bestTop = null;
-      for (let i = 0; i < APP.entities.length; i++) {
-        const other = APP.entities[i];
-        if (!other || other === ent || !other.group?.parent || other.isHeld || other.heldByBot || other._drawingInProgress) continue;
-        if (!other.meta?.isStatic && !other.physics?.sleeping && !other.physics?.grounded) continue;
-        const ob = APP.bvh?.getEntityBoundsWorld?.(other);
-        if (!ob) continue;
-        if (cx >= ob.min[0] - 0.02 && cx <= ob.max[0] + 0.02 && cz >= ob.min[2] - 0.02 && cz <= ob.max[2] + 0.02) {
-          if (minY <= ob.maxY + 0.018 && minY >= ob.maxY - 0.10) {
-            if (bestTop === null || ob.maxY > bestTop) bestTop = ob.maxY;
-          }
-        }
-      }
-      return bestTop;
     }
 
     function stepPhysics(dt) {
+      // 1. Update hand-held transforms
       for (const key of ['left', 'right', 'dhand']) {
         const slot = APP.hands[key];
         if (slot.active && slot.heldEntity) {
@@ -3035,6 +3269,7 @@
           if (!ent.heldByBot) {
             ent.group.position.copy(slot.heldOffsetPos).applyQuaternion(slot.quat).add(slot.pos);
             ent.group.quaternion.copy(slot.quat).multiply(slot.heldOffsetQuat);
+            ent.group.updateMatrixWorld(true);
             if (ent.physics) {
               ent.physics.sleeping = false;
               if (ent.physics.vel) ent.physics.vel.copy(slot.vel || _handVelTmp.set(0, 0, 0));
@@ -3044,80 +3279,110 @@
         }
       }
 
+      syncStaticEnvColliders();
+
       const robotCaps = APP.ik?.getRobotBodyCapsules?.() || null;
       const nowMs = performance.now();
-      const T = APP.TABLE;
 
-      for (const ent of APP.entities) {
+      // 2. Run entity custom hooks & sync Three.js -> Cannon before step
+      for (let i = 0; i < APP.entities.length; i++) {
+        const ent = APP.entities[i];
         if (typeof ent.onUpdate === 'function') {
           try { ent.onUpdate(dt, ent); } catch (err) { console.error('[Entity onUpdate Error]', ent.name, err); }
         }
-        if (ent.isHeld || ent.heldByBot || ent._drawingInProgress || ent._drawingLocked || ent.meta?.verletRope || ent.meta?.isStatic) continue;
+        if (ent._drawingInProgress || ent._drawingLocked || ent.meta?.verletRope) continue;
         if (!ent.physics.enabled) continue;
 
-        const hasGrav = !!ent.physics.gravity;
-        const vel = ent.physics.vel;
-        const velSq = vel.lengthSq();
+        if (!ent.physics.body) attachCannonBodyToEntity(ent);
+        const body = ent.physics.body;
+        if (!body) continue;
 
-        let b = APP.bvh?.getEntityBoundsWorld?.(ent) || null;
-        let minY = b ? b.minY : (ent.group.position.y + (ent.meta?.localMinYOffset ?? 0));
-        let supY = getEntitySupportY(ent, minY, T, b);
-
-        if (ent.physics.sleeping && velSq < 0.0008 && supY !== null) {
-          if (Math.abs(supY - minY) > 0.005) {
-            ent.group.position.y += (supY - minY);
-            ent.group.updateMatrixWorld(true);
+        const isHeldNow = !!(ent.isHeld || ent.heldByBot);
+        if (isHeldNow) {
+          if (body.type !== CANNON.Body.KINEMATIC) {
+            body.type = CANNON.Body.KINEMATIC;
+            body.mass = 0;
+            body.updateMassProperties();
+            body.collisionResponse = false;
           }
+          body.velocity.set(0, 0, 0);
+          body.angularVelocity.set(0, 0, 0);
+          syncGroupToCannonBody(ent, false);
+          ent.physics._wasHeld = true;
           continue;
         }
 
-        if (velSq > 0.0015 || supY === null) ent.physics.sleeping = false;
-
-        if (hasGrav) {
-          if (supY === null || vel.y > 0.08) vel.y -= 9.81 * dt;
-          else vel.y = 0;
-        } else if (velSq > 0) {
-          vel.multiplyScalar(Math.exp(-dt * 7.5));
-        }
-
-        if (vel.lengthSq() < 0.0004 && supY !== null) {
-          vel.set(0, 0, 0);
-          if (Math.abs(supY - minY) > 0.004) {
-            ent.group.position.y += (supY - minY);
-            ent.group.updateMatrixWorld(true);
-          }
-          ent.physics.grounded = true;
-          ent.physics.sleeping = true;
-          continue;
-        }
-
-        ent.group.position.addScaledVector(vel, dt);
-        ent.physics.grounded = false;
-        ent.group.updateMatrixWorld(true);
-
-        b = APP.bvh?.getEntityBoundsWorld?.(ent) || null;
-        minY = b ? b.minY : (ent.group.position.y + (ent.meta?.localMinYOffset ?? 0));
-        supY = getEntitySupportY(ent, minY, T, b);
-
-        if (supY !== null && vel.y <= 0.08) {
-          ent.group.position.y += (supY - minY);
-          ent.group.updateMatrixWorld(true);
-          vel.y = Math.abs(vel.y) > 0.42 ? -vel.y * ent.physics.bounce : 0;
-          const damp = Math.exp(-dt * 11.0);
-          vel.x *= damp; vel.z *= damp;
-          if (Math.hypot(vel.x, vel.z) < 0.03) { vel.x = 0; vel.z = 0; }
-          ent.physics.grounded = true;
-          if (Math.abs(vel.y) < 0.05 && Math.hypot(vel.x, vel.z) < 0.025) {
-            vel.set(0, 0, 0);
-            ent.physics.sleeping = true;
+        if (ent.physics._wasHeld) {
+          ent.physics._wasHeld = false;
+          if (!ent.meta?.isStatic) {
+            body.type = CANNON.Body.DYNAMIC;
+            body.mass = ent.physics._mass || 0.8;
+            body.updateMassProperties();
+            body.collisionResponse = true;
+            body.wakeUp();
+            if (ent.physics.vel) {
+              body.velocity.set(ent.physics.vel.x, ent.physics.vel.y, ent.physics.vel.z);
+            }
+            if (ent.physics.angVel) {
+              body.angularVelocity.set(ent.physics.angVel.x, ent.physics.angVel.y, ent.physics.angVel.z);
+            }
+            syncGroupToCannonBody(ent, true);
+            ent.physics._lastSyncedVel.copy(ent.physics.vel);
+            continue;
           }
         }
+
+        if (ent.meta?.isStatic) continue;
+
+        // Detect if external code (robot hand contact, IK placement, etc.) moved group or modified vel
+        const posMoved = ent.group.position.distanceToSquared(ent.physics._lastSyncedPos) > 1e-6;
+        const quatDot = Math.abs(ent.group.quaternion.dot(ent.physics._lastSyncedQuat));
+        if (posMoved || quatDot < 0.99995) {
+          syncGroupToCannonBody(ent, true);
+        }
+
+        if (ent.physics.vel.distanceToSquared(ent.physics._lastSyncedVel) > 1e-4) {
+          body.velocity.set(ent.physics.vel.x, ent.physics.vel.y, ent.physics.vel.z);
+          body.wakeUp();
+          ent.physics._lastSyncedVel.copy(ent.physics.vel);
+        }
+
+        // Transfer spin queued by bot.txt BVH contact physics into Cannon angular velocity
+        const rotSt = ent.group.userData?._handRotState;
+        if (rotSt && rotSt.angVel.lengthSq() > 0.02) {
+          body.angularVelocity.x += rotSt.angVel.x;
+          body.angularVelocity.y += rotSt.angVel.y;
+          body.angularVelocity.z += rotSt.angVel.z;
+          rotSt.angVel.set(0, 0, 0);
+          body.wakeUp();
+        }
+
+        // Respect runtime gravity flag
+        if (!ent.physics.gravity) {
+          body.linearDamping = 0.65;
+          body.angularDamping = 0.65;
+          if (body.sleepState !== CANNON.Body.SLEEPING) {
+            body.force.y += body.mass * 9.81;
+          }
+        } else {
+          body.linearDamping = 0.06;
+          body.angularDamping = 0.16;
+        }
+      }
+
+      // 3. Step real physics world (fixed 60Hz substeps for rock-solid stacking & collisions)
+      physicsWorld.step(1 / 60, Math.min(dt, 0.05), 4);
+
+      // 4. Sync Cannon -> Three.js & check robot torso/leg capsules
+      for (let i = 0; i < APP.entities.length; i++) {
+        const ent = APP.entities[i];
+        if (ent.isHeld || ent.heldByBot || ent._drawingInProgress || ent._drawingLocked || ent.meta?.verletRope || ent.meta?.isStatic) continue;
+        if (!ent.physics.enabled || !ent.physics.body) continue;
+
+        syncCannonBodyToGroup(ent);
 
         if (robotCaps && (!ent._robReleaseMs || nowMs - ent._robReleaseMs > 750)) {
           pushDynamicEntityOutsideRobotCapsules(ent, robotCaps);
-        }
-        if (APP.bvh?.resolveEntityWorldCollisions && vel.lengthSq() > 0.02) {
-          APP.bvh.resolveEntityWorldCollisions(ent, APP.entities, 0);
         }
       }
     }
@@ -3125,7 +3390,7 @@
     // =========================================================================
     // 15. WEBXR-SAFE FAST & BRIGHT OFF-SCREEN VISION CAPTURE
     // =========================================================================
-    const VIS_W = 256, VIS_H = 192;
+    const VIS_W = 224, VIS_H = 168;
     const _visRT = new THREE.WebGLRenderTarget(VIS_W, VIS_H, { depthBuffer: true, type: THREE.UnsignedByteType });
     const _visCam = new THREE.PerspectiveCamera(86, VIS_W / VIS_H, 0.04, 80);
     const _visPixels = new Uint8Array(VIS_W * VIS_H * 4);
@@ -3153,7 +3418,6 @@
           _visFwdTmp.subVectors(_visLookTmp, _visCam.position);
           if (_visFwdTmp.lengthSq() > 1e-5) {
             _visFwdTmp.normalize();
-            // Step slightly in front of robot head mesh so visor/nose never blocks eye camera
             _visCam.position.addScaledVector(_visFwdTmp, 0.07);
           }
           _visCam.lookAt(_visLookTmp);
@@ -3191,7 +3455,6 @@
         if (!_visFillHemi.parent) { scene.add(_visFillHemi); addedHemi = true; }
         if (!_visFillDir.parent) { scene.add(_visFillDir); addedDir = true; }
 
-        // Keep pixelRatio=1 so WebGL viewport matches exact VIS_W x VIS_H render target pixels!
         renderer.setPixelRatio(1);
         renderer.setRenderTarget(_visRT);
         renderer.setScissorTest(false);
@@ -3243,7 +3506,7 @@
 
     APP.captureVisionFrame = function captureVisionFrame(force = false, fromRobotEye = false) {
       const now = performance.now();
-      const minCacheMs = force ? 140 : 650;
+      const minCacheMs = force ? 220 : 800;
       if (APP.latestVisionB64 && now - _lastVisionRenderMs < minCacheMs) {
         return APP.latestVisionB64;
       }
@@ -3258,7 +3521,7 @@
 
     APP.captureVisionFrameAsync = function captureVisionFrameAsync(force = true, fromRobotEye = false) {
       const now = performance.now();
-      if (!force && APP.latestVisionB64 && now - _lastVisionRenderMs < 450) {
+      if (!force && APP.latestVisionB64 && now - _lastVisionRenderMs < 550) {
         return Promise.resolve(APP.latestVisionB64);
       }
       if (!renderer.xr.isPresenting) {
@@ -3289,7 +3552,7 @@
 
       if (renderer.xr.isPresenting) {
         const nowMs = performance.now();
-        const periodicLive = APP.bot?.isLiveConnected?.() && !APP.botSpeaking && (nowMs - _lastVisionRenderMs > 1200);
+        const periodicLive = APP.bot?.isLiveConnected?.() && !APP.botSpeaking && (nowMs - _lastVisionRenderMs > 1800);
         if (APP._visionCaptureWanted || periodicLive) {
           APP._visionCaptureWanted = false;
           const b64 = _renderVisionPass(APP._visionFromRobotEye);
@@ -3316,7 +3579,7 @@
 
     await APP.loadAllModules();
     APP.scanRepoAssets();
-    if (!renderer.xr.isPresenting) _renderVisionPass(false);
   </script>
 </body>
 </html>
+
