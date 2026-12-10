@@ -1,10 +1,12 @@
+
+
 # ======================================================================
 # brain.txt — Social Perception, Evolving training_memory.txt & Live AI Mind
 # ======================================================================
 
 @ability: robot_brain_subsystem
 @autorun
-@desc: User hand/gesture/clap/demonstration/offering perception, natural-language training_memory.txt learning & evolution, adaptive behavioral weights, facial/gaze coupling, real action-outcome verification, full embodied AI schemas, and Gemini Live WebSocket.
+@desc: User hand/gesture/clap/demonstration/offering perception, natural-language training_memory.txt learning & evolution, adaptive behavioral weights, facial/gaze coupling, fast non-blocking action verification with live room radar, full embodied AI schemas, and Gemini Live WebSocket.
 @match: brain subsystem
 @code:
 (function () {
@@ -20,7 +22,7 @@
       ensureEntityProps, getSceneRigidEntities, isEntityHeldByRobot, getEntityWorldCenter,
       resolveSceneTarget, scoreNameMatch, loadPersonalityFile, parsePersonalityText,
       loadRobotModel, openRobotPickerModal, normalizeAngle, getSupportTable, getRoomBounds,
-      saveLearnerState, tokenizeQuery, awaitActionOutcome
+      saveLearnerState, tokenizeQuery, awaitActionOutcome, getCompactRadar
     } = C;
 
     const _v1 = new THREE.Vector3(), _v2 = new THREE.Vector3(), _v3 = new THREE.Vector3(), _v4 = new THREE.Vector3();
@@ -37,10 +39,8 @@
     }
 
     function parseTrainingMemoryText(rawTxt, source = 'repo') {
-      const txt = String(rawTxt || '').replace(/\r\n/g, '\n');
-      trainMem.raw = txt;
-      const lines = txt.split('\n'), entries = [];
-      let curSection = 'General';
+      const txt = String(rawTxt || '').replace(/\r\n/g, '\n'); trainMem.raw = txt;
+      const lines = txt.split('\n'), entries = []; let curSection = 'General';
       for (let i = 0; i < lines.length; i++) {
         const line = lines[i].trim();
         if (!line || line.startsWith('<!--') || line.startsWith('---') || line.startsWith('===')) continue;
@@ -81,8 +81,7 @@
           if (devSaved) {
             let sec = 'Learned Experience';
             for (const rawL of devSaved.split('\n')) {
-              const l = rawL.trim();
-              if (/^#{1,4}\s+/.test(l)) { sec = l.replace(/^#{1,4}\s+/, '').trim(); continue; }
+              const l = rawL.trim(); if (/^#{1,4}\s+/.test(l)) { sec = l.replace(/^#{1,4}\s+/, '').trim(); continue; }
               const c = l.replace(/^[-*•]\s+/, '').trim();
               if (c.length >= 6 && !trainMem.entries.some((e) => e.text.toLowerCase() === c.toLowerCase())) {
                 trainMem.entries.push({ id: `tm_dev_${trainMem.entries.length}`, section: sec, text: c, tokens: tmTokens(`${sec} ${c}`), hits: 1, confidence: 0.82, source: 'developed', updatedMs: Date.now() });
@@ -90,10 +89,7 @@
             }
           }
           if (APP.modules) APP.modules['training_memory.txt'] = serializeTrainingMemory(trainMem.entries);
-        } else if (devSaved) {
-          parseTrainingMemoryText(devSaved, 'developed');
-          if (APP.modules) APP.modules['training_memory.txt'] = devSaved;
-        }
+        } else if (devSaved) { parseTrainingMemoryText(devSaved, 'developed'); if (APP.modules) APP.modules['training_memory.txt'] = devSaved; }
         trainMem.lastReloadMs = performance.now();
       } finally { trainMem.loading = false; }
       return trainMem;
@@ -106,11 +102,7 @@
       const scored = trainMem.entries.map((e) => {
         let sc = e.confidence * 2.0 + (e.source === 'repo' ? 0.8 : 0.4);
         if (secLow && e.section.toLowerCase().includes(secLow)) sc += 3.0;
-        if (qToks.length && e.tokens.length) {
-          let ov = 0;
-          for (const qt of qToks) { if (e.tokens.includes(qt)) ov += 2.2; else if (e.tokens.some((et) => et.includes(qt) || qt.includes(et))) ov += 1.1; }
-          sc += ov;
-        }
+        if (qToks.length && e.tokens.length) { let ov = 0; for (const qt of qToks) { if (e.tokens.includes(qt)) ov += 2.2; else if (e.tokens.some((et) => et.includes(qt) || qt.includes(et))) ov += 1.1; } sc += ov; }
         return { entry: e, score: sc };
       });
       scored.sort((a, b) => b.score - a.score);
@@ -550,7 +542,7 @@
     }
 
     // ==================================================================
-    // 4. SPEECH INTENT & UNAMBIGUOUS WORLD PERCEPTION SNAPSHOT
+    // 4. SPEECH INTENT & CLEAR WORLD PERCEPTION SNAPSHOT
     // ==================================================================
     function ensureFacingUserForSpeech() {
       if (!robot.ready || robot.mode !== 'idle' || robot.improvHold || robot.mountTask || robot.hangTask || robot.wallLeanTask || robot.walkTarget.active || C.fn.isActionBusy?.() || !APP.headPos) return;
@@ -629,7 +621,7 @@
       };
 
       const allRigids = getSceneRigidEntities(), table = getSupportTable();
-      const objects = allRigids.slice(-18).map((o) => {
+      const objects = allRigids.map((o) => {
         const geo = APP.bvh?.analyzeEntityGeometry?.(o), b = geo ? geo.bounds : APP.bvh?.getEntityBoundsWorld?.(o);
         const p = b ? new THREE.Vector3(b.center[0], b.center[1], b.center[2]) : C.getEntRoot(o).position, rel = relDescribe(p);
         let heldBy = 'nobody';
@@ -642,77 +634,54 @@
         if (heldBy !== 'nobody') restingOn = heldBy;
         else if (b && b.minY <= 0.04) restingOn = 'floor';
         else if (table && b && p.x >= table.minX && p.x <= table.maxX && p.z >= table.minZ && p.z <= table.maxZ && Math.abs(b.minY - table.topY) < 0.06) restingOn = 'table';
-        else if (b) {
-          for (const other of allRigids) {
-            if (other === o) continue;
-            const ob = APP.bvh?.getEntityBoundsWorld?.(other);
-            if (ob && p.x >= ob.min[0] && p.x <= ob.max[0] && p.z >= ob.min[2] && p.z <= ob.max[2] && Math.abs(b.minY - ob.maxY) < 0.05) { restingOn = other.name || other.id; break; }
-          }
-        }
-        const chestW = embodiedSelf.proprioception.chest;
-        let nearCorner = null, nearEdge = null, nearSurf = null;
-        if (geo) {
-          let bdC = Infinity; for (const c of geo.corners) { const d = c.pos.distanceTo(chestW); if (d < bdC) { bdC = d; nearCorner = { label: c.label, pos: r3(c.pos) }; } }
-          let bdE = Infinity; for (const e of geo.edges) { const d = e.mid.distanceTo(chestW); if (d < bdE) { bdE = d; nearEdge = { label: e.label, mid: r3(e.mid), len_m: r2(e.length) }; } }
-          let bdS = Infinity; for (const sf of geo.surfaces) { const d = sf.center.distanceTo(chestW); if (d < bdS) { bdS = d; nearSurf = { face: sf.name, center: r3(sf.center), normal: r3(sf.normal) }; } }
-        }
-        const item = { id: o.id, name: o.name, category: o.category, shape: geo ? geo.shape : 'unknown', size_m: b ? [r2(b.size[0]), r2(b.size[1]), r2(b.size[2])] : null, mass_kg: geo ? r2(geo.mass) : 0.6, world_pos: r3(p), min_y: b ? r2(b.minY) : r2(p.y), max_y: b ? r2(b.maxY) : r2(p.y), resting_on: restingOn, held_by: heldBy, can_place_on_top: geo ? geo.canPlaceOnTop : false, is_hollow_container: geo ? geo.isHollowTop : false, recommended_grasp: geo ? (geo.graspPlan.twoHanded ? `two_hands:${geo.graspPlan.style}` : 'one_hand') : 'one_hand', nearest_surface: nearSurf, nearest_edge: nearEdge, nearest_corner: nearCorner, dist_m: rel.dist, relative_to_robot: rel.dir, body_relative: { forward_m: rel.forward_m, left_m: rel.left_m, height_m: r2(p.y), reach_hint: rel.reach_hint } };
+        const item = {
+          id: o.id, name: o.name, category: o.category, shape: geo ? geo.shape : 'unknown',
+          size_m: b ? [r2(b.size[0]), r2(b.size[1]), r2(b.size[2])] : null, mass_kg: geo ? r2(geo.mass) : 0.6,
+          world_pos: r3(p), resting_on: restingOn, held_by: heldBy,
+          recommended_grasp: geo ? (geo.graspPlan.twoHanded ? `two_hands:${geo.graspPlan.style}` : 'one_hand') : 'one_hand',
+          dist_m: rel.dist, relative_to_robot: rel.dir, reach_hint: rel.reach_hint
+        };
         if (detailMode && (!queryTarget || scoreNameMatch(queryTarget, o.id, [o.name]) >= 25)) item.full_geometry = APP.bvh.inspectEntityDetailed(o);
         return item;
-      });
+      }).sort((a, b) => a.dist_m - b.dist_m).slice(0, 18);
 
       const rb = getRoomBounds();
       const dirClearance = (dx, dz) => { let best = 6.0; if (dx > 0.1) best = Math.min(best, (rb.maxX - robot.worldPos.x) / dx); if (dx < -0.1) best = Math.min(best, (rb.minX - robot.worldPos.x) / dx); if (dz > 0.1) best = Math.min(best, (rb.maxZ - robot.worldPos.z) / dz); if (dz < -0.1) best = Math.min(best, (rb.minZ - robot.worldPos.z) / dz); return r2(Math.max(0, best)); };
-      const envPlanes = (APP.planes || []).slice(0, 8).map((pl) => ({ semantic: pl.semantic || pl.orientation, orientation: pl.orientation, center: pl.pos ? r3(pl.pos) : null, size_m: pl.box ? [r2(pl.box.max.x - pl.box.min.x), r2(pl.box.max.y - pl.box.min.y), r2(pl.box.max.z - pl.box.min.z)] : null, top_y: pl.box ? r2(pl.box.max.y) : null }));
-      const describeHumanHand = (side) => { const h = obsHandState[side]; if (!h.isTracked) return 'not_visible'; return { pos: r3(h.activePinchPos), pose: h.handPoseLabel, waving: h.isWaving, beckoning: h.isBeckoning, offering_handshake: h.isOfferingHandshake, pointing: h.pointingInfo || null }; };
+      const describeHumanHand = (side) => { const h = obsHandState[side]; if (!h.isTracked) return 'not_visible'; return { pos: r3(h.activePinchPos), pose: h.handPoseLabel, waving: h.isWaving, beckoning: h.isBeckoning, pointing: h.pointingInfo || null }; };
       const userRel = relDescribe(hp), obsList = C.fn.getWalkObstacles ? C.fn.getWalkObstacles() : [];
-      const wallsAndObstacles = obsList.slice(0, 12).map((o) => ({ id: o.id, kind: o.kind, x_range: [r2(o.minX), r2(o.maxX)], z_range: [r2(o.minZ), r2(o.maxZ)], size_m: [r2(o.maxX - o.minX), r2((o.topY || 0) - (o.bottomY || 0)), r2(o.maxZ - o.minZ)], top_y: r2(o.topY || 0) }));
+      const wallsAndObstacles = obsList.slice(0, 10).map((o) => ({ id: o.id, kind: o.kind, x_range: [r2(o.minX), r2(o.maxX)], z_range: [r2(o.minZ), r2(o.maxZ)], top_y: r2(o.topY || 0) }));
       const relevantMem = queryTrainingMemory(`${queryTarget} ${teacherObserver.currentActivity} ${objects.map((o) => o.name).join(' ')}`, 6).map((m) => `[${m.section}] ${m.text}`);
 
       return {
-        coordinate_frame: 'World [x, y, z] in meters. Robot local frame: +X = robot left, +Y = up, +Z = robot forward.',
-        xr_mode: APP.xrMode || 'none', ar_passthrough: !!APP.isAR,
-        environment: APP.visual?.getEnvironment?.() || 'default', room_bounds: rb,
+        coordinate_frame: 'World [x, y, z] in meters. Robot local: +X=left, +Y=up, +Z=forward.',
+        xr_mode: APP.xrMode || 'none', room_bounds: rb,
         support_table: table ? { x: r2(table.x), z: r2(table.z), top_y: r2(table.topY), min_x: r2(table.minX), max_x: r2(table.maxX), min_z: r2(table.minZ), max_z: r2(table.maxZ) } : null,
-        environment_planes: envPlanes, walls_and_obstacles: wallsAndObstacles,
+        walls_and_obstacles: wallsAndObstacles,
         clearance_around_robot_m: { front: dirClearance(fwdX, fwdZ), back: dirClearance(-fwdX, -fwdZ), left: dirClearance(leftX, leftZ), right: dirClearance(-leftX, -leftZ) },
         my_robot_body: {
-          note: 'THIS IS YOUR OWN ROBOT BODY AND YOUR OWN HANDS.',
-          world_pos: robStatus.world_pos, body_yaw_deg: robStatus.body_yaw_deg, posture: robStatus.posture,
+          world_pos: robStatus.world_pos, body_yaw_deg: robStatus.body_yaw_deg, posture: robStatus.posture, mode: robStatus.mode, walking: robStatus.walking,
           arm_max_reach_m: robStatus.arm_max_reach_m,
           my_left_hand: { holding: robStatus.holding_left, fingers: robStatus.left_fingers, world_pos: robStatus.body_parts?.left_hand || null },
           my_right_hand: { holding: robStatus.holding_right, fingers: robStatus.right_fingers, world_pos: robStatus.body_parts?.right_hand || null },
           my_holding_2h: robStatus.holding_2h,
-          last_action_result: robot.lastActionResult || null,
-          embodied_self: robStatus.embodied_self,
-          body_parts: robStatus.body_parts
+          last_action_result: robot.lastActionResult || null
         },
         user_human: {
-          note: 'THIS IS THE HUMAN USER (NOT YOU).',
           head_pos: r3(hp), dist_m: userRel.dist, relative_to_robot: userRel.dir, posture: hp.y < 1.24 ? 'crouching' : 'standing',
-          approaching: userSocial.isApproaching, moving_away: userSocial.isMovingAway, facing_robot: userSocial.facingRobotScore > 0.5,
-          clapping: (performance.now() - userSocial.clapState.lastClapMs) < 1800 ? { count: userSocial.clapState.count, context: userSocial.clapState.contextTag } : false,
-          offering_object: userSocial.offering.active ? { id: userSocial.offering.entity?.id, name: userSocial.offering.entity?.name, confidence: r2(userSocial.offering.confidence) } : false,
-          demonstrating: userSocial.demonstration.active ? { entity_id: userSocial.demonstration.entityId, shape: userSocial.demonstration.entityShape, actions: userSocial.demonstration.actions } : false,
-          current_activity: teacherObserver.currentActivity, recent_actions: teacherObserver.getRecentEvents(),
+          facing_robot: userSocial.facingRobotScore > 0.5, current_activity: teacherObserver.currentActivity,
           looking_at: userLookingAt, last_pointed_spot: getLastPointedSpot(),
           user_holding_any: getUserHeldEntity()?.name || null,
           human_left_hand: describeHumanHand('left'), human_right_hand: describeHumanHand('right')
         },
         training_memory_relevant: relevantMem,
-        learned_adaptation: {
-          preferred_distance_m: r2(learnerState.preferences.preferredUserDistanceM),
-          preferred_handover_height_m: r2(learnerState.preferences.preferredHandoverHeightM),
-          preferred_pace: r2(learnerState.preferences.preferredPace),
-          learned_routines: learnerState.routines.slice(-6).map((r) => ({ shape: r.shape, category: r.category, steps: r.steps, confidence: r2(r.confidence) }))
-        },
-        facial_state: APP.ik.getFacialState(), spatial_memory: APP.ik.getSpatialMemory(),
-        fbx_animations_available: APP.fbx.listAnimations(), learned_skills: Object.entries(APP.repoState?.clips || {}).map(([n, c]) => ({ name: n, description: c.description || '' })), objects
+        fbx_animations_available: APP.fbx.listAnimations(),
+        learned_skills: Object.entries(APP.repoState?.clips || {}).map(([n, c]) => ({ name: n, description: c.description || '' })),
+        objects
       };
     }
 
     // ==================================================================
-    // 5. UNIFIED AI TOOLS (Valid OpenAPI Schemas & Verified Outcomes)
+    // 5. UNIFIED AI TOOLS (Fast Async Verification + Live Radar)
     // ==================================================================
     const txtSnapshots = new Map();
     function modifyExistingEntity(entityId, action, jsCode, summaryNote) {
@@ -751,12 +720,12 @@
 
     const ARM_SPEC_SCHEMA = {
       type: 'object',
-      description: 'Target for one robot arm/hand. +side=outward from torso, +forward=in front of chest, up=world height meters (e.g. 1.7=overhead, 1.4=shoulder, 0.9=waist, 0.2=floor).',
+      description: 'Target for one robot arm/hand. +side=outward from torso, +forward=in front of chest, up=world height meters.',
       properties: {
         forward: { type: 'number', description: 'Meters forward from torso (-0.2 back to 0.65 front).' },
         side: { type: 'number', description: 'Meters laterally outward (0.18 natural, 0.52 stretched out, -0.15 across chest).' },
         up: { type: 'number', description: 'Height in meters (0.15 floor, 0.95 hip, 1.38 shoulder, 1.78 overhead).' },
-        target: { type: 'string', description: 'Optional body landmark ("top_of_head","chin","chest","hips","knee") or scene target.' },
+        target: { type: 'string', description: 'Optional body landmark or scene target.' },
         target_world: { type: 'array', items: { type: 'number' }, description: 'Exact world [x, y, z] wrist target.' },
         palm: { type: 'string', description: '"inward" | "up" | "down" | "forward" | "out".' },
         fingers: { type: 'string', description: '"open" | "fist" | "point" | "two_fingers" | "three_fingers" | "four_fingers" | "thumbs_up" | "ok" | "pinch" | "claw" | "flat" | "relaxed".' },
@@ -778,34 +747,34 @@
         head: { type: 'object', properties: { yaw: { type: 'number' }, pitch: { type: 'number' }, roll: { type: 'number' }, look_at: { type: 'string' }, look_at_pos: { type: 'array', items: { type: 'number' } } } },
         left_arm: ARM_SPEC_SCHEMA,
         right_arm: ARM_SPEC_SCHEMA,
-        left_foot: { type: 'array', items: { type: 'number' }, description: '[x_left_m, y_lift_above_floor_m, z_fwd_m] e.g. [0.14, 0.35, 0.15] lifts left foot.' },
-        right_foot: { type: 'array', items: { type: 'number' }, description: '[x_left_m, y_lift_above_floor_m, z_fwd_m] e.g. [-0.14, 0.35, 0.15] lifts right foot.' }
+        left_foot: { type: 'array', items: { type: 'number' }, description: '[x_left_m, y_lift_above_floor_m, z_fwd_m]' },
+        right_foot: { type: 'array', items: { type: 'number' }, description: '[x_left_m, y_lift_above_floor_m, z_fwd_m]' }
       }
     };
 
     const BRAIN_TOOL_NAMES = new Set(['train_and_remember', 'recall_memory', 'forget_memory', 'record_user_feedback', 'generate_or_show_picture']);
     const BOT_TOOLS = [
-      { name: 'perceive_world', description: 'Inspect live 3D awareness: my_robot_body (hands, posture, COM/xCOM, joint angles), user_human (human hands, pointing spot, posture), training_memory.txt rules, room clearances, and objects.', parameters: { type: 'object', properties: { target: { type: 'string' }, detail: { type: 'string' } } } },
-      { name: 'inspect_object', description: 'Get complete 3D geometry of a specific object: exact shape, size_m, mass_kg, 8 world corners, 12 edges, 6 surface centers & normals, is_hollow_container, and grasp plan.', parameters: { type: 'object', properties: { target: { type: 'string' } }, required: ['target'] } },
+      { name: 'perceive_world', description: 'Get real-time 3D positions, IDs, and distances of all objects in the room, user hands, and your own body.', parameters: { type: 'object', properties: { target: { type: 'string' }, detail: { type: 'string' } } } },
+      { name: 'inspect_object', description: 'Get exact 3D shape, size, corners, edges, and surfaces of a specific object.', parameters: { type: 'object', properties: { target: { type: 'string' } }, required: ['target'] } },
       { name: 'change_robot_model', description: 'Change the robot 3D character model (.glb URL, repo asset name, "default" for Xbot, or "picker").', parameters: { type: 'object', properties: { model: { type: 'string' } }, required: ['model'] } },
-      { name: 'walk_to', description: 'Walk using A* obstacle avoidance to user, home, any entity, "pointed_spot"/"there", [x, z], or direction + distance_m. Supports realistic styles ("normal","casual","confident","march","sneak","run","swagger","happy","tired","zombie") and blends GitHub FBX animations if present.', parameters: { type: 'object', properties: { target: { type: 'string' }, x: { type: 'number' }, z: { type: 'number' }, direction: { type: 'string' }, distance_m: { type: 'number' }, style: { type: 'string' } } } },
-      { name: 'turn_to', description: 'Pivot robot body and feet smoothly toward target ("around", "left", "right", "user", "pointed_spot", entity) or angle_deg.', parameters: { type: 'object', properties: { target: { type: 'string' }, angle_deg: { type: 'number' }, relative: { type: 'boolean' } } } },
+      { name: 'walk_to', description: 'Walk using A* obstacle avoidance to user, home, any entity, "pointed_spot"/"there", [x, z], or direction + distance_m. Styles: "normal","casual","confident","march","sneak","run","swagger","happy","tired","zombie".', parameters: { type: 'object', properties: { target: { type: 'string' }, x: { type: 'number' }, z: { type: 'number' }, direction: { type: 'string' }, distance_m: { type: 'number' }, style: { type: 'string' } } } },
+      { name: 'turn_to', description: 'Pivot robot body smoothly toward target ("around", "left", "right", "user", "pointed_spot", entity) or angle_deg.', parameters: { type: 'object', properties: { target: { type: 'string' }, angle_deg: { type: 'number' }, relative: { type: 'boolean' } } } },
       { name: 'set_posture', description: 'Change full-body posture: "stand", "crouch", "sit", "kneel", "lay_back", or "lay_front".', parameters: { type: 'object', properties: { posture: { type: 'string' } }, required: ['posture'] } },
-      { name: 'follow_user', description: 'Follow the user continuously while maintaining comfortable learned social distance.', parameters: { type: 'object', properties: { enabled: { type: 'boolean' } }, required: ['enabled'] } },
-      { name: 'offer_handshake', description: 'Approach the user and extend right hand for a handshake (ONLY call when user asks to shake hands).', parameters: { type: 'object', properties: {} } },
-      { name: 'lean_against_wall', description: 'Walk to a nearby wall or boundary and lean naturally against it.', parameters: { type: 'object', properties: {} } },
-      { name: 'express_gesture', description: 'Apply natural expressive body language: "wave", "curious", "agree", "disagree", "disappointed", "excited", "thinking", "shrug", "empathy", "explain".', parameters: { type: 'object', properties: { concept: { type: 'string' }, intensity: { type: 'number' } }, required: ['concept'] } },
-      { name: 'improvise_motion', description: 'Improvise ANY full-body pose, stretch, arm extension, finger count/sign, foot lift/balance, expressive walk style, or multi-keyframe choreography. Set hold=true to hold a pose until next command.', parameters: { type: 'object', properties: { intent: { type: 'string' }, base_fbx: { type: 'string' }, hold: { type: 'boolean' }, loop: { type: 'boolean' }, queue: { type: 'boolean' }, keyframes: { type: 'array', items: KEYFRAME_SCHEMA } }, required: ['intent', 'keyframes'] } },
-      { name: 'interact_physics', description: 'Physical interaction with objects & world: pick_up (1-hand for small, 2-hand for big/heavy), rotate_wheel, swap_hands, touch, pet, poke, push, hit, shake, place_on_table, place_on_object, place_at_pos, hand_to_user, toss_to_user, throw_at, kick, clap_objects, release. Targets can be entity names, "pointed_spot"/"there", "table", or "my_head".', parameters: { type: 'object', properties: { action: { type: 'string' }, object_id: { type: 'string' }, hand: { type: 'string' }, target: { type: 'string' }, target_pos: { type: 'array', items: { type: 'number' } }, speed: { type: 'number' } }, required: ['action'] } },
-      { name: 'rotate_held_object', description: 'Rotate a currently held object smoothly with both hands or one hand.', parameters: { type: 'object', properties: { angle_deg: { type: 'number' }, axis: { type: 'string' }, speed_deg: { type: 'number' }, target: { type: 'string' } } } },
+      { name: 'follow_user', description: 'Follow the user continuously.', parameters: { type: 'object', properties: { enabled: { type: 'boolean' } }, required: ['enabled'] } },
+      { name: 'offer_handshake', description: 'Approach the user and extend right hand for a handshake.', parameters: { type: 'object', properties: {} } },
+      { name: 'lean_against_wall', description: 'Walk to a nearby wall and lean against it.', parameters: { type: 'object', properties: {} } },
+      { name: 'express_gesture', description: 'Expressive gesture: "wave", "curious", "agree", "disagree", "disappointed", "excited", "thinking", "shrug", "empathy", "explain".', parameters: { type: 'object', properties: { concept: { type: 'string' }, intensity: { type: 'number' } }, required: ['concept'] } },
+      { name: 'improvise_motion', description: 'Improvise ANY full-body pose, stretch, arm/finger sign, or choreography. Set hold=true to hold until next command.', parameters: { type: 'object', properties: { intent: { type: 'string' }, base_fbx: { type: 'string' }, hold: { type: 'boolean' }, loop: { type: 'boolean' }, queue: { type: 'boolean' }, keyframes: { type: 'array', items: KEYFRAME_SCHEMA } }, required: ['intent', 'keyframes'] } },
+      { name: 'interact_physics', description: 'Physical interaction: pick_up (1-hand small, 2-hand big), place_on_table, place_on_object, place_at_pos, hand_to_user, toss_to_user, throw_at, touch, pet, poke, push, hit, shake, kick, rotate_wheel, swap_hands, release.', parameters: { type: 'object', properties: { action: { type: 'string' }, object_id: { type: 'string' }, hand: { type: 'string' }, target: { type: 'string' }, target_pos: { type: 'array', items: { type: 'number' } }, speed: { type: 'number' } }, required: ['action'] } },
+      { name: 'rotate_held_object', description: 'Rotate a currently held object smoothly.', parameters: { type: 'object', properties: { angle_deg: { type: 'number' }, axis: { type: 'string' }, speed_deg: { type: 'number' }, target: { type: 'string' } } } },
       { name: 'perform_sequence', description: 'Execute a continuous multi-step sequence of walk_to, interact_physics, point_at, improvise_motion, set_posture, turn_to.', parameters: { type: 'object', properties: { steps: { type: 'array', items: { type: 'object', properties: { type: { type: 'string' }, action: { type: 'string' }, target: { type: 'string' }, object_id: { type: 'string' }, target_pos: { type: 'array', items: { type: 'number' } }, x: { type: 'number' }, z: { type: 'number' }, style: { type: 'string' }, posture: { type: 'string' }, intent: { type: 'string' }, keyframes: { type: 'array', items: KEYFRAME_SCHEMA }, hold: { type: 'boolean' }, loop: { type: 'boolean' }, duration: { type: 'number' } } } } }, required: ['steps'] } },
-      { name: 'point_at', description: 'Point index finger accurately at any object, sub-part (e.g. via target_pos from inspect_object), "pointed_spot", user, direction, or [x,y,z].', parameters: { type: 'object', properties: { target: { type: 'string' }, target_pos: { type: 'array', items: { type: 'number' } }, hand: { type: 'string' }, duration: { type: 'number' } } } },
-      { name: 'look_at', description: 'Turn head/neck toward a target entity, "pointed_spot", "teacher", or [x,y,z].', parameters: { type: 'object', properties: { target: { type: 'string' }, target_pos: { type: 'array', items: { type: 'number' } } } } },
-      { name: 'mount_on', description: 'Sit on, straddle, or stand on top of any large entity/furniture.', parameters: { type: 'object', properties: { target: { type: 'string' }, mode: { type: 'string' } }, required: ['target'] } },
+      { name: 'point_at', description: 'Point index finger at any object, target_pos, "pointed_spot", user, or direction.', parameters: { type: 'object', properties: { target: { type: 'string' }, target_pos: { type: 'array', items: { type: 'number' } }, hand: { type: 'string' }, duration: { type: 'number' } } } },
+      { name: 'look_at', description: 'Turn head toward a target entity, "pointed_spot", "teacher", or [x,y,z].', parameters: { type: 'object', properties: { target: { type: 'string' }, target_pos: { type: 'array', items: { type: 'number' } } } } },
+      { name: 'mount_on', description: 'Sit on, straddle, or stand on top of furniture/large object.', parameters: { type: 'object', properties: { target: { type: 'string' }, mode: { type: 'string' } }, required: ['target'] } },
       { name: 'use_object', description: 'Pick up and use/play a prop or mount furniture.', parameters: { type: 'object', properties: { object_id: { type: 'string' }, action: { type: 'string' } } } },
       { name: 'hang_on_bar', description: 'Walk under a high bar and hang with both hands.', parameters: { type: 'object', properties: { bar_id: { type: 'string' }, style: { type: 'string' } } } },
       { name: 'copy_teacher', description: 'Mirror user hand positions & posture. mode="live" | "stop".', parameters: { type: 'object', properties: { mode: { type: 'string' } }, required: ['mode'] } },
-      { name: 'set_ik_handles', description: 'Show or hide draggable 3D IK handle spheres on robot joints.', parameters: { type: 'object', properties: { visible: { type: 'boolean' } }, required: ['visible'] } },
+      { name: 'set_ik_handles', description: 'Show or hide draggable 3D IK handle spheres.', parameters: { type: 'object', properties: { visible: { type: 'boolean' } }, required: ['visible'] } },
       { name: 'relax_pose', description: 'Stop current action and smoothly return to natural relaxed pose.', parameters: { type: 'object', properties: {} } },
       { name: 'fbx_inspired_action', description: 'Play an FBX reference animation or styled walk from the GitHub repo.', parameters: { type: 'object', properties: { intent: { type: 'string' }, target: { type: 'string' }, speed: { type: 'number' }, loop: { type: 'boolean' } }, required: ['intent'] } },
       { name: 'spawn_fbx', description: 'Spawn an .fbx character/prop into the room.', parameters: { type: 'object', properties: { filename: { type: 'string' }, x: { type: 'number' }, y: { type: 'number' }, z: { type: 'number' } }, required: ['filename'] } },
@@ -861,30 +830,60 @@
       } finally { stopMagicGenerationPose(); }
     }
 
-    async function awaitPhysicalAndVerify(startRes, kind, args, waitMs = 5600) {
-      if (!startRes || startRes.status === 'error' || startRes.ok === false) return startRes;
-      if (typeof awaitActionOutcome !== 'function') return startRes;
+    function watchAsyncGoalForLive(epoch, kind, label) {
+      if (!liveConnected || !liveWS || liveWS.readyState !== 1) return;
+      const start = performance.now();
+      const check = () => {
+        if (!liveConnected || !liveWS || liveWS.readyState !== 1 || robot.actionEpoch !== epoch) return;
+        const busy = !!(C.fn.isActionBusy?.() || robot.walkTarget.active);
+        if (busy && (performance.now() - start) < 9000) { setTimeout(check, 220); return; }
+        const res = robot.lastActionResult;
+        const heldNow = !!(robot.held.left.obj || robot.held.right.obj || robot.held.left.sharedObj);
+        if (kind === 'pick_up' && !heldNow) {
+          const reason = robot.tactile.lastFailNote || res?.reason || 'Could not grasp the object.';
+          if (!APP.botSpeaking) sendLiveText(`[PHYSICAL UPDATE: Failed to grab "${label}": ${reason}. Be honest and ask or try another approach.]`).catch(() => {});
+        } else if (res && res.success === false && !APP.botSpeaking) {
+          sendLiveText(`[PHYSICAL UPDATE: Action "${kind}" did not finish: ${res.reason || 'blocked'}. Be honest with the user.]`).catch(() => {});
+        }
+      };
+      setTimeout(check, 500);
+    }
+
+    async function awaitPhysicalAndVerify(startRes, kind, args, waitMs = 950) {
+      if (!startRes || startRes.status === 'error' || startRes.ok === false) return Object.assign({ ok: false }, startRes);
+      if (typeof awaitActionOutcome !== 'function') return Object.assign({ ok: true }, startRes);
       const epoch = robot.actionEpoch;
-      const out = await awaitActionOutcome(epoch, waitMs);
+      const effectiveWait = liveConnected ? Math.min(waitMs, (kind === 'pick_up' && !startRes.walking_to) ? 1100 : 450) : waitMs;
+      const out = await awaitActionOutcome(epoch, effectiveWait);
+
       if (kind === 'pick_up') {
         const heldNow = !!(out.robot_holding_left || out.robot_holding_right || out.robot_holding_2h);
-        if (!heldNow) return { ok: false, grabbed: false, error: out.fail_note || out.last_action_result?.reason || 'Did not grasp the object.', outcome: out };
-        return { ok: true, grabbed: true, holding_left: out.robot_holding_left, holding_right: out.robot_holding_right, holding_2h: out.robot_holding_2h, outcome: out };
+        if (heldNow) return { ok: true, grabbed: true, holding_left: out.robot_holding_left, holding_right: out.robot_holding_right, holding_2h: out.robot_holding_2h, outcome: out };
+        if (out.in_progress && !out.superseded) {
+          watchAsyncGoalForLive(epoch, 'pick_up', startRes.object || startRes.walking_to || args?.object_id || 'object');
+          return { ok: true, status: 'moving_to_grab', grabbed: false, note: 'Actively walking/reaching to grab now; do NOT claim you already have it yet.', outcome: out };
+        }
+        return { ok: false, grabbed: false, error: out.fail_note || out.last_action_result?.reason || 'Did not grasp the object.', outcome: out };
       }
       if (kind === 'place') {
         const stillHolding = !!(out.robot_holding_left || out.robot_holding_right || out.robot_holding_2h);
-        if (stillHolding && out.timed_out) return { ok: false, placed: false, error: 'Still walking/reaching to place destination.', outcome: out };
-        return { ok: !stillHolding, placed: !stillHolding, outcome: out };
+        if (!stillHolding) return { ok: true, placed: true, outcome: out };
+        if (out.in_progress) {
+          watchAsyncGoalForLive(epoch, 'place', args?.target || 'surface');
+          return { ok: true, status: 'moving_to_place', placed: false, note: 'Actively moving to place it.', outcome: out };
+        }
+        return { ok: false, placed: false, error: 'Could not place object.', outcome: out };
       }
       if (out.last_action_result && out.last_action_result.success === false && !out.superseded) {
         return { ok: false, error: out.last_action_result.reason || out.fail_note || 'Action did not complete.', outcome: out };
       }
+      if (out.in_progress && (kind === 'walk' || kind === 'sequence')) {
+        watchAsyncGoalForLive(epoch, kind, args?.target || 'destination');
+      }
       return Object.assign({ ok: true }, startRes, { outcome: out });
     }
 
-    async function executeToolCall(name, args) {
-      robot.lastUserCommandMs = performance.now();
-      const a = args || {}, pureAI = APP.instWeight <= 0;
+    async function _executeToolInner(name, a, pureAI) {
       const extraBotTools = C.extraBotTools || new Map();
       if (name === 'change_robot_model') {
         const m = String(a.model || '').trim(), low = m.toLowerCase();
@@ -895,47 +894,46 @@
       }
       if (name === 'perceive_world' || name === 'get_spatial_awareness') return { ok: true, awareness: buildWorldPerceptionSnapshot(a.target || a.query || '', String(a.detail || '').toLowerCase() === 'full') };
       if (name === 'inspect_object') { const h = resolveSceneTarget(a.target || 'latest'); return h?.obj ? { ok: true, geometry: APP.bvh.inspectEntityDetailed(h.obj) } : { ok: false, error: 'Object not found.' }; }
-      if (name === 'walk_to') { const r = a.direction !== undefined ? C.fn.walkRelative(a.direction, a.distance_m) : C.fn.walkTo(a.x !== undefined ? a.x : a.target, a.z !== undefined ? a.z : (a.x !== undefined ? undefined : null), null, null, a.style || null); return await awaitPhysicalAndVerify(r, 'walk', a, 6200); }
-      if (name === 'turn_to') { const r = C.fn.turnTo(a.angle_deg !== undefined ? a.angle_deg : (a.target || 'around'), a.relative); return await awaitPhysicalAndVerify(r, 'turn', a, 2400); }
-      if (name === 'set_posture') { const r = C.fn.setPosture(a.posture); return await awaitPhysicalAndVerify(r, 'posture', a, 1200); }
+      if (name === 'walk_to') { const r = a.direction !== undefined ? C.fn.walkRelative(a.direction, a.distance_m) : C.fn.walkTo(a.x !== undefined ? a.x : a.target, a.z !== undefined ? a.z : (a.x !== undefined ? undefined : null), null, null, a.style || null); return await awaitPhysicalAndVerify(r, 'walk', a, 2400); }
+      if (name === 'turn_to') { const r = C.fn.turnTo(a.angle_deg !== undefined ? a.angle_deg : (a.target || 'around'), a.relative); return await awaitPhysicalAndVerify(r, 'turn', a, 900); }
+      if (name === 'set_posture') { const r = C.fn.setPosture(a.posture); return await awaitPhysicalAndVerify(r, 'posture', a, 700); }
       if (name === 'follow_user') return C.fn.followUser(a.enabled !== false);
-      if (name === 'offer_handshake') { const r = C.fn.offerHandshake(); return await awaitPhysicalAndVerify(r, 'handshake', a, 3500); }
-      if (name === 'lean_against_wall') { const r = C.fn.leanAgainstWall(); return await awaitPhysicalAndVerify(r, 'lean', a, 4500); }
+      if (name === 'offer_handshake') { const r = C.fn.offerHandshake(); return await awaitPhysicalAndVerify(r, 'handshake', a, 1200); }
+      if (name === 'lean_against_wall') { const r = C.fn.leanAgainstWall(); return await awaitPhysicalAndVerify(r, 'lean', a, 1200); }
       if (name === 'express_gesture') return C.fn.composeDynamicGesture(a.concept || 'curious', a.intensity ?? 1.0) || { ok: true };
-      if (name === 'improvise_motion') { const r = C.fn.improviseMotion(a.intent, a.keyframes, a.loop, a.hold, a.base_fbx, a.queue); const waitT = (a.loop || a.hold) ? 650 : 2200; return await awaitPhysicalAndVerify(r, 'improvise', a, waitT); }
+      if (name === 'improvise_motion') { const r = C.fn.improviseMotion(a.intent, a.keyframes, a.loop, a.hold, a.base_fbx, a.queue); return await awaitPhysicalAndVerify(r, 'improvise', a, (a.loop || a.hold) ? 450 : 1200); }
       if (name === 'interact_physics') {
         const r = C.fn.interactPhysics(a.action, a.object_id, a.target, a.speed, a.hand, a.target_pos);
         const lowAct = String(a.action || '').toLowerCase();
         const kind = /pick|grab|take|get|fetch|hold|lift/.test(lowAct) ? 'pick_up' : (/place|put|set_down|stack/.test(lowAct) ? 'place' : 'physics');
-        const waitT = /hand_to/.test(lowAct) ? 2400 : 6200;
-        return await awaitPhysicalAndVerify(r, kind, a, waitT);
+        return await awaitPhysicalAndVerify(r, kind, a, 2800);
       }
-      if (name === 'rotate_held_object') { const r = C.fn.rotateHeldObject(a.angle_deg ?? 95, a.axis || 'wheel', a.speed_deg || 150, a.target || 'auto'); return await awaitPhysicalAndVerify(r, 'rotate', a, 2200); }
-      if (name === 'perform_sequence') { const r = C.fn.executeSequence(a.steps); return await awaitPhysicalAndVerify(r, 'sequence', a, 7500); }
-      if (name === 'point_at' || name === 'tentacle_point') { const r = C.fn.pointAt(a.target, a.target_pos || a.coords, a.hand, a.duration); return await awaitPhysicalAndVerify(r, 'point', a, 700); }
+      if (name === 'rotate_held_object') { const r = C.fn.rotateHeldObject(a.angle_deg ?? 95, a.axis || 'wheel', a.speed_deg || 150, a.target || 'auto'); return await awaitPhysicalAndVerify(r, 'rotate', a, 1200); }
+      if (name === 'perform_sequence') { const r = C.fn.executeSequence(a.steps); return await awaitPhysicalAndVerify(r, 'sequence', a, 2400); }
+      if (name === 'point_at' || name === 'tentacle_point') { const r = C.fn.pointAt(a.target, a.target_pos || a.coords, a.hand, a.duration); return await awaitPhysicalAndVerify(r, 'point', a, 500); }
       if (name === 'look_at') { C.fn.setLookTarget(a.target_pos || a.target || 'teacher', true); return { ok: true, status: 'ok', looking_at: a.target_pos || a.target }; }
-      if (name === 'mount_on') { const r = C.fn.mountOnEntity(a.target, a.mode); return await awaitPhysicalAndVerify(r, 'mount', a, 5000); }
-      if (name === 'use_object') { const r = C.fn.useObject(a.object_id, a.action); return await awaitPhysicalAndVerify(r, 'use', a, 4500); }
-      if (name === 'hang_on_bar') { const r = await C.fn.hangOnBar(a.bar_id, a.style); return await awaitPhysicalAndVerify(r, 'hang', a, 5000); }
-      if (name === 'copy_teacher') { const m = String(a.mode || 'live').toLowerCase(); robot.copyTeacherActive = !(m === 'stop' || m === 'off'); if (!robot.copyTeacherActive) C.fn.relaxPose(); return { status: 'ok', copy_me_active: robot.copyTeacherActive }; }
-      if (name === 'set_ik_handles') { const v = C.fn.setHandlesVisible(!!a.visible); return { status: 'ok', visible: v }; }
+      if (name === 'mount_on') { const r = C.fn.mountOnEntity(a.target, a.mode); return await awaitPhysicalAndVerify(r, 'mount', a, 1600); }
+      if (name === 'use_object') { const r = C.fn.useObject(a.object_id, a.action); return await awaitPhysicalAndVerify(r, 'use', a, 1600); }
+      if (name === 'hang_on_bar') { const r = await C.fn.hangOnBar(a.bar_id, a.style); return await awaitPhysicalAndVerify(r, 'hang', a, 1600); }
+      if (name === 'copy_teacher') { const m = String(a.mode || 'live').toLowerCase(); robot.copyTeacherActive = !(m === 'stop' || m === 'off'); if (!robot.copyTeacherActive) C.fn.relaxPose(); return { ok: true, status: 'ok', copy_me_active: robot.copyTeacherActive }; }
+      if (name === 'set_ik_handles') { const v = C.fn.setHandlesVisible(!!a.visible); return { ok: true, status: 'ok', visible: v }; }
       if (name === 'relax_pose' || name === 'stop_task') return C.fn.relaxPose(true);
       if (name === 'fbx_inspired_action') return await APP.fbx.playAsInspiration(a.intent, a);
       if (name === 'spawn_fbx') return await APP.fbx.spawnFBX(a.filename, a.x, a.y, a.z);
       if (name === 'learn_skill') return await C.fn.captureCurrentPoseSkill(a.name, a.description, a.duration);
       if (name === 'play_clip') return C.fn.playClip(a.name, a.speed, a.amplitude, a.joint_offsets);
-      if (name === 'tentacle_grab') return await awaitPhysicalAndVerify(C.fn.interactPhysics('pick_up', a.target || 'latest'), 'pick_up', a, 6200);
-      if (name === 'tentacle_hand_to_user') return await awaitPhysicalAndVerify(C.fn.interactPhysics('hand_to_teacher', a.target || 'latest'), 'physics', a, 2400);
+      if (name === 'tentacle_grab') return await awaitPhysicalAndVerify(C.fn.interactPhysics('pick_up', a.target || 'latest'), 'pick_up', a, 2800);
+      if (name === 'tentacle_hand_to_user') return await awaitPhysicalAndVerify(C.fn.interactPhysics('hand_to_teacher', a.target || 'latest'), 'physics', a, 1600);
       if (name === 'tentacle_release') return C.fn.interactPhysics('release');
       if (name === 'tentacle_show') { C.fn.setLookTarget(a.target || 'latest', true); return C.fn.pointAt(a.target || 'latest'); }
-      if (name === 'interact_object') { const actMap = { grab: 'pick_up', hold: 'pick_up', bring: 'hand_to_teacher', hand: 'hand_to_teacher', give: 'hand_to_teacher', drop: 'release', inspect: 'touch', show: 'touch' }, mapped = actMap[String(a.action || '').toLowerCase()] || a.action || 'touch'; if (mapped === 'delete' || mapped === 'remove') { const h = resolveSceneTarget(a.target || 'latest'); if (h?.obj) { APP.removeEntity?.(h.obj, true); return { ok: true }; } } return await awaitPhysicalAndVerify(C.fn.interactPhysics(mapped, a.target || 'latest', null, 6.5, 'auto', a.coords), mapped === 'pick_up' ? 'pick_up' : 'physics', a, 6000); }
+      if (name === 'interact_object') { const actMap = { grab: 'pick_up', hold: 'pick_up', bring: 'hand_to_teacher', hand: 'hand_to_teacher', give: 'hand_to_teacher', drop: 'release', inspect: 'touch', show: 'touch' }, mapped = actMap[String(a.action || '').toLowerCase()] || a.action || 'touch'; if (mapped === 'delete' || mapped === 'remove') { const h = resolveSceneTarget(a.target || 'latest'); if (h?.obj) { APP.removeEntity?.(h.obj, true); return { ok: true }; } } return await awaitPhysicalAndVerify(C.fn.interactPhysics(mapped, a.target || 'latest', null, 6.5, 'auto', a.coords), mapped === 'pick_up' ? 'pick_up' : 'physics', a, 2800); }
       if (name === 'control_bot') {
         const act = String(a.action || '').toLowerCase();
         if (act === 'wave' || act === 'say_hi' || act === 'greet') return C.fn.composeDynamicGesture('wave', 1.0);
-        if (act === 'come_here' || act === 'come') return await awaitPhysicalAndVerify(C.fn.walkTo('come_here'), 'walk', a, 5500);
-        if (act === 'turn_around') return await awaitPhysicalAndVerify(C.fn.turnTo('around'), 'turn', a, 2000);
-        if (act === 'spin' || act === 'spin_360') return await awaitPhysicalAndVerify(C.fn.turnTo(360, true), 'turn', a, 2200);
-        if (act === 'face_user' || act === 'look_at_user') return await awaitPhysicalAndVerify(C.fn.turnTo('user'), 'turn', a, 2000);
+        if (act === 'come_here' || act === 'come') return await awaitPhysicalAndVerify(C.fn.walkTo('come_here'), 'walk', a, 2400);
+        if (act === 'turn_around') return await awaitPhysicalAndVerify(C.fn.turnTo('around'), 'turn', a, 900);
+        if (act === 'spin' || act === 'spin_360') return await awaitPhysicalAndVerify(C.fn.turnTo(360, true), 'turn', a, 1200);
+        if (act === 'face_user' || act === 'look_at_user') return await awaitPhysicalAndVerify(C.fn.turnTo('user'), 'turn', a, 900);
         if (act === 'dance') return C.fn.improviseMotion('dance', [{ duration: 0.38, lean_side: 0.14, crouch: 0.1, left_arm: { forward: 0.3, side: 0.35, up: 1.45, fingers: 'open' }, right_arm: { forward: 0.2, side: 0.25, up: 1.15, fingers: 'open' } }, { duration: 0.38, lean_side: -0.14, crouch: 0.05, left_arm: { forward: 0.2, side: 0.25, up: 1.15, fingers: 'open' }, right_arm: { forward: 0.3, side: 0.35, up: 1.45, fingers: 'open' } }], true, false);
         if (act === 'nod') return C.fn.composeDynamicGesture('agree', 1.0);
         return { ok: true };
@@ -956,14 +954,7 @@
         return { ok: true, training_memory: devOut, brain_memory: memOut };
       }
       if (name === 'recall_memory') {
-        return {
-          ok: true,
-          training_memory_matches: queryTrainingMemory(a.query || '', 10).map((m) => ({ section: m.section, rule: m.text, source: m.source, confidence: Number(m.confidence.toFixed(2)) })),
-          training_memory_count: trainMem.entries.length,
-          brain: APP.ai?.memory?.getBrainSummary?.() || null,
-          matched: a.query && APP.ai?.memory ? APP.ai.memory.retrieve(a.query, '', 8) : [],
-          adaptive_learner: { preferences: learnerState.preferences, strategy_weights: learnerState.strategyWeights, routines: learnerState.routines }
-        };
+        return { ok: true, training_memory_matches: queryTrainingMemory(a.query || '', 10).map((m) => ({ section: m.section, rule: m.text, source: m.source, confidence: Number(m.confidence.toFixed(2)) })), training_memory_count: trainMem.entries.length, brain: APP.ai?.memory?.getBrainSummary?.() || null, matched: a.query && APP.ai?.memory ? APP.ai.memory.retrieve(a.query, '', 8) : [], adaptive_learner: { preferences: learnerState.preferences, strategy_weights: learnerState.strategyWeights, routines: learnerState.routines } };
       }
       if (name === 'forget_memory') { const tmRes = forgetTrainingMemory(a.query); const aiRes = APP.ai?.memory ? APP.ai.memory.forget(a.query) : null; return { ok: true, training_memory: tmRes, brain_memory: aiRes }; }
       if (name === 'record_user_feedback') { recordReinforcement(!!a.positive, a.note || ''); return APP.ai?.memory ? { ok: true, recorded: APP.ai.memory.recordFeedback(a.positive ? true : (a.note || 'Correction'), a.note || '') } : { ok: true, reinforced: !!a.positive }; }
@@ -992,6 +983,16 @@
       return { ok: false, error: 'Unknown tool: ' + name };
     }
 
+    async function executeToolCall(name, args) {
+      robot.lastUserCommandMs = performance.now();
+      const out = await _executeToolInner(name, args || {}, APP.instWeight <= 0);
+      const res = (out && typeof out === 'object') ? out : { ok: true, result: out };
+      if (name !== 'perceive_world' && name !== 'get_spatial_awareness' && typeof getCompactRadar === 'function') {
+        res.room_radar = getCompactRadar();
+      }
+      return res;
+    }
+
     function buildSystemPrompt(ignoreInstructions, instWeight, isLiveWS) {
       if (APP.modules?.['personality.txt']) parsePersonalityText(APP.modules['personality.txt']);
       if (APP.modules?.['training_memory.txt'] && !trainMem.loaded) parseTrainingMemoryText(APP.modules['training_memory.txt'], 'repo');
@@ -1006,16 +1007,16 @@
 
       const lines = [
         `You are ${personality.name}, a calm, intelligent, physically grounded virtual being living inside the user's Mixed Reality room.`,
-        'CORE EMBODIED PRINCIPLES (THINK FROM FIRST PRINCIPLES):',
-        '1. STRICT HAND & BODY OWNERSHIP: `my_robot_body` (my_left_hand, my_right_hand, body_parts) is YOUR body. `user_human` (human_left_hand, human_right_hand) is the HUMAN USER. Never confuse the two!',
-        '2. HONEST PHYSICAL VERIFICATION: Every physical tool returns your ACTUAL post-action state (`grabbed`, `holding_left`, `holding_right`, `ok`, `error`). Small objects are grasped with 1 hand, large/heavy objects with 2 hands automatically. NEVER claim you grabbed or placed something unless the tool result confirms it!',
-        '3. PERSISTENT FULL-BODY IMPROVISATION (`improvise_motion`): You control every joint (`crouch`, `lean_forward`, `lean_side`, `twist`, `hip_shift`, `head`, `left_arm`, `right_arm`, `left_foot`, `right_foot`, `fingers`, `palm`, `hold`). Omitted channels persist across keyframes, and `hold: true` holds a pose stably until the next action.',
-        '4. NATURAL GAIT & FBX REFERENCES (`walk_to`, `fbx_inspired_action`): Use natural walking styles (`casual`, `confident`, `swagger`, `sneak`, `march`, `run`, `happy`, `tired`) or `fbx_inspired_action` to blend GitHub FBX animations as motion references.',
-        '5. GENERAL SPATIAL & MULTI-STEP REASONING (`inspect_object`, `perceive_world`, `perform_sequence`): Inspect exact 3D corners/edges/surfaces before pointing or placing, and update `training_memory.txt` via `train_and_remember` or `record_user_feedback` when you learn.',
+        'CRITICAL GROUNDING RULES (MUST OBEY):',
+        '1. NEVER LIE OR HALLUCINATE ACTIONS: NEVER say "I am walking", "I grabbed it", "I am pointing", or "Done" unless you ACTUALLY called the tool in this turn AND its returned JSON confirmed `ok: true`! If `grabbed: false` with `status: "moving_to_grab"`, say you are heading over to grab it — do NOT say you already have it until `holding_L`/`holding_R` or `grabbed: true` confirms it.',
+        '2. ALWAYS CHECK LIVE SURROUNDINGS: Objects in the room move and spawn dynamically! Whenever the user asks about the room, asks you to grab/touch/point at ANY object, or refers to "it"/"that"/"there", call `perceive_world` FIRST if you do not have the exact current object `id` from a recent `room_radar`.',
+        '3. STRICT BODY OWNERSHIP: `my_robot_body` (my_left_hand, my_right_hand, body_parts) is YOUR body. `user_human` (human_left_hand, human_right_hand) is the HUMAN USER.',
+        '4. NATURAL MOVEMENT & GRASPING: Small objects are grasped with 1 hand, large/heavy objects with 2 hands automatically via `interact_physics`. For custom poses or stretches, use `improvise_motion` (use `hold: true` only when asked to hold a pose). For realistic walking styles, pass `style` (`casual`, `confident`, `swagger`, `sneak`, `march`, `run`, `happy`, `tired`) to `walk_to`, or `fbx_inspired_action` for GitHub FBX animations.',
+        '5. SPATIAL PRECISION & LEARNING: Use `inspect_object(target)` for exact corners/edges/surfaces before pointing to sub-parts. Use `train_and_remember` or `record_user_feedback` to evolve `training_memory.txt`.',
         personality.raw ? `\nPERSONALITY PROFILE (personality.txt):\n${personality.raw}` : '',
         trainingRules ? `\nTRAINING MEMORY (training_memory.txt):\n${trainingRules}` : '',
         `\nBlend: ${useInst ? (100 - w) + '% AI / ' + w + '% Inst' : '100% PURE AI'}. Language: ${APP.lang || 'en-US'}.`,
-        '', brainMemory, '', 'LIVE 3D WORLD PERCEPTION & EMBODIED STATE:', awareness
+        '', brainMemory, '', 'INITIAL WORLD PERCEPTION SNAPSHOT (call perceive_world for live updates):', awareness
       ];
       if (isLiveWS && liveScope === 'system_only') lines.push('', 'GEMINI LIVE MODE = SYSTEM + DELEGATED BUILDER: Call `delegate_ai_generation(request)` for custom 3D modeling/world-FX while conversing in voice.');
       else if (!useInst) lines.push('', '100% PURE AI MODE: Write rich multi-part Three.js code via `create_procedural_object` or `run_world_fx`.');
@@ -1140,7 +1141,7 @@
                 if (!liveWS || liveWS.readyState !== 1 || APP.botSpeaking || lastMicLevel > 0.028) return;
                 const b64 = APP.captureVisionFrame(false);
                 if (b64) liveWS.send(JSON.stringify({ realtimeInput: { video: { mimeType: 'image/jpeg', data: String(b64).replace(/^data:image\/\w+;base64,/, '') } } }));
-              }, 2400);
+              }, 2200);
               if (!settled) { settled = true; resolve({ ok: true }); } return;
             }
             if (msg.serverContent) {
