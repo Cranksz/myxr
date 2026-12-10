@@ -21,6 +21,9 @@
       setRobotMode, getRoomBounds, saveLearnerState
     } = C;
 
+    // Scratch targets for arm springs: the impulse from contact is added to the TARGET each frame instead of
+    // being added to the integrated arm state (which accumulated every frame and made the arms shake).
+    const _armTgtTmpL = new THREE.Vector3(), _armTgtTmpR = new THREE.Vector3();
     const FINGER_NAMES = ['thumb', 'index', 'middle', 'ring', 'pinky'];
     const FINGER_SHAPES = {
       relaxed:[0.20,0.24,0.28,0.32,0.36], open:[0.02,0.02,0.02,0.02,0.02], fist:[1.05,1.25,1.28,1.28,1.25],
@@ -254,6 +257,9 @@
       robot.root = model; robot.root.position.set(0, 0, 0); robot.boneCal = {};
       robot.hasPrevArmW.left = false; robot.hasPrevArmW.right = false; robot.hasPrevFootW.left = false; robot.hasPrevFootW.right = false; robot.hasForeRoll.left = false; robot.hasForeRoll.right = false;
       _organic.hasPoleL = false; _organic.hasPoleR = false; _organic.poleAvoidBiasL.set(0, 0, 0); _organic.poleAvoidBiasR.set(0, 0, 0);
+      // Put skinned bones back in their bind pose before calibrating. A GLB saved while posed (or left posed by a
+      // previous model) would otherwise bake a twisted reference into the aim calibration.
+      model.traverse((n) => { if (n.isSkinnedMesh && n.skeleton) n.skeleton.pose(); });
       robot.bones = resolveHumanoidBones(model); model.updateMatrixWorld(true);
       const b = robot.bones, wp = (bone, out) => { if (bone) bone.getWorldPosition(out); return out; };
       const dist = (bA, bB, fb = 0.28) => { if (!bA || !bB) return fb; bA.getWorldPosition(_v1); bB.getWorldPosition(_v2); return Math.max(0.08, _v1.distanceTo(_v2)); };
@@ -822,10 +828,31 @@
     function setHandoffHover(ent, durationMs = 520) { if (!ent) return; ensureEntityProps(ent); robot.handoffHoverEnts.set(ent, { until: performance.now() + durationMs, y: getEntRoot(ent)?.position?.y ?? 1.0 }); if (ent.physics) { ent.physics.enabled = true; ent.physics.gravity = false; ent.physics.vel.multiplyScalar(0.05); ent.physics.angVel?.multiplyScalar?.(0.05); } }
     function stepHandoffHovers(nowMs) { if (!robot.handoffHoverEnts.size) return; for (const [ent, info] of Array.from(robot.handoffHoverEnts.entries())) { if (!ent?.group?.parent || ent.isHeld || isEntityHeldByRobot(ent)) { robot.handoffHoverEnts.delete(ent); continue; } if (nowMs >= info.until) { if (ent.physics && !ent.meta?.isStatic) ent.physics.gravity = true; robot.handoffHoverEnts.delete(ent); } else if (ent.physics) { ent.physics.gravity = false; ent.physics.vel.multiplyScalar(0.8); } } }
 
+    // Real contact check: the grasping wrist must be close to the object's box before a grasp is locked.
+    // Previously the lock always succeeded, so the robot was "holding" objects it had never touched.
+    function graspWristNearObject(side, targetObj, twoHanded) {
+      const eb = getEntityBoundsWorld(targetObj);
+      if (!eb || !eb.min || !eb.max) return true;
+      const b = robot.bones, wrists = twoHanded ? [b.lefthand, b.righthand] : [side === 'left' ? b.lefthand : b.righthand];
+      const wp = new THREE.Vector3();
+      for (const wb of wrists) {
+        if (!wb) continue;
+        wb.getWorldPosition(wp);
+        const v = [wp.x, wp.y, wp.z];
+        let d2 = 0;
+        for (let i = 0; i < 3; i++) {
+          const e = v[i] < eb.min[i] ? eb.min[i] - v[i] : (v[i] > eb.max[i] ? v[i] - eb.max[i] : 0);
+          d2 += e * e;
+        }
+        if (Math.sqrt(d2) > 0.16) return false;
+      }
+      return true;
+    }
     function lockGraspAtCurrentContact(side, targetObj, targetRopeIdx, wrapMatrix, targetCloth = null, targetClothIdx = -1, twoHanded = false, graspStyle = 'box_sides', wheelAxisW = null) {
       const b = robot.bones, handBone = side === 'left' ? b.lefthand : b.righthand, slot = robot.held[side], otherSide = side === 'left' ? 'right' : 'left';
       if (targetObj) {
         ensureEntityProps(targetObj); const rootObj = getEntRoot(targetObj); if (!rootObj) return false;
+        if (!graspWristNearObject(side, targetObj, twoHanded)) { robot.tactile.lastFailNote = `No contact with ${targetObj.name || 'object'} yet`; return false; }
         const nowMs = performance.now();
         if ((targetObj.isHeld && !isEntityHeldByRobot(targetObj)) || APP.hands?.left?.heldEntity === targetObj || APP.hands?.right?.heldEntity === targetObj || APP.hands?.dhand?.heldEntity === targetObj) return false;
 
@@ -1447,8 +1474,8 @@
       if (!robot.bodyGrabs.left && !robot.bodyGrabs.right) [robot.curHipCrouch, m.hipVelY] = stepCriticallyDampedScalar(robot.curHipCrouch, m.hipVelY, tgtState.crouch, omegaHip, dt, 3.5);
       [robot.curHipLateral, m.hipVelLat] = stepCriticallyDampedScalar(robot.curHipLateral, m.hipVelLat, tgtState.hipLat, omegaHip, dt, 2.5);
       [robot.curHipFore, m.hipVelFore] = stepCriticallyDampedScalar(robot.curHipFore, m.hipVelFore, tgtState.hipFore, omegaHip, dt, 2.5);
-      if (!grabbedLeftArm) { stepCriticallyDampedVec3(robot.curLArmLocal, m.lArmVel, _tgtArmL, omegaL, dt, 6.5); robot.curLArmLocal.add(sp.armImpL); }
-      if (!grabbedRightArm) { stepCriticallyDampedVec3(robot.curRArmLocal, m.rArmVel, _tgtArmR, omegaR, dt, 6.5); robot.curRArmLocal.add(sp.armImpR); }
+      if (!grabbedLeftArm) { _armTgtTmpL.copy(_tgtArmL).add(sp.armImpL); stepCriticallyDampedVec3(robot.curLArmLocal, m.lArmVel, _armTgtTmpL, omegaL, dt, 6.5); }
+      if (!grabbedRightArm) { _armTgtTmpR.copy(_tgtArmR).add(sp.armImpR); stepCriticallyDampedVec3(robot.curRArmLocal, m.rArmVel, _armTgtTmpR, omegaR, dt, 6.5); }
       stepCriticallyDampedDir(robot.curLFwdLocal, m.lFwdVel, _hLFwd, omegaL * 1.12, dt); stepCriticallyDampedDir(robot.curLPalmLocal, m.lPalmVel, _hLPalm, omegaL * 1.12, dt);
       stepCriticallyDampedDir(robot.curRFwdLocal, m.rFwdVel, _hRFwd, omegaR * 1.12, dt); stepCriticallyDampedDir(robot.curRPalmLocal, m.rPalmVel, _hRPalm, omegaR * 1.12, dt);
 
