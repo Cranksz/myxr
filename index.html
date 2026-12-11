@@ -428,36 +428,89 @@
       registerAbilityHandler(id, fn) { APP.abilityHandlers.set(id, fn); }
     };
 
-    let workFloorBody = null;
-    APP.syncWorkFloorBody = function syncWorkFloorBody(pos, scale, visible) {
-      if (!visible || !pos) {
-        if (workFloorBody) { try { physicsWorld.removeBody(workFloorBody); } catch (_) {} workFloorBody = null; }
-        return;
-      }
-      const sx = Math.max(0.2, scale?.x || 1), sy = Math.max(0.2, scale?.y || 1);
-      if (!workFloorBody) {
-        workFloorBody = new CANNON.Body({ mass: 0, material: physFloorMat });
-        workFloorBody.addShape(new CANNON.Cylinder(0.94 * sx, 0.94 * sx, 0.026 * sy, 20));
-        physicsWorld.addBody(workFloorBody);
-      } else {
-        const curR = workFloorBody.shapes[0]?.radiusTop || 0.94;
-        if (Math.abs(curR - 0.94 * sx) > 0.02) {
-          try { physicsWorld.removeBody(workFloorBody); } catch (_) {}
-          workFloorBody = new CANNON.Body({ mass: 0, material: physFloorMat });
-          workFloorBody.addShape(new CANNON.Cylinder(0.94 * sx, 0.94 * sx, 0.026 * sy, 20));
-          physicsWorld.addBody(workFloorBody);
-        }
-      }
-      workFloorBody.position.set(pos.x, pos.y, pos.z);
-    };
-
-    APP.syncRobotPhysicsBodies = null;
-    APP.setRobotPhysicsBodiesEnabled = function setRobotPhysicsBodiesEnabled(enabled) {
-      if (!enabled) {
+    APP.syncRobotPhysicsBodies = function syncRobotPhysicsBodies(parts, dt = 0.016, enabled = true) {
+      if (!enabled || !Array.isArray(parts) || !parts.length) {
         for (const rec of robotColliderPool.values()) {
           if (rec.added) { try { physicsWorld.removeBody(rec.body); } catch (_) {} rec.added = false; }
         }
-        APP.robotPhysicsBodiesActive = false;
+        return;
+      }
+      const invDt = 1 / Math.max(0.008, Math.min(0.05, dt || 0.016));
+      const seen = new Set();
+
+      for (let i = 0; i < parts.length; i++) {
+        const pt = parts[i];
+        if (!pt || !pt.id || !pt.a || !pt.b) continue;
+        seen.add(pt.id);
+
+        _rcDir.subVectors(pt.b, pt.a);
+        const segLen = _rcDir.length();
+        const r = Math.max(0.025, pt.r || 0.06);
+        _rcMid.addVectors(pt.a, pt.b).multiplyScalar(0.5);
+        if (segLen > 1e-4) {
+          _rcDir.divideScalar(segLen);
+          _rcQuat.setFromUnitVectors(_rcYUp, _rcDir);
+        } else {
+          _rcQuat.identity();
+        }
+
+        let rec = robotColliderPool.get(pt.id);
+        const targetHalfH = Math.max(0.01, segLen * 0.5);
+        const groupBit = pt.isHand ? 4 : 2;
+
+        if (!rec) {
+          const body = new CANNON.Body({
+            mass: 0,
+            type: CANNON.Body.KINEMATIC,
+            material: physDefaultMat,
+            collisionFilterGroup: groupBit,
+            collisionFilterMask: 1
+          });
+          if (segLen < r * 0.65) {
+            body.addShape(new CANNON.Sphere(r));
+            rec = { body, kind: 'sphere', r, halfH: 0, added: false, lastPos: _rcMid.clone() };
+          } else {
+            body.addShape(new CANNON.Box(new CANNON.Vec3(r * 0.92, targetHalfH + r * 0.35, r * 0.92)));
+            rec = { body, kind: 'box', r, halfH: targetHalfH, added: false, lastPos: _rcMid.clone() };
+          }
+          body.position.set(_rcMid.x, _rcMid.y, _rcMid.z);
+          body.quaternion.set(_rcQuat.x, _rcQuat.y, _rcQuat.z, _rcQuat.w);
+          robotColliderPool.set(pt.id, rec);
+        }
+
+        if (!rec.added) {
+          physicsWorld.addBody(rec.body);
+          rec.added = true;
+          rec.lastPos.copy(_rcMid);
+        }
+
+        if (rec.kind === 'box' && Math.abs(rec.halfH - targetHalfH) > 0.025) {
+          rec.halfH = targetHalfH;
+          rec.body.shapes[0].halfExtents.set(r * 0.92, targetHalfH + r * 0.35, r * 0.92);
+          rec.body.shapes[0].updateConvexPolyhedronRepresentation?.();
+          rec.body.updateBoundingRadius();
+        }
+
+        // Smooth capped kinematic velocity for natural pushes without explosive impulses
+        let vx = (_rcMid.x - rec.lastPos.x) * invDt;
+        let vy = (_rcMid.y - rec.lastPos.y) * invDt;
+        let vz = (_rcMid.z - rec.lastPos.z) * invDt;
+        const vMag = Math.hypot(vx, vy, vz);
+        if (vMag > 2.4) {
+          const sc = 2.4 / vMag;
+          vx *= sc; vy *= sc; vz *= sc;
+        }
+        rec.body.velocity.set(vx, vy, vz);
+        rec.body.position.set(_rcMid.x, _rcMid.y, _rcMid.z);
+        rec.body.quaternion.set(_rcQuat.x, _rcQuat.y, _rcQuat.z, _rcQuat.w);
+        rec.lastPos.copy(_rcMid);
+      }
+
+      for (const [id, rec] of robotColliderPool.entries()) {
+        if (!seen.has(id) && rec.added) {
+          try { physicsWorld.removeBody(rec.body); } catch (_) {}
+          rec.added = false;
+        }
       }
     };
 
@@ -666,17 +719,11 @@
 
       const box = new THREE.Box3().setFromObject(group);
       let hasSphereGeo = false, hasCylinderGeo = false;
-      const subBoxes = [];
       group.traverse((c) => {
         if (c.isMesh && c.geometry) {
           const gt = c.geometry.type || '';
           if (gt === 'SphereGeometry' || gt === 'IcosahedronGeometry' || gt === 'DodecahedronGeometry') hasSphereGeo = true;
           else if (gt === 'CylinderGeometry') hasCylinderGeo = true;
-          c.geometry.computeBoundingBox?.();
-          if (c.geometry.boundingBox && subBoxes.length < 18) {
-            const sb = c.geometry.boundingBox.clone().applyMatrix4(c.matrixWorld);
-            if (!sb.isEmpty() && isFinite(sb.min.y)) subBoxes.push(sb);
-          }
         }
       });
 
@@ -694,7 +741,7 @@
       group.quaternion.copy(_rbQuatTmp);
       group.updateMatrixWorld(true);
 
-      return { size, localCenter, minY, hasSphereGeo, hasCylinderGeo, subBoxes };
+      return { size, localCenter, minY, hasSphereGeo, hasCylinderGeo };
     }
 
     function attachCannonBodyToEntity(ent) {
@@ -777,39 +824,14 @@
           }
         }
       } else {
-        const explicitSubs = Array.isArray(ent.meta?.subBoxes) && ent.meta.subBoxes.length >= 2 ? ent.meta.subBoxes : null;
-        const candidateSubs = explicitSubs || (m.subBoxes?.length >= 2 && m.subBoxes.length <= 14 ? m.subBoxes : null);
-        let usedCompound = false;
+        const nameLow = `${ent.name || ''} ${ent.category || ''}`.toLowerCase();
+        const minD = Math.min(sx, sy, sz), maxD = Math.max(sx, sy, sz);
+        const isSphere = (m.hasSphereGeo || /\b(ball|sphere|orb)\b/.test(nameLow)) && (minD / maxD > 0.76);
+        const isCylinder = !isSphere && (m.hasCylinderGeo || /\b(cup|mug|bottle|can|barrel|cylinder|jar)\b/.test(nameLow)) && (Math.abs(sx - sz) / Math.max(sx, sz) < 0.22);
 
-        if (candidateSubs) {
-          const fullVol = Math.max(1e-6, sx * sy * sz);
-          let subVol = 0;
-          const validSubs = [];
-          const tmpSz = new THREE.Vector3(), tmpCt = new THREE.Vector3();
-          for (const sb of candidateSubs) {
-            sb.getSize(tmpSz); sb.getCenter(tmpCt);
-            if (tmpSz.x < 0.015 || tmpSz.y < 0.015 || tmpSz.z < 0.015) continue;
-            subVol += tmpSz.x * tmpSz.y * tmpSz.z;
-            validSubs.push({ hx: tmpSz.x * 0.5, hy: tmpSz.y * 0.5, hz: tmpSz.z * 0.5, cx: tmpCt.x - m.localCenter.x, cy: tmpCt.y - m.localCenter.y, cz: tmpCt.z - m.localCenter.z });
-          }
-          if (validSubs.length >= 2 && (explicitSubs || (subVol >= fullVol * 0.14 && subVol <= fullVol * 0.90))) {
-            for (const s of validSubs.slice(0, 12)) {
-              body.addShape(new CANNON.Box(new CANNON.Vec3(s.hx, s.hy, s.hz)), new CANNON.Vec3(s.cx, s.cy, s.cz));
-            }
-            usedCompound = true;
-          }
-        }
-
-        if (!usedCompound) {
-          const nameLow = `${ent.name || ''} ${ent.category || ''}`.toLowerCase();
-          const minD = Math.min(sx, sy, sz), maxD = Math.max(sx, sy, sz);
-          const isSphere = (m.hasSphereGeo || /\b(ball|sphere|orb)\b/.test(nameLow)) && (minD / maxD > 0.76);
-          const isCylinder = !isSphere && (m.hasCylinderGeo || /\b(cup|mug|bottle|can|barrel|cylinder|jar)\b/.test(nameLow)) && (Math.abs(sx - sz) / Math.max(sx, sz) < 0.22);
-
-          if (isSphere) body.addShape(new CANNON.Sphere(Math.max(0.025, maxD * 0.5)));
-          else if (isCylinder) { const r = Math.max(0.02, Math.max(sx, sz) * 0.5); body.addShape(new CANNON.Cylinder(r, r, sy, 12)); }
-          else body.addShape(new CANNON.Box(new CANNON.Vec3(sx * 0.5, sy * 0.5, sz * 0.5)));
-        }
+        if (isSphere) body.addShape(new CANNON.Sphere(Math.max(0.025, maxD * 0.5)));
+        else if (isCylinder) { const r = Math.max(0.02, Math.max(sx, sz) * 0.5); body.addShape(new CANNON.Cylinder(r, r, sy, 12)); }
+        else body.addShape(new CANNON.Box(new CANNON.Vec3(sx * 0.5, sy * 0.5, sz * 0.5)));
       }
 
       _rbOffTmp.copy(m.localCenter).applyQuaternion(ent.group.quaternion);
@@ -839,12 +861,9 @@
       body.position.set(ent.group.position.x + _rbOffTmp.x, ent.group.position.y + _rbOffTmp.y, ent.group.position.z + _rbOffTmp.z);
       body.quaternion.set(ent.group.quaternion.x, ent.group.quaternion.y, ent.group.quaternion.z, ent.group.quaternion.w);
       if (wake && body.type === CANNON.Body.DYNAMIC) body.wakeUp();
-      if (!ent.physics._lastSyncedPos) ent.physics._lastSyncedPos = new THREE.Vector3();
-      if (!ent.physics._lastSyncedQuat) ent.physics._lastSyncedQuat = new THREE.Quaternion();
       ent.physics._lastSyncedPos.copy(ent.group.position);
       ent.physics._lastSyncedQuat.copy(ent.group.quaternion);
     }
-    APP.syncEntityToCannonBody = syncGroupToCannonBody;
 
     function syncCannonBodyToGroup(ent) {
       const body = ent?.physics?.body;
@@ -1951,7 +1970,6 @@
               }
               group.position.copy(spawnPos); if (opts.gravity !== false) group.position.y = Math.max(group.position.y, 0.04);
               const ent = APP.registerEntity(group, { name: glbRec.cleanName, category: 'asset_glb', physics: { gravity: opts.gravity !== false, enabled: true } });
-              APP.bvh?.clearEntityCache?.(ent);
               try { if (APP.visual?.applyDissolveShader) APP.visual.applyDissolveShader(group, 'materialize'); else if (typeof APP.materializeObject === 'function') APP.materializeObject(group); } catch (_) {}
               APP.emit('entity:created', ent); if (APP.bot?.onEntityCreated) APP.bot.onEntityCreated(ent); APP.ui.setStatus('Ready', 'ok'); resolve({ ok: true, entity: ent });
             } catch (procErr) { APP.ui.setStatus('Asset process error', 'err'); resolve({ ok: false, error: procErr.message }); }
@@ -2237,8 +2255,6 @@
           }
           body.velocity.set(0, 0, 0);
           body.angularVelocity.set(0, 0, 0);
-          body.force.set(0, 0, 0);
-          body.torque.set(0, 0, 0);
           syncGroupToCannonBody(ent, false);
           ent.physics._wasHeld = true;
           continue;
@@ -2269,17 +2285,16 @@
           }
         }
 
-        // Detect editor/AI/toolbar nudges for every entity, including static GLBs.
-        const posMoved = !ent.physics._lastSyncedPos || ent.group.position.distanceToSquared(ent.physics._lastSyncedPos) > 1e-6;
-        const quatDot = ent.physics._lastSyncedQuat ? Math.abs(ent.group.quaternion.dot(ent.physics._lastSyncedQuat)) : 0;
-        if (posMoved || quatDot < 0.99995) syncGroupToCannonBody(ent, true);
-
         if (ent.meta?.isStatic) continue;
 
         // While robot hand is actively wrapping onto this specific target, ignore only robot hands (group 4) while keeping body/legs (group 2) 100% solid!
         const skipHandContact = !!(APP.ik?.isHandGraspingEntity?.(ent));
         const wantMask = skipHandContact ? ~4 : -1;
         if (body.collisionFilterMask !== wantMask) body.collisionFilterMask = wantMask;
+
+        const posMoved = ent.group.position.distanceToSquared(ent.physics._lastSyncedPos) > 1e-6;
+        const quatDot = Math.abs(ent.group.quaternion.dot(ent.physics._lastSyncedQuat));
+        if (posMoved || quatDot < 0.99995) syncGroupToCannonBody(ent, true);
 
         if (ent.physics.vel.distanceToSquared(ent.physics._lastSyncedVel) > 1e-4) {
           body.velocity.set(ent.physics.vel.x, ent.physics.vel.y, ent.physics.vel.z);
