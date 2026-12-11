@@ -1666,7 +1666,7 @@
     // Scale/rotate is available only outside Sculpt Mode, with two tracked controllers,
     // and only when neither hand is simultaneously holding an object.
     const bothControllersTracked = !!(lh && rh && lh.h?.active && rh.h?.active && !lh.isHand && !rh.isHand && lh.tip && rh.tip);
-    const sculptBlocksTransform = S.sculptOn || S.state === 1 || S.busy;
+    const sculptBlocksTransform = S.sculptOn || S.mode === 'COLOR' || S.state === 1 || S.busy;
     const bothTriggersOn = !!(APP.xrMode !== 'none' && bothControllersTracked && !sculptBlocksTransform && !areBothHandsGrabbing() && lh.rawTrig && rh.rawTrig && !uiHoveredSides.has('L') && !uiHoveredSides.has('R'));
     if (bothTriggersOn) {
       for (const [id, st] of Array.from(S.cur.entries())) {
@@ -1778,6 +1778,22 @@
       else if (S.mode === 'ERASE') { S.erasePts = []; APP.erasingBrush?.beginEraseSession?.(S.strokes); }
     }
 
+    // COLOR keeps a lightweight point trace for AI Awareness Fill, but never
+    // creates or updates a visible sculpt tube. Surface painting is handled
+    // exclusively by coloring_brush.txt.
+    const colorTraceStep = (id, worldPoint, pressure) => {
+      if (!worldPoint) return;
+      let trace = S.cur.get(id);
+      if (!trace) {
+        trace = { pts: [], radii: [], color: activeColor().hex, colorName: activeColor().name, mesh: null, mat: null, lastBuild: 0, colorTrace: true };
+        S.cur.set(id, trace);
+      }
+      const last = trace.pts[trace.pts.length - 1];
+      if (!last || last.distanceTo(worldPoint) >= Math.max(0.003, S.brushRadius * 0.35)) {
+        trace.pts.push(worldPoint.clone());
+        trace.radii.push(Math.max(0.001, S.brushRadius * (0.85 + 0.30 * clamp(pressure ?? 1, 0, 1))));
+      }
+    };
     const paintStep = (id, worldPoint, rayOrigin, rayDir) => {
       if (S.mode !== 'COLOR' || !APP.coloringBrush?.paintStrokeStep) return null;
       return APP.coloringBrush.paintStrokeStep({ strokeId: id, worldPoint, rayOrigin, rayDir, colorHex: activeColor().hex, radius: Math.max(0.020, S.brushRadius * 1.9) });
@@ -1811,7 +1827,8 @@
             let dispPos = rh.tip;
             if (rh.trig) {
               if (S.mode === 'ERASE') { const hp = eraseStep(rh.tip, null, null); if (hp) dispPos = hp; }
-              else { const s = S.cur.get('R_HAND'); s ? addPoint(s, rh.tip, 1) : startStroke('R_HAND', rh.tip, 1); const hp = paintStep('R_HAND', rh.tip, null, null); if (hp) dispPos = hp; }
+              else if (S.mode === 'COLOR') { colorTraceStep('R_HAND', rh.tip, 1); const hp = paintStep('R_HAND', rh.tip, null, null); if (hp) dispPos = hp; }
+              else { const s = S.cur.get('R_HAND'); s ? addPoint(s, rh.tip, 1) : startStroke('R_HAND', rh.tip, 1); }
             } else if (S.cur.has('R_HAND')) endStroke('R_HAND');
             cursorAt('R_HAND', dispPos, true, cursorR);
           } else { cursorAt('R_HAND', null, false); if (S.cur.has('R_HAND')) endStroke('R_HAND'); }
@@ -1821,7 +1838,8 @@
             let dispPos = i.tip;
             if (i.trig && i.tip) {
               if (S.mode === 'ERASE') { const hp = eraseStep(i.tip, i.h.rayOrigin, i.h.rayDir); if (hp) dispPos = hp; }
-              else { const s = S.cur.get(i.side); s ? addPoint(s, i.tip, i.val) : startStroke(i.side, i.tip, i.val); const hp = paintStep(i.side, i.tip, i.h.rayOrigin, i.h.rayDir); if (hp) dispPos = hp; }
+              else if (S.mode === 'COLOR') { colorTraceStep(i.side, i.tip, i.val); const hp = paintStep(i.side, i.tip, i.h.rayOrigin, i.h.rayDir); if (hp) dispPos = hp; }
+              else { const s = S.cur.get(i.side); s ? addPoint(s, i.tip, i.val) : startStroke(i.side, i.tip, i.val); }
             } else if (S.cur.has(i.side)) endStroke(i.side);
             cursorAt(i.side, dispPos, true, cursorR);
           });
@@ -1830,7 +1848,8 @@
           const mr = mouseRay(); let p = mouseWorld();
           if (S.mouse.down) {
             if (S.mode === 'ERASE') { const hp = eraseStep(p, mr.origin, mr.dir); if (hp) p = hp; }
-            else { const s = S.cur.get('M'); s ? addPoint(s, p, 1) : startStroke('M', p, 1); const hp = paintStep('M', p, mr.origin, mr.dir); if (hp) p = hp; }
+            else if (S.mode === 'COLOR') { colorTraceStep('M', p, 1); const hp = paintStep('M', p, mr.origin, mr.dir); if (hp) p = hp; }
+            else { const s = S.cur.get('M'); s ? addPoint(s, p, 1) : startStroke('M', p, 1); }
           } else if (S.cur.has('M')) endStroke('M');
           cursorAt('M', p, true, cursorR);
         } else if (S.cur.has('M')) endStroke('M');
@@ -1864,6 +1883,11 @@
   function toggleAIErase(force) { S.aiEraseOn = typeof force === 'boolean' ? force : !S.aiEraseOn; S.dirty = true; toast('🧹 AI Erase Mode: ' + (S.aiEraseOn ? 'ON (Edits models)' : 'OFF (Strokes only)'), 1900); }
   const setMode = (id) => {
     const found = MODES.find((m) => m.id === id); if (!found) return;
+    if (id === 'COLOR' && S.scalingActive) {
+      S.scalingActive = false;
+      finishTwoHandScale();
+      S.scaleWaitRelease = true;
+    }
     S.mode = id; S.dirty = true;
     if (id === 'GEN') ensureModuleLoaded('generating_brush.txt', () => !!APP.generatingBrush).then(() => APP.generatingBrush?.collectGLBs?.().then((l) => toast(`Gen Brush ready: ${l?.length || 0} GLBs`, 1800)));
     else if (id === 'EDIT') ensureModuleLoaded('editing_brush.txt', () => !!APP.editingBrush).then(() => toast('Edit Brush ready', 1500));
