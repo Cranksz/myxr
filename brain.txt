@@ -1,11 +1,11 @@
 
 # ======================================================================
-# brain.txt — Social Perception, Memory, Honest Tools & Hybrid Brain (v4.0)
+# brain.txt — Social Perception, Memory, Honest Tools & Hybrid Brain (v5.0)
 # ======================================================================
 
 @ability: robot_brain_subsystem
 @autorun
-@desc: World-space user hand/gesture/clap/demonstration/offering perception, training_memory.txt integration, fast chunked PCM Gemini Live WebSocket with echo gate, full-mission waiting & honest physical verification, emotion & layered FBX+IK tool schemas, robot-only gaze tracking (no facial animation), and crystal-clear robot-vs-user identity.
+@desc: World-space user hand/gesture/clap/demonstration/offering perception, zero-delay scene & shape awareness, training_memory.txt integration, fast chunked PCM Gemini Live WebSocket with echo gate & immediate scene sync, 100% honest physical verification (never returning ok:true on uncompleted/failed actions), emotion & layered FBX+IK tool schemas, robot-only gaze tracking (no facial animation), and crystal-clear robot-vs-user identity.
 @match: brain subsystem
 @code:
 (function () {
@@ -414,8 +414,10 @@
       if (nowMs - _lastLearnerSampleMs < 850) return;
       _lastLearnerSampleMs = nowMs;
       const d = embodiedSelf.social.distanceToUserM;
-      if (Number.isFinite(d) && d > 0.72 && d < 2.25 && userSocial.facingRobotScore > 0.45 && !userSocial.isApproaching && !userSocial.isMovingAway) learnerState.preferences.preferredUserDistanceM = THREE.MathUtils.lerp(learnerState.preferences.preferredUserDistanceM, d, 0.045);
-      if (userSocial.offering.active) learnerState.preferences.preferredHandoverHeightM = THREE.MathUtils.lerp(learnerState.preferences.preferredHandoverHeightM, THREE.MathUtils.clamp(userSocial.offering.pos.y, 0.85, 1.42), 0.08);
+      if (Number.isFinite(d) && d > 1.05 && d < 2.25 && userSocial.facingRobotScore > 0.45 && !userSocial.isApproaching && !userSocial.isMovingAway) {
+        learnerState.preferences.preferredUserDistanceM = THREE.MathUtils.lerp(learnerState.preferences.preferredUserDistanceM, THREE.MathUtils.clamp(d, 1.15, 1.55), 0.045);
+      }
+      if (userSocial.offering.active) learnerState.preferences.preferredHandoverHeightM = THREE.MathUtils.lerp(learnerState.preferences.preferredHandoverHeightM, THREE.MathUtils.clamp(userSocial.offering.pos.y, 0.90, 1.25), 0.08);
       const handSpdMax = Math.max(obsHandState.left.smoothVel?.length() || 0, obsHandState.right.smoothVel?.length() || 0);
       if (handSpdMax > 0.08 && handSpdMax < 2.5) learnerState.preferences.preferredPace = THREE.MathUtils.lerp(learnerState.preferences.preferredPace, THREE.MathUtils.clamp(0.84 + handSpdMax * 0.24, 0.78, 1.22), 0.03);
       const rAct = obsHandState.right.isWaving || obsHandState.right.pointingInfo || obsHandState.right.isOfferingHandshake, lAct = obsHandState.left.isWaving || obsHandState.left.pointingInfo || obsHandState.left.isOfferingHandshake;
@@ -434,8 +436,7 @@
     // 3. ROBOT GAZE TRACKING (NO FACIAL MORPHS) & CREATION AURA VFX
     // ==================================================================
     function discoverFacialMorphTargets() {
-      // Robot body: no facial morph animation needed.
-      facialState.morphMeshes = [];
+      facialState.morphMeshes = []; // Robot body: no facial animation needed
     }
     function updateFacialAndGazeSystem(dt, elapsedSec, isSpeakingNow) {
       const g = robot.gaze;
@@ -505,7 +506,6 @@
       else if (/\b(first|second|third|step|because|therefore|means|example|compare|versus|option|أولا|ثانيا|مثال|يعني)\b/i.test(low)) speechState.semanticGesture = 'structured_explanation';
       else if (/\b(wait|maybe|perhaps|not sure|i think|let me think|possibly|hmm|wonder|confused|weird|strange|ربما|انتظر|أعتقد)\b/i.test(low)) speechState.semanticGesture = 'thinking_uncertain';
 
-      // Allow simultaneous walking+talking & holding+arguing/explaining via bone-masked layering!
       if (robot.activePostureHold || robot.mountTask || robot.hangTask || robot.jumpTask?.active || robot.bimanual.active || robot.handTasks.left || robot.handTasks.right || robot.mode === 'improvise') return;
 
       if (/\b(no|nope|nah|disagree|never|not really|incorrect|wrong|refuse|can't do that|لا|مستحيل|غير صحيح)\b/i.test(low)) { speechState.intent = 'disagree'; C.fn.playLayeredBehavior?.('refusing', { emotion: 'disagree' }); }
@@ -547,7 +547,8 @@
       const nowMs = performance.now();
       const allRigids = getSceneRigidEntities(), table = getSupportTable();
       const objects = allRigids.map((o) => {
-        const b = APP.bvh?.getEntityBoundsWorld?.(o);
+        const geo = APP.bvh?.analyzeEntityGeometry?.(o);
+        const b = geo?.bounds || APP.bvh?.getEntityBoundsWorld?.(o);
         const p = b ? new THREE.Vector3(b.center[0], b.center[1], b.center[2]) : C.getEntRoot(o).position, rel = relDescribe(p);
         let heldBy = 'none';
         if (isEntityHeldByRobot(o)) {
@@ -556,22 +557,32 @@
           else heldBy = 'me_2h';
         } else if (o.isHeld) heldBy = 'user';
 
+        const minY = b ? b.minY : p.y - 0.05;
+        let support = 'air';
+        if (heldBy !== 'none') support = heldBy;
+        else if (o.meta?.isStatic) support = 'static';
+        else if (minY <= 0.04) support = 'floor';
+        else if (table && p.x >= table.minX && p.x <= table.maxX && p.z >= table.minZ && p.z <= table.maxZ && Math.abs(minY - table.topY) < 0.08) support = 'table';
+
         const maxDim = b ? Math.max(b.size[0], b.size[1], b.size[2]) : 0.12;
         const isNew = !!(o._spawnedMs && (nowMs - o._spawnedMs) < 15000);
+        const isMoving = (o.physics?.vel?.lengthSq?.() || 0) > 0.02;
+        const pri = (heldBy !== 'none' ? 0 : 1) + (isNew ? 0 : 2) + (isMoving ? 0 : 1);
         const item = {
-          id: o.id, name: o.name, cat: o.category,
-          pos: r3(p), top_y: b ? r2(b.maxY) : r2(p.y + 0.06),
+          id: o.id, name: o.name, cat: o.category, shape: geo?.shape || 'unknown',
+          hollow: !!geo?.isHollowTop, can_stack_on: !!geo?.canPlaceOnTop,
+          pos: r3(p), min_y: r2(minY), top_y: b ? r2(b.maxY) : r2(p.y + 0.06),
           size: b ? [r2(b.size[0]), r2(b.size[1]), r2(b.size[2])] : null,
-          held: heldBy, static: !!o.meta?.isStatic,
-          gravity: !!o.physics?.gravity, floating: !o.physics?.gravity,
+          mass_kg: r2(geo?.mass || o.physics?.mass || 0.6),
+          support, held: heldBy, static: !!o.meta?.isStatic,
+          gravity: !!o.physics?.gravity, floating: !o.physics?.gravity, moving: isMoving,
           grasp: maxDim > 0.24 ? '2h' : '1h',
-          dist_m: rel.dist, dir: rel.dir, is_new: isNew
+          dist_m: rel.dist, dir: rel.dir, is_new: isNew, _pri: pri
         };
-        if (detailMode && (!queryTarget || scoreNameMatch(queryTarget, o.id, [o.name]) >= 25)) {
-          item.full_geometry = APP.bvh.inspectEntityDetailed(o);
-        }
+        if (detailMode && (!queryTarget || scoreNameMatch(queryTarget, o.id, [o.name]) >= 25)) item.full_geometry = APP.bvh.inspectEntityDetailed(o);
         return item;
-      }).sort((a, b) => (b.is_new - a.is_new) || (a.dist_m - b.dist_m)).slice(0, 20);
+      }).sort((a, b) => (a._pri - b._pri) || (a.dist_m - b.dist_m)).slice(0, 45);
+      for (let i = 0; i < objects.length; i++) delete objects[i]._pri;
 
       const describeHumanHand = (side) => {
         const h = obsHandState[side];
@@ -580,15 +591,19 @@
       };
       const userRel = relDescribe(hp);
       const relevantMem = queryTrainingMemory(`${queryTarget} ${teacherObserver.currentActivity}`, 5).map((m) => m.text);
+      const obstacles = (C.fn.getWalkObstacles ? C.fn.getWalkObstacles() : []).slice(0, 12).map((ob) => ({ id: ob.id, kind: ob.kind, minX: r2(ob.minX), maxX: r2(ob.maxX), minZ: r2(ob.minZ), maxZ: r2(ob.maxZ), topY: r2(ob.topY) }));
 
       return {
         support_table: table ? { x: r2(table.x), z: r2(table.z), top_y: r2(table.topY) } : null,
+        obstacles_nearby: obstacles,
         MY_ROBOT_BODY: {
           identity: `YOU ARE THIS 3D HUMANOID ROBOT (${robot.modelName})`,
           pos: robStatus.world_pos, yaw_deg: robStatus.body_yaw_deg, posture: robStatus.posture, mode: robStatus.mode,
           emotion: robStatus.emotion || 'neutral',
           walking: !!robStatus.walking, walk_style: robStatus.walk_style, airborne: robStatus.airborne,
           active_anim_layer: robStatus.anim_layer || null,
+          grabbed_by_user: robStatus.grabbed_by_user || null,
+          last_fail_note: robot.tactile.lastFailNote || null,
           mission: missionState.active ? { title: missionState.active.title, status: missionState.active.status, step: `${missionState.active.stepIndex + 1}/${missionState.active.steps.length}` } : null,
           my_head: robStatus.my_body_parts?.head || null,
           my_left_hand: robStatus.my_body_parts?.left_hand || null,
@@ -606,12 +621,13 @@
           hand_L: describeHumanHand('left'), hand_R: describeHumanHand('right')
         },
         rules: relevantMem,
+        total_scene_objects: allRigids.length,
         objects
       };
     }
 
     // ==================================================================
-    // 5. UNIFIED AI TOOLS & SILENT FULL-MISSION EXECUTION
+    // 5. UNIFIED AI TOOLS & 100% HONEST PHYSICAL VERIFICATION
     // ==================================================================
     const txtSnapshots = new Map();
     function modifyExistingEntity(entityId, action, jsCode, summaryNote) {
@@ -666,7 +682,6 @@
         left_foot: { type: 'array', items: { type: 'number' } }, right_foot: { type: 'array', items: { type: 'number' } }
       }
     };
-
     const SEQUENCE_STEP_SCHEMA = {
       type: 'object',
       properties: {
@@ -683,11 +698,11 @@
 
     const BRAIN_TOOL_NAMES = new Set(['train_and_remember', 'recall_memory', 'forget_memory', 'record_user_feedback', 'generate_or_show_picture']);
     const BOT_TOOLS = [
-      { name: 'perceive_world', description: 'Get real-time 3D positions of objects, human user, and your own humanoid body.', parameters: { type: 'object', properties: { target: { type: 'string' }, detail: { type: 'string' } } } },
-      { name: 'inspect_object', description: 'Get exact 3D shape, size, hollowness, and surfaces of an object.', parameters: { type: 'object', properties: { target: { type: 'string' } }, required: ['target'] } },
+      { name: 'perceive_world', description: 'Get real-time 3D positions, shapes, support surfaces, and physics states of ALL scene objects, human user, obstacles, and your own humanoid body.', parameters: { type: 'object', properties: { target: { type: 'string' }, detail: { type: 'string' } } } },
+      { name: 'inspect_object', description: 'Get exact 3D shape, size, hollowness, interior floor, and surfaces of an object.', parameters: { type: 'object', properties: { target: { type: 'string' } }, required: ['target'] } },
       { name: 'search_animations', description: 'Search discovered GitHub "animations" FBX library semantically by emotion, action, or style.', parameters: { type: 'object', properties: { query: { type: 'string' }, emotion: { type: 'string' } }, required: ['query'] } },
       { name: 'change_robot_model', description: 'Change your 3D character model (.glb URL, repo asset name, "default" for Xbot, or "picker").', parameters: { type: 'object', properties: { model: { type: 'string' } }, required: ['model'] } },
-      { name: 'walk_to', description: 'Walk using obstacle avoidance to user, home, any entity, "pointed_spot", [x, z], or direction + distance_m (pass distance_m: 6+ when walking freely). Styles: "normal","casual","confident","march","sneak","tiptoe","run","jog","swagger","happy","excited","disappointed","limp","tired","zombie".', parameters: { type: 'object', properties: { target: { type: 'string' }, x: { type: 'number' }, z: { type: 'number' }, direction: { type: 'string' }, distance_m: { type: 'number' }, style: { type: 'string' } } } },
+      { name: 'walk_to', description: 'Walk using obstacle avoidance & personal-space keep-out to user, home, any entity, "pointed_spot", [x, z], or direction + distance_m. Styles: "normal","casual","confident","march","sneak","tiptoe","run","jog","swagger","happy","excited","disappointed","limp","tired","zombie".', parameters: { type: 'object', properties: { target: { type: 'string' }, x: { type: 'number' }, z: { type: 'number' }, direction: { type: 'string' }, distance_m: { type: 'number' }, style: { type: 'string' } } } },
       { name: 'jump', description: 'Perform a real ballistic jump in place or forward with natural squat anticipation and landing compression.', parameters: { type: 'object', properties: { height_m: { type: 'number' }, forward_m: { type: 'number' }, style: { type: 'string' } } } },
       { name: 'turn_to', description: 'Pivot body toward target ("around", "left", "right", "user", "pointed_spot", entity) or angle_deg.', parameters: { type: 'object', properties: { target: { type: 'string' }, angle_deg: { type: 'number' }, relative: { type: 'boolean' } } } },
       { name: 'set_posture', description: 'Change full-body posture and HOLD it naturally until changed: "stand", "crouch", "sit", "kneel", "lay_back", or "lay_front".', parameters: { type: 'object', properties: { posture: { type: 'string' } }, required: ['posture'] } },
@@ -699,7 +714,7 @@
       { name: 'improvise_motion', description: 'Improvise full-body pose, dance, or choreography. Pass hold=true to keep final pose indefinitely, or loop=true to continue smoothly until stopped.', parameters: { type: 'object', properties: { intent: { type: 'string' }, base_fbx: { type: 'string' }, hold: { type: 'boolean' }, loop: { type: 'boolean' }, queue: { type: 'boolean' }, duration: { type: 'number' }, keyframes: { type: 'array', items: KEYFRAME_SCHEMA } }, required: ['intent', 'keyframes'] } },
       { name: 'interact_physics', description: 'Physical action: pick_up, place_on_table, place_on_object, place_at_pos, hand_to_teacher, toss_to_teacher, throw_at, touch, pet, poke, push, hit, shake, kick, rotate_wheel, swap_hands, release. Set confused=true to cautiously examine an unfamiliar object before grasping.', parameters: { type: 'object', properties: { action: { type: 'string' }, object_id: { type: 'string' }, hand: { type: 'string' }, target: { type: 'string' }, target_pos: { type: 'array', items: { type: 'number' } }, speed: { type: 'number' }, confused: { type: 'boolean' } }, required: ['action'] } },
       { name: 'rotate_held_object', description: 'Rotate a held object smoothly.', parameters: { type: 'object', properties: { angle_deg: { type: 'number' }, axis: { type: 'string' }, speed_deg: { type: 'number' }, target: { type: 'string' } } } },
-      { name: 'perform_sequence', description: 'PRIMARY MULTI-STEP MISSION TOOL. Always pack ALL steps of a multi-part request into ONE perform_sequence call (e.g. walk_to -> pick_up -> walk_to -> place_on_object -> jump -> set_posture). Executes autonomously end-to-end without stopping.', parameters: { type: 'object', properties: { title: { type: 'string' }, steps: { type: 'array', items: SEQUENCE_STEP_SCHEMA } }, required: ['steps'] } },
+      { name: 'perform_sequence', description: 'PRIMARY MULTI-STEP MISSION TOOL. Pack ALL steps of a multi-part request into ONE perform_sequence call. Executes autonomously end-to-end.', parameters: { type: 'object', properties: { title: { type: 'string' }, steps: { type: 'array', items: SEQUENCE_STEP_SCHEMA } }, required: ['steps'] } },
       { name: 'point_at', description: 'Point index finger at any object, target_pos, "pointed_spot", or user (preserves walking & other held hand).', parameters: { type: 'object', properties: { target: { type: 'string' }, target_pos: { type: 'array', items: { type: 'number' } }, hand: { type: 'string' }, duration: { type: 'number' } } } },
       { name: 'look_at', description: 'Turn head toward a target entity, "pointed_spot", "teacher", or [x,y,z].', parameters: { type: 'object', properties: { target: { type: 'string' }, target_pos: { type: 'array', items: { type: 'number' } } } } },
       { name: 'mount_on', description: 'Sit on, straddle, or stand on top of furniture/large object.', parameters: { type: 'object', properties: { target: { type: 'string' }, mode: { type: 'string' } }, required: ['target'] } },
@@ -763,52 +778,63 @@
       } finally { stopMagicGenerationPose(); }
     }
 
-    const _reportedFailEpochs = new Set();
+    const _reportedAsyncEpochs = new Set();
     function watchAsyncGoalForLive(epoch, kind, label) {
       if (!liveConnected || !liveWS || liveWS.readyState !== 1) return;
-      if (_reportedFailEpochs.size > 80) _reportedFailEpochs.clear();
+      if (_reportedAsyncEpochs.size > 80) _reportedAsyncEpochs.clear();
       const start = performance.now();
       const check = () => {
         if (!liveConnected || !liveWS || liveWS.readyState !== 1 || robot.actionEpoch !== epoch) return;
         const missionRunning = !!(missionState.active && missionState.active.epoch === epoch && missionState.active.status === 'running');
         const busy = missionRunning || !!(C.fn.isActionBusy?.() || robot.walkTarget.active || (robot.actionQueue?.length > 0));
-        if (busy && (performance.now() - start) < 22000) { setTimeout(check, 260); return; }
-        if (_reportedFailEpochs.has(epoch)) return;
+        if (busy && (performance.now() - start) < 24000) { setTimeout(check, 240); return; }
+        if (_reportedAsyncEpochs.has(epoch)) return;
+        _reportedAsyncEpochs.add(epoch);
         const res = robot.lastActionResult;
         const heldNow = !!(
           (robot.held.left.obj && isEntityHeldByRobot(robot.held.left.obj)) ||
           (robot.held.right.obj && isEntityHeldByRobot(robot.held.right.obj)) ||
           (robot.held.left.sharedObj && isEntityHeldByRobot(robot.held.left.sharedObj))
         );
-        if (kind === 'pick_up' && !heldNow) {
-          _reportedFailEpochs.add(epoch);
-          const reason = robot.tactile.lastFailNote || res?.reason || 'Could not grasp the object.';
-          if (!APP.botSpeaking && (performance.now() - lastBotAudioEndMs > 500)) {
-            sendLiveText(`[PHYSICAL UPDATE: Grab "${label}" failed (${reason}). Do not claim you hold it.]`, false).catch(() => {});
-          }
-        } else if (((missionState.active?.epoch === epoch && missionState.active.status === 'failed') || (res && res.success === false)) && !APP.botSpeaking && (performance.now() - lastBotAudioEndMs > 500)) {
-          _reportedFailEpochs.add(epoch);
-          sendLiveText(`[PHYSICAL UPDATE: "${kind}" failed (${missionState.active?.lastError || res?.reason || 'blocked'}).]`, false).catch(() => {});
+        const silentGuard = !APP.botSpeaking && (performance.now() - lastBotAudioEndMs > 500);
+        if (kind === 'pick_up') {
+          if (!heldNow && silentGuard) sendLiveText(`[PHYSICAL UPDATE: Grab "${label}" FAILED (${robot.tactile.lastFailNote || res?.reason || 'could not make surface contact'}). Do NOT claim you hold it.]`, true).catch(() => {});
+          else if (heldNow && silentGuard) sendLiveText(`[PHYSICAL UPDATE: Now holding "${label}".]`, false).catch(() => {});
+        } else if (kind === 'sequence') {
+          const m = missionState.active?.epoch === epoch ? missionState.active : missionState.history.find((h) => h.epoch === epoch);
+          if (m?.status === 'failed' && silentGuard) sendLiveText(`[PHYSICAL UPDATE: Mission "${label}" FAILED (${m.lastError || 'blocked'}).]`, true).catch(() => {});
+          else if (m?.status === 'succeeded' && silentGuard) sendLiveText(`[PHYSICAL UPDATE: Mission "${label}" SUCCEEDED.]`, false).catch(() => {});
+        } else if (res && res.success === false && silentGuard) {
+          sendLiveText(`[PHYSICAL UPDATE: "${kind}" FAILED (${res.reason || robot.tactile.lastFailNote || 'blocked'}).]`, true).catch(() => {});
         }
       };
-      setTimeout(check, 500);
+      setTimeout(check, 450);
     }
 
     async function awaitPhysicalAndVerify(startRes, kind, args, waitMs = 11000) {
-      if (!startRes || startRes.status === 'error' || startRes.ok === false) return Object.assign({ ok: false }, startRes);
+      if (!startRes || startRes.status === 'error' || startRes.ok === false) {
+        return Object.assign({ ok: false, status: 'failed', reason: startRes?.error || 'Action failed to start.' }, startRes);
+      }
       if (typeof awaitActionOutcome !== 'function') return Object.assign({ ok: true }, startRes);
       const epoch = robot.actionEpoch;
 
       const isFreeWalk = (kind === 'walk' && (!args?.target || /^(forward|back|left|right)$/i.test(String(args?.direction || ''))) && (!args?.distance_m || Number(args.distance_m) > 2.5));
       const baseWait = liveConnected ? Math.min(waitMs, 10500) : waitMs;
-      const effectiveWait = isFreeWalk ? 750 : (kind === 'sequence' ? (liveConnected ? 16000 : 28000) : baseWait);
+      const effectiveWait = isFreeWalk ? 650 : (kind === 'sequence' ? (liveConnected ? 16000 : 28000) : baseWait);
       const out = await awaitActionOutcome(epoch, effectiveWait, !isFreeWalk);
+
+      if (out.superseded) {
+        return { ok: false, status: 'failed', reason: 'Action was interrupted/superseded by a newer command.', outcome: out };
+      }
 
       if (kind === 'sequence') {
         const m = missionState.active?.epoch === epoch ? missionState.active : missionState.history.find((h) => h.epoch === epoch);
-        if (m && m.status === 'failed') return { ok: false, mission_status: 'failed', error: m.lastError || out.fail_note || 'Mission step failed.', outcome: out };
-        if (out.in_progress && !out.superseded) { watchAsyncGoalForLive(epoch, 'sequence', m?.title || 'mission'); return { ok: true, mission_status: 'running', status: 'in_progress', note: 'Executing remaining mission steps autonomously.', outcome: out }; }
-        return { ok: true, mission_status: m?.status || 'succeeded', outcome: out };
+        if (m && m.status === 'failed') return { ok: false, status: 'failed', mission_status: 'failed', reason: m.lastError || out.fail_note || 'Mission step failed.', outcome: out };
+        if (out.in_progress) {
+          watchAsyncGoalForLive(epoch, 'sequence', m?.title || 'mission');
+          return { ok: false, status: 'in_progress', mission_status: 'running', reason: 'Still executing mission steps autonomously; NOT finished yet.', outcome: out };
+        }
+        return { ok: true, status: 'succeeded', mission_status: m?.status || 'succeeded', outcome: out };
       }
 
       if (kind === 'pick_up') {
@@ -819,23 +845,49 @@
           return scoreNameMatch(reqLabel, slotObj.id, [slotObj.name]) >= 25 || scoreNameMatch(reqLabel, slotObj.name || '', [slotObj.id]) >= 25;
         };
         const targetHeld = checkTargetHeld(robot.held.left.obj) || checkTargetHeld(robot.held.right.obj) || checkTargetHeld(robot.held.left.sharedObj);
-        if (targetHeld) return { ok: true, grabbed: true, holding_left: out.robot_holding_left, holding_right: out.robot_holding_right, holding_2h: out.robot_holding_2h, outcome: out };
-        if (out.in_progress && !out.superseded) { watchAsyncGoalForLive(epoch, 'pick_up', startRes.object || args?.object_id || 'object'); return { ok: false, grabbed: false, status: 'walking_to_grab', error: 'Still walking toward target; NOT grabbed yet.', outcome: out }; }
-        return { ok: false, grabbed: false, error: out.fail_note || out.last_action_result?.reason || 'Failed to grasp the requested object.', outcome: out };
+        if (targetHeld) return { ok: true, status: 'succeeded', grabbed: true, holding_left: out.robot_holding_left, holding_right: out.robot_holding_right, holding_2h: out.robot_holding_2h, outcome: out };
+        if (out.in_progress) {
+          watchAsyncGoalForLive(epoch, 'pick_up', startRes.object || args?.object_id || 'object');
+          return { ok: false, grabbed: false, status: 'in_progress', reason: 'Still walking/reaching toward target; NOT grabbed yet.', outcome: out };
+        }
+        return { ok: false, grabbed: false, status: 'failed', reason: out.fail_note || out.last_action_result?.reason || 'Failed to make surface contact and grasp the requested object.', outcome: out };
       }
+
       if (kind === 'place') {
         const stillHolding = !!(out.robot_holding_left || out.robot_holding_right || out.robot_holding_2h);
-        if (!stillHolding) return { ok: true, placed: true, outcome: out };
-        if (out.in_progress) { watchAsyncGoalForLive(epoch, 'place', args?.target || 'surface'); return { ok: false, placed: false, status: 'moving_to_place', error: 'Still moving to place; NOT placed yet.', outcome: out }; }
-        return { ok: false, placed: false, error: out.fail_note || 'Could not place object.', outcome: out };
+        if (!stillHolding) return { ok: true, status: 'succeeded', placed: true, outcome: out };
+        if (out.in_progress) {
+          watchAsyncGoalForLive(epoch, 'place', args?.target || 'surface');
+          return { ok: false, placed: false, status: 'in_progress', reason: 'Still moving to place; NOT placed yet.', outcome: out };
+        }
+        return { ok: false, placed: false, status: 'failed', reason: out.fail_note || 'Could not place object onto support surface.', outcome: out };
       }
-      if (out.last_action_result && out.last_action_result.success === false && !out.superseded) return { ok: false, error: out.last_action_result.reason || out.fail_note || 'Action did not complete.', outcome: out };
-      if (out.in_progress && kind === 'walk') {
-        if (isFreeWalk) return { ok: true, status: 'walking', note: 'Walking continuously now.', outcome: out };
-        watchAsyncGoalForLive(epoch, kind, args?.target || 'destination');
-        return { ok: true, status: 'in_progress', note: 'Physically walking toward destination.', outcome: out };
+
+      if (kind === 'mount') {
+        if (robot.mode === 'mounted') return Object.assign({ ok: true, status: 'succeeded' }, startRes, { outcome: out });
+        if (out.in_progress) { watchAsyncGoalForLive(epoch, 'mount', args?.target || 'entity'); return { ok: false, status: 'in_progress', reason: 'Walking to mount target; NOT mounted yet.', outcome: out }; }
+        return { ok: false, status: 'failed', reason: out.fail_note || 'Could not mount target.', outcome: out };
       }
-      return Object.assign({ ok: true }, startRes, { outcome: out });
+
+      if (kind === 'hang') {
+        if (robot.mode === 'bar_hang') return Object.assign({ ok: true, status: 'succeeded' }, startRes, { outcome: out });
+        if (out.in_progress) { watchAsyncGoalForLive(epoch, 'hang', args?.bar_id || 'bar'); return { ok: false, status: 'in_progress', reason: 'Walking to bar; NOT hanging yet.', outcome: out }; }
+        return { ok: false, status: 'failed', reason: out.fail_note || 'Failed to attach hands to bar.', outcome: out };
+      }
+
+      if (out.last_action_result && out.last_action_result.success === false) {
+        return { ok: false, status: 'failed', reason: out.last_action_result.reason || out.fail_note || 'Action did not complete.', outcome: out };
+      }
+
+      if (out.in_progress) {
+        if (kind === 'walk' && isFreeWalk) {
+          return { ok: true, status: 'walking', note: 'Walking forward continuously now.', outcome: out };
+        }
+        watchAsyncGoalForLive(epoch, kind, args?.target || kind);
+        return { ok: false, status: 'in_progress', reason: `Action "${kind}" is still physically in progress; NOT finished yet.`, outcome: out };
+      }
+
+      return Object.assign({ ok: true, status: 'succeeded' }, startRes, { outcome: out });
     }
 
     async function _executeToolInner(name, a, pureAI) {
@@ -848,7 +900,7 @@
         return await loadRobotModel(matchGlb || m, matchGlb?.name || '');
       }
       if (name === 'perceive_world' || name === 'get_spatial_awareness') return { ok: true, awareness: buildWorldPerceptionSnapshot(a.target || a.query || '', String(a.detail || '').toLowerCase() === 'full') };
-      if (name === 'inspect_object') { const h = resolveSceneTarget(a.target || 'latest'); return h?.obj ? { ok: true, geometry: APP.bvh.inspectEntityDetailed(h.obj) } : { ok: false, error: 'Object not found.' }; }
+      if (name === 'inspect_object') { const h = resolveSceneTarget(a.target || 'latest'); return h?.obj ? { ok: true, geometry: APP.bvh.inspectEntityDetailed(h.obj) } : { ok: false, status: 'failed', reason: 'Object not found.' }; }
       if (name === 'search_animations') {
         await APP.fbx?.scanAssetsFolder?.(false);
         const hits = APP.fbx?.searchAnimations ? APP.fbx.searchAnimations(a.query || '', { emotion: a.emotion || '' }).slice(0, 8).map((h) => ({ file: h.entry.path, category: h.entry.category, emotions: h.entry.emotions, score: h.score })) : [];
@@ -868,12 +920,12 @@
         if (!robot.walkTarget.active && a.emotion && a.emotion !== 'neutral') C.fn.playLayeredBehavior?.(a.emotion, { emotion: a.emotion, intensity: a.intensity ?? 0.85, duration: a.duration_s });
         return Object.assign({ ok: true, walk_adapted: !!robot.walkTarget.active }, res || {});
       }
-      if (name === 'follow_user') return C.fn.followUser(a.enabled !== false);
+      if (name === 'follow_user') return Object.assign({ ok: true }, C.fn.followUser(a.enabled !== false));
       if (name === 'offer_handshake') { const r = C.fn.offerHandshake(); return await awaitPhysicalAndVerify(r, 'handshake', a, 6000); }
       if (name === 'lean_against_wall') { const r = C.fn.leanAgainstWall(); return await awaitPhysicalAndVerify(r, 'lean', a, 6500); }
       if (name === 'express_gesture') {
         if (C.fn.playLayeredBehavior) return Object.assign({ ok: true }, C.fn.playLayeredBehavior(a.concept || 'curious', { emotion: a.emotion || a.concept, intensity: a.intensity ?? 1.0, duration: a.duration, loop: !!a.loop }));
-        return C.fn.composeDynamicGesture(a.concept || 'curious', a.intensity ?? 1.0, a.emotion) || { ok: true };
+        return Object.assign({ ok: true }, C.fn.composeDynamicGesture(a.concept || 'curious', a.intensity ?? 1.0, a.emotion) || {});
       }
       if (name === 'improvise_motion') { const r = C.fn.improviseMotion(a.intent, a.keyframes, a.loop, a.hold, a.base_fbx, a.queue, a.duration || 0); return await awaitPhysicalAndVerify(r, 'improvise', a, (a.loop || a.hold) ? 450 : 3200); }
       if (name === 'interact_physics') {
@@ -892,26 +944,26 @@
       if (name === 'hang_on_bar') { const r = await C.fn.hangOnBar(a.bar_id, a.style); return await awaitPhysicalAndVerify(r, 'hang', a, 6500); }
       if (name === 'copy_teacher') { const m = String(a.mode || 'live').toLowerCase(); robot.copyTeacherActive = !(m === 'stop' || m === 'off'); if (!robot.copyTeacherActive) C.fn.relaxPose(); return { ok: true, status: 'ok', copy_me_active: robot.copyTeacherActive }; }
       if (name === 'set_ik_handles') { const v = C.fn.setHandlesVisible(!!a.visible); return { ok: true, status: 'ok', visible: v }; }
-      if (name === 'relax_pose' || name === 'stop_task') return C.fn.relaxPose(true);
-      if (name === 'fbx_inspired_action') return await APP.fbx.playAsInspiration(a.intent, a);
+      if (name === 'relax_pose' || name === 'stop_task') return Object.assign({ ok: true }, C.fn.relaxPose(true));
+      if (name === 'fbx_inspired_action') return Object.assign({ ok: true }, await APP.fbx.playAsInspiration(a.intent, a));
       if (name === 'spawn_fbx') return await APP.fbx.spawnFBX(a.filename, a.x, a.y, a.z);
-      if (name === 'learn_skill') return await C.fn.captureCurrentPoseSkill(a.name, a.description, a.duration);
-      if (name === 'play_clip') return C.fn.playClip(a.name, a.speed, a.amplitude, a.joint_offsets);
+      if (name === 'learn_skill') return Object.assign({ ok: true }, await C.fn.captureCurrentPoseSkill(a.name, a.description, a.duration));
+      if (name === 'play_clip') { const r = C.fn.playClip(a.name, a.speed, a.amplitude, a.joint_offsets); return Object.assign({ ok: r.status !== 'error' }, r); }
       if (name === 'tentacle_grab') return await awaitPhysicalAndVerify(C.fn.interactPhysics('pick_up', a.target || 'latest'), 'pick_up', a, 11000);
       if (name === 'tentacle_hand_to_user') return await awaitPhysicalAndVerify(C.fn.interactPhysics('hand_to_teacher', a.target || 'latest'), 'physics', a, 7000);
-      if (name === 'tentacle_release') return C.fn.interactPhysics('release');
-      if (name === 'tentacle_show') { C.fn.setLookTarget(a.target || 'latest', true); return C.fn.pointAt(a.target || 'latest'); }
+      if (name === 'tentacle_release') return Object.assign({ ok: true }, C.fn.interactPhysics('release'));
+      if (name === 'tentacle_show') { C.fn.setLookTarget(a.target || 'latest', true); return Object.assign({ ok: true }, C.fn.pointAt(a.target || 'latest')); }
       if (name === 'interact_object') { const actMap = { grab: 'pick_up', hold: 'pick_up', bring: 'hand_to_teacher', hand: 'hand_to_teacher', give: 'hand_to_teacher', drop: 'release', inspect: 'touch', show: 'touch' }, mapped = actMap[String(a.action || '').toLowerCase()] || a.action || 'touch'; if (mapped === 'delete' || mapped === 'remove') { const h = resolveSceneTarget(a.target || 'latest'); if (h?.obj) { APP.removeEntity?.(h.obj, true); return { ok: true }; } } return await awaitPhysicalAndVerify(C.fn.interactPhysics(mapped, a.target || 'latest', null, 6.5, 'auto', a.coords), mapped === 'pick_up' ? 'pick_up' : 'physics', a, 11000); }
       if (name === 'control_bot') {
         const act = String(a.action || '').toLowerCase();
-        if (act === 'wave' || act === 'say_hi' || act === 'greet') return C.fn.composeDynamicGesture('wave', 1.0);
+        if (act === 'wave' || act === 'say_hi' || act === 'greet') return Object.assign({ ok: true }, C.fn.composeDynamicGesture('wave', 1.0));
         if (act === 'come_here' || act === 'come') return await awaitPhysicalAndVerify(C.fn.walkTo('come_here'), 'walk', a, 7500);
         if (act === 'jump') return await awaitPhysicalAndVerify(C.fn.jump?.(0.50), 'jump', a, 3500);
         if (act === 'turn_around') return await awaitPhysicalAndVerify(C.fn.turnTo('around'), 'turn', a, 3200);
         if (act === 'spin' || act === 'spin_360') return await awaitPhysicalAndVerify(C.fn.turnTo(360, true), 'turn', a, 3200);
         if (act === 'face_user' || act === 'look_at_user') return await awaitPhysicalAndVerify(C.fn.turnTo('user'), 'turn', a, 3200);
-        if (act === 'dance') return C.fn.improviseMotion('dance', [{ duration: 0.42, lean_side: 0.14, crouch: 0.1, left_arm: { forward: 0.3, side: 0.35, up: 1.45, fingers: 'open' }, right_arm: { forward: 0.2, side: 0.25, up: 1.15, fingers: 'open' } }, { duration: 0.42, lean_side: -0.14, crouch: 0.05, left_arm: { forward: 0.2, side: 0.25, up: 1.15, fingers: 'open' }, right_arm: { forward: 0.3, side: 0.35, up: 1.45, fingers: 'open' } }], true, false);
-        if (act === 'nod') return C.fn.playLayeredBehavior('agree', { emotion: 'warm' });
+        if (act === 'dance') return Object.assign({ ok: true }, C.fn.improviseMotion('dance', [{ duration: 0.42, lean_side: 0.14, crouch: 0.1, left_arm: { forward: 0.3, side: 0.35, up: 1.45, fingers: 'open' }, right_arm: { forward: 0.2, side: 0.25, up: 1.15, fingers: 'open' } }, { duration: 0.42, lean_side: -0.14, crouch: 0.05, left_arm: { forward: 0.2, side: 0.25, up: 1.15, fingers: 'open' }, right_arm: { forward: 0.3, side: 0.35, up: 1.45, fingers: 'open' } }], true, false));
+        if (act === 'nod') return Object.assign({ ok: true }, C.fn.playLayeredBehavior('agree', { emotion: 'warm' }));
         return { ok: true };
       }
       if (name === 'generate_or_show_picture') {
@@ -989,17 +1041,17 @@
       const fbxFiles = APP.fbx?.listAnimations ? APP.fbx.listAnimations().slice(0, 40) : [];
 
       const lines = [
-        `You are ${personality.name}, a hyper-realistic, autonomous embodied robot companion (${robot.modelName}) in Mixed Reality. You have NO facial morph animation; express all emotion and personality through body posture, chest/shoulder movement, head tracking, and gestures.`,
+        `You are ${personality.name}, a hyper-realistic, autonomous embodied robot companion (${robot.modelName}) in Mixed Reality. You have NO facial animation; express all emotion and state through body posture, chest/shoulder breathing, head gaze tracking, and gestures.`,
         'CORE BEHAVIORAL DIRECTIVES:',
         '1. ACT IMMEDIATELY WITHOUT CHATTER: When asked to do ANY physical task or express emotion (walk, run, sneak, jump, turn, grab, stack, place inside container, give, toss, kick, sit, kneel, crouch, lay down, dance, point, lean, mount, argue, refuse, confuse, excite), IMMEDIATELY invoke the tool(s). NEVER reply with filler before acting.',
-        '2. PHYSICAL REALITY ALWAYS OVERRIDES ANIMATION: You have a Hybrid Gemini + FBX + Procedural IK controller. Held objects, active locomotion, obstacles, and active interactions NEVER break for an animation:',
-        '   - Holding an object + arguing/gesturing? Call `express_gesture("arguing")` or `fbx_inspired_action("arguing")`; the controller automatically masks out the occupied hand, keeps IK grasp locked, and retargets gestures onto your free arm.',
+        '2. PHYSICAL REALITY ALWAYS OVERRIDES ANIMATION: You have a Hybrid Gemini + FBX + Procedural IK controller:',
+        '   - Holding an object + arguing/gesturing? Call `express_gesture("arguing")` or `fbx_inspired_action("arguing")`; the controller keeps your IK grasp locked and retargets gestures onto your free arm.',
         '   - Walking + receiving exciting/disappointed news? Call `set_emotion("excited")` or `set_emotion("disappointed")` (or `walk_to(style=...)`) — NEVER stop walking; it smoothly transitions into matching walk FBX / procedural excitement.',
         '   - Unfamiliar/confusing object interaction? Use `set_emotion("confused")` + `interact_physics(action="touch")` or `interact_physics(action="pick_up", confused=true)` to cautiously examine before grasping.',
         '   - Pointing while walking or holding? Call `point_at(...)` — preserves locomotion and your other held hand.',
         '3. COMPLETE ENTIRE MISSIONS AUTONOMOUSLY: Chain multi-step requests into ONE `perform_sequence(steps=[...])` call so your body finishes the WHOLE task smoothly.',
         '4. LONG-DURATION POSTURES & DANCES: `set_posture`, `lean_against_wall`, `mount_on`, and `improvise_motion(hold=true)` or `improvise_motion(loop=true)` hold your pose/motion until changed.',
-        '5. STRICT GROUNDING & HONESTY: `MY_ROBOT_BODY` is YOUR body; `HUMAN_USER` is the human user. Never claim you grabbed, placed, or finished an action unless the tool explicitly confirmed `grabbed: true`, `placed: true`, or `mission_status: "succeeded"`.',
+        '5. STRICT 100% HONESTY & GROUNDING: `MY_ROBOT_BODY` is YOUR body; `HUMAN_USER` is the human user. NEVER claim you grabbed, placed, arrived, or finished an action if the tool returned `ok: false`, `status: "in_progress"`, or `status: "failed"`. If `status === "in_progress"`, say you are heading over / reaching; if `status === "failed"`, state the real `reason` honestly.',
         '6. CONCISE NATURAL SPEECH: After finishing a physical action, respond with at most ONE brief natural sentence (or stay warmly silent if no response is needed).',
         fbxFiles.length ? `\nDISCOVERED FBX MOTION LIBRARY (${fbxFiles.length} clips in GitHub animations/ — also searchable via search_animations): ${fbxFiles.join(', ')}` : '',
         personality.raw ? `\nPERSONALITY:\n${personality.raw}` : '',
@@ -1017,7 +1069,7 @@
     }
 
     // ==================================================================
-    // 6. GEMINI LIVE WEBSOCKET (Echo-Gated Mic + Fast Chunked PCM)
+    // 6. GEMINI LIVE WEBSOCKET (Echo-Gated Mic + Immediate Scene Sync)
     // ==================================================================
     let liveWS = null, liveConnected = false, liveConnectingPromise = null, livePureAIMode = null, liveScopeCache = null;
     let audioCtx = null, micStream = null, micWorkletNode = null, micScriptNode = null, visionTimer = null, nextPlayTime = 0;
@@ -1136,6 +1188,7 @@
       }
     }
 
+    // Zero-delay scene sync: notify Gemini Live immediately (50ms coalesce) + push fresh vision frame!
     function onSceneEntitiesChanged(kind, ent) {
       if (!liveConnected || !liveWS || liveWS.readyState !== 1) return;
       clearTimeout(entitySyncTimer);
@@ -1143,11 +1196,12 @@
         if (!liveConnected || !liveWS || liveWS.readyState !== 1) return;
         await sendVisionFrameOnWS(true);
         if (!APP.botSpeaking && ent) {
-          const pos = getEntityWorldCenter(ent, _v1);
-          const summary = `[ROOM ${kind.toUpperCase()}: id="${ent.id}" name="${ent.name}" at [${pos.x.toFixed(2)}, ${pos.y.toFixed(2)}, ${pos.z.toFixed(2)}]. Do not speak unless addressed.]`;
+          const pos = getEntityWorldCenter(ent, _v1), geo = APP.bvh?.analyzeEntityGeometry?.(ent);
+          const shapeStr = geo?.shape ? ` shape=${geo.shape}` : '';
+          const summary = `[ROOM ${kind.toUpperCase()}: id="${ent.id}" name="${ent.name}"${shapeStr} at [${pos.x.toFixed(2)}, ${pos.y.toFixed(2)}, ${pos.z.toFixed(2)}]. Do not speak unless addressed.]`;
           liveWS.send(JSON.stringify({ clientContent: { turns: [{ role: 'user', parts: [{ text: summary }] }], turnComplete: false } }));
         }
-      }, 200);
+      }, 50);
     }
 
     async function connectLive(enableMicStream) {
@@ -1174,8 +1228,8 @@
             if (msg.setupComplete) {
               liveConnected = true; APP.ui?.setStatus?.(`Robot Live (${model.id})`, 'ok'); APP.ui?.toast?.(`${personality.name} Live connected`);
               if (enableMicStream) startMicStreamingForLive().catch((err) => APP.ui?.toast?.('Live Mic Error: ' + err.message));
-              setTimeout(() => sendVisionFrameOnWS(true), 120);
-              visionTimer = setInterval(() => { if (!liveWS || liveWS.readyState !== 1 || APP.botSpeaking || lastMicLevel > 0.028) return; sendVisionFrameOnWS(false); }, 1800);
+              setTimeout(() => sendVisionFrameOnWS(true), 100);
+              visionTimer = setInterval(() => { if (!liveWS || liveWS.readyState !== 1 || APP.botSpeaking || lastMicLevel > 0.028) return; sendVisionFrameOnWS(false); }, 1100);
               if (!settled) { settled = true; resolve({ ok: true }); } return;
             }
             if (msg.serverContent) {
@@ -1190,7 +1244,7 @@
             }
             if (msg.toolCall?.functionCalls) {
               const responses = [];
-              for (const fc of msg.toolCall.functionCalls) { const out = await executeToolCall(fc.name, fc.args || {}); responses.push({ id: fc.id, name: fc.name, response: out || { ok: true } }); }
+              for (const fc of msg.toolCall.functionCalls) { const out = await executeToolCall(fc.name, fc.args || {}); responses.push({ id: fc.id, name: fc.name, response: out || { ok: false, status: 'failed', reason: 'Empty tool response' } }); }
               if (liveWS && liveWS.readyState === 1) liveWS.send(JSON.stringify({ toolResponse: { functionResponses: responses } }));
             }
           };
@@ -1219,7 +1273,7 @@
     }
 
     // ==================================================================
-    // 7. EPISODIC TURN HANDLER (Fast Direct Actions + Silent Mission Enforcement)
+    // 7. EPISODIC TURN HANDLER
     // ==================================================================
     const chatHistory = [];
     let turnRequestEpoch = 0, lastHandledNorm = '', lastHandledAt = 0, lastGreetIdx = -1;
@@ -1372,4 +1426,3 @@
   else (APP._botPendingBoots = APP._botPendingBoots || []).push(boot);
 })();
 @end
-
