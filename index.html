@@ -313,7 +313,6 @@
       });
     } catch (_) {}
 
-    // Real RigidBody Physics World (cannon-es tuned for small-object & compound-tube stability)
     const physicsWorld = new CANNON.World({
       gravity: new CANNON.Vec3(0, -9.81, 0)
     });
@@ -346,6 +345,13 @@
     let tableSig = '';
     const xrPlaneBodies = [];
 
+    // Kinematic Robot Articulated Colliders in Cannon-es (Group 2 = body/arms/legs, Group 4 = hands)
+    const robotColliderPool = new Map();
+    const _rcYUp = new THREE.Vector3(0, 1, 0);
+    const _rcMid = new THREE.Vector3();
+    const _rcDir = new THREE.Vector3();
+    const _rcQuat = new THREE.Quaternion();
+
     const dracoLoader = new DRACOLoader();
     dracoLoader.setDecoderPath('https://cdn.jsdelivr.net/npm/three@0.173.0/examples/jsm/libs/draco/gltf/');
     const gltfLoader = new GLTFLoader();
@@ -369,75 +375,32 @@
     const REPO_SCOPE_KEY = location.pathname.replace(/\/+$/, '') || '/';
 
     const APP = window.APP = {
-      THREE,
-      CANNON,
-      physicsWorld,
-      GLTFLoader,
-      DRACOLoader,
-      MeshoptDecoder,
-      RoundedBoxGeometry,
-      gltfLoader,
-      scene,
-      camera,
-      renderer,
-      cubeCamera,
-      cubeRenderTarget,
-      roomEnvTexture,
-      defaultEnvironmentTex: roomEnvTexture,
-      defaultStudioBg: DEFAULT_STUDIO_BG,
-      ambientLight: hemiLight,
-      dirLight,
-      lights: { hemiLight, dirLight },
-      xrEstimatedLight,
-      xrLightEstimationActive: false,
+      THREE, CANNON, physicsWorld, GLTFLoader, DRACOLoader, MeshoptDecoder, RoundedBoxGeometry, gltfLoader,
+      scene, camera, renderer, cubeCamera, cubeRenderTarget, roomEnvTexture,
+      defaultEnvironmentTex: roomEnvTexture, defaultStudioBg: DEFAULT_STUDIO_BG,
+      ambientLight: hemiLight, dirLight, lights: { hemiLight, dirLight },
+      xrEstimatedLight, xrLightEstimationActive: false,
 
       instWeight: initialWeight,
       execMode: weightToMode(initialWeight),
       lang: localStorage.getItem('APP_LANG') || 'en-US',
-      drawingGravity: false,
-      drawingEnabled: false,
-      desktopDrawActive: false,
-      activeEnv: 'default',
-      xrMode: 'none',
-      isAR: false,
-      isVR: false,
-      micActive: false,
-      micLevel: 0,
-      isSpeakingTTS: false,
-      ttsSpeaking: false,
-      botSpeaking: false,
+      drawingGravity: false, drawingEnabled: false, desktopDrawActive: false,
+      activeEnv: 'default', xrMode: 'none', isAR: false, isVR: false,
+      micActive: false, micLevel: 0, isSpeakingTTS: false, ttsSpeaking: false, botSpeaking: false,
 
       headPos: new THREE.Vector3(0, 1.55, 0.2),
       headFwd: new THREE.Vector3(0, 0, -1),
       headQuat: new THREE.Quaternion(),
 
-      hands: {},
-      entities: [],
-      planes: [],
-      xrPlanes: [],
-      frameHooks: new Set(),
-      pokeTargets: new Set(),
-      modules: {},
-      abilities: new Map(),
-      abilityHandlers: new Map(),
-      autorunHandles: [],
-      sandboxFiles: {},
+      hands: {}, entities: [], planes: [], xrPlanes: [],
+      frameHooks: new Set(), pokeTargets: new Set(),
+      modules: {}, abilities: new Map(), abilityHandlers: new Map(),
+      autorunHandles: [], sandboxFiles: {},
 
-      importedGLBs: new Map(),
-      importedImages: new Map(),
-      importedVideos: new Map(),
-      importedSplats: new Map(),
+      importedGLBs: new Map(), importedImages: new Map(), importedVideos: new Map(), importedSplats: new Map(),
 
-      ai: null,
-      visual: null,
-      toolbar: null,
-      bot: null,
-      trainingMemory: null,
-      xrUI: null,
-      latestVisionB64: null,
-      _visionCaptureWanted: false,
-      _visionFromRobotEye: false,
-      _visionWaiters: [],
+      ai: null, visual: null, toolbar: null, bot: null, trainingMemory: null, xrUI: null,
+      latestVisionB64: null, _visionCaptureWanted: false, _visionFromRobotEye: false, _visionWaiters: [],
 
       repo: {
         owner: localStorage.getItem('GH_OWNER_' + REPO_SCOPE_KEY) || '',
@@ -459,12 +422,93 @@
           try { fn(payload); } catch (e) { console.warn(`[APP.on ${event}]`, e); }
         }
       },
-      onUpdate(fn) {
-        APP.frameHooks.add(fn);
-        return () => APP.frameHooks.delete(fn);
-      },
-      registerAbilityHandler(id, fn) {
-        APP.abilityHandlers.set(id, fn);
+      onUpdate(fn) { APP.frameHooks.add(fn); return () => APP.frameHooks.delete(fn); },
+      registerAbilityHandler(id, fn) { APP.abilityHandlers.set(id, fn); }
+    };
+
+    APP.syncRobotPhysicsBodies = function syncRobotPhysicsBodies(parts, dt = 0.016, enabled = true) {
+      if (!enabled || !Array.isArray(parts) || !parts.length) {
+        for (const rec of robotColliderPool.values()) {
+          if (rec.added) { try { physicsWorld.removeBody(rec.body); } catch (_) {} rec.added = false; }
+        }
+        return;
+      }
+      const invDt = 1 / Math.max(0.008, Math.min(0.05, dt || 0.016));
+      const seen = new Set();
+
+      for (let i = 0; i < parts.length; i++) {
+        const pt = parts[i];
+        if (!pt || !pt.id || !pt.a || !pt.b) continue;
+        seen.add(pt.id);
+
+        _rcDir.subVectors(pt.b, pt.a);
+        const segLen = _rcDir.length();
+        const r = Math.max(0.025, pt.r || 0.06);
+        _rcMid.addVectors(pt.a, pt.b).multiplyScalar(0.5);
+        if (segLen > 1e-4) {
+          _rcDir.divideScalar(segLen);
+          _rcQuat.setFromUnitVectors(_rcYUp, _rcDir);
+        } else {
+          _rcQuat.identity();
+        }
+
+        let rec = robotColliderPool.get(pt.id);
+        const targetHalfH = Math.max(0.01, segLen * 0.5);
+        const groupBit = pt.isHand ? 4 : 2;
+
+        if (!rec) {
+          const body = new CANNON.Body({
+            mass: 0,
+            type: CANNON.Body.KINEMATIC,
+            material: physDefaultMat,
+            collisionFilterGroup: groupBit,
+            collisionFilterMask: 1
+          });
+          if (segLen < r * 0.65) {
+            body.addShape(new CANNON.Sphere(r));
+            rec = { body, kind: 'sphere', r, halfH: 0, added: false, lastPos: _rcMid.clone() };
+          } else {
+            body.addShape(new CANNON.Box(new CANNON.Vec3(r * 0.92, targetHalfH + r * 0.35, r * 0.92)));
+            rec = { body, kind: 'box', r, halfH: targetHalfH, added: false, lastPos: _rcMid.clone() };
+          }
+          body.position.set(_rcMid.x, _rcMid.y, _rcMid.z);
+          body.quaternion.set(_rcQuat.x, _rcQuat.y, _rcQuat.z, _rcQuat.w);
+          robotColliderPool.set(pt.id, rec);
+        }
+
+        if (!rec.added) {
+          physicsWorld.addBody(rec.body);
+          rec.added = true;
+          rec.lastPos.copy(_rcMid);
+        }
+
+        if (rec.kind === 'box' && Math.abs(rec.halfH - targetHalfH) > 0.025) {
+          rec.halfH = targetHalfH;
+          rec.body.shapes[0].halfExtents.set(r * 0.92, targetHalfH + r * 0.35, r * 0.92);
+          rec.body.shapes[0].updateConvexPolyhedronRepresentation?.();
+          rec.body.updateBoundingRadius();
+        }
+
+        // Smooth capped kinematic velocity for natural pushes without explosive impulses
+        let vx = (_rcMid.x - rec.lastPos.x) * invDt;
+        let vy = (_rcMid.y - rec.lastPos.y) * invDt;
+        let vz = (_rcMid.z - rec.lastPos.z) * invDt;
+        const vMag = Math.hypot(vx, vy, vz);
+        if (vMag > 2.4) {
+          const sc = 2.4 / vMag;
+          vx *= sc; vy *= sc; vz *= sc;
+        }
+        rec.body.velocity.set(vx, vy, vz);
+        rec.body.position.set(_rcMid.x, _rcMid.y, _rcMid.z);
+        rec.body.quaternion.set(_rcQuat.x, _rcQuat.y, _rcQuat.z, _rcQuat.w);
+        rec.lastPos.copy(_rcMid);
+      }
+
+      for (const [id, rec] of robotColliderPool.entries()) {
+        if (!seen.has(id) && rec.added) {
+          try { physicsWorld.removeBody(rec.body); } catch (_) {}
+          rec.added = false;
+        }
       }
     };
 
@@ -492,16 +536,12 @@
         const [o, n] = rawOwner.split('/');
         APP.repo.owner = o || '';
         if (!rawName && n) APP.repo.name = n;
-      } else {
-        APP.repo.owner = rawOwner;
-      }
+      } else APP.repo.owner = rawOwner;
       if (rawName.includes('/')) {
         const parts = rawName.split('/');
         if (!APP.repo.owner) APP.repo.owner = parts[0] || '';
         APP.repo.name = parts[1] || parts[0] || '';
-      } else if (rawName) {
-        APP.repo.name = rawName;
-      }
+      } else if (rawName) APP.repo.name = rawName;
 
       if (isGhPages && APP.repo.owner && APP.repo.name) {
         try {
@@ -513,8 +553,7 @@
     })();
 
     APP.formatBlendLabel = function formatBlendLabel(w) {
-      const inst = Math.round(w);
-      const ai = 100 - inst;
+      const inst = Math.round(w), ai = 100 - inst;
       if (inst === 0) return '100% AI';
       if (inst === 100) return '100% Inst';
       return `${ai}% AI · ${inst}% Inst`;
@@ -543,9 +582,7 @@
       APP.lang = lang === 'ar-DZ' ? 'ar-DZ' : 'en-US';
       localStorage.setItem('APP_LANG', APP.lang);
       syncCoreHUD();
-      if (APP.micActive) {
-        APP.toggleMic(false).then(() => APP.toggleMic(true));
-      }
+      if (APP.micActive) APP.toggleMic(false).then(() => APP.toggleMic(true));
       return APP.lang;
     };
 
@@ -607,30 +644,14 @@
       }
     }
 
-    document.getElementById('btn-open-ai').onclick = () => {
-      if (APP.ai?.openPanel) APP.ai.openPanel();
-      else APP.ui.openModal('modal-ai');
-    };
+    document.getElementById('btn-open-ai').onclick = () => { if (APP.ai?.openPanel) APP.ai.openPanel(); else APP.ui.openModal('modal-ai'); };
     document.getElementById('btn-open-assets').onclick = () => {
-      if (APP.xrMode !== 'none' && APP.xrUI) {
-        APP.xrUI.toggleAssets();
-      } else {
-        APP.renderAssetTray();
-        APP.ui.openModal('modal-assets');
-      }
+      if (APP.xrMode !== 'none' && APP.xrUI) APP.xrUI.toggleAssets();
+      else { APP.renderAssetTray(); APP.ui.openModal('modal-assets'); }
     };
-    document.getElementById('btn-assets-open-3d').onclick = () => {
-      APP.ui.closeModals();
-      APP.xrUI?.openAssets(true);
-    };
-    document.getElementById('btn-open-xr-kbd').onclick = () => {
-      APP.ui.closeModals();
-      APP.xrUI?.toggleKeyboard('command');
-    };
-    document.getElementById('btn-open-editor').onclick = () => {
-      if (APP.toolbar?.openGitHubEditor) APP.toolbar.openGitHubEditor();
-      else APP.ui.openModal('modal-editor');
-    };
+    document.getElementById('btn-assets-open-3d').onclick = () => { APP.ui.closeModals(); APP.xrUI?.openAssets(true); };
+    document.getElementById('btn-open-xr-kbd').onclick = () => { APP.ui.closeModals(); APP.xrUI?.toggleKeyboard('command'); };
+    document.getElementById('btn-open-editor').onclick = () => { if (APP.toolbar?.openGitHubEditor) APP.toolbar.openGitHubEditor(); else APP.ui.openModal('modal-editor'); };
     document.getElementById('btn-close-ai').onclick = () => APP.ui.closeModals();
     document.getElementById('btn-close-assets').onclick = () => APP.ui.closeModals();
     document.getElementById('btn-close-editor').onclick = () => APP.ui.closeModals();
@@ -653,9 +674,7 @@
       APP.executeCommand(val, 'text');
     }
     document.getElementById('core-send-btn').addEventListener('click', submitCoreInput);
-    document.getElementById('core-cmd-input').addEventListener('keydown', (e) => {
-      if (e.key === 'Enter') { e.preventDefault(); submitCoreInput(); }
-    });
+    document.getElementById('core-cmd-input').addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); submitCoreInput(); } });
     syncCoreHUD();
 
     // =========================================================================
@@ -663,9 +682,7 @@
     // =========================================================================
     APP.disposeObject3D = function disposeObject3D(root) {
       if (!root) return;
-      if (typeof root.userData?.onDispose === 'function') {
-        try { root.userData.onDispose(); } catch (_) {}
-      }
+      if (typeof root.userData?.onDispose === 'function') { try { root.userData.onDispose(); } catch (_) {} }
       root.traverse((obj) => {
         if (obj.geometry) obj.geometry.dispose();
         if (obj.material) {
@@ -675,9 +692,7 @@
             for (const key of Object.keys(m)) {
               const val = m[key];
               if (val && val.isTexture) {
-                if (val.image && val.image instanceof HTMLVideoElement) {
-                  try { val.image.pause(); } catch (_) {}
-                }
+                if (val.image && val.image instanceof HTMLVideoElement) { try { val.image.pause(); } catch (_) {} }
                 val.dispose();
               }
             }
@@ -740,9 +755,7 @@
       }
 
       const m = computeLocalGeometryMetrics(ent.group);
-      const sx = Math.max(0.03, m.size.x);
-      const sy = Math.max(0.03, m.size.y);
-      const sz = Math.max(0.03, m.size.z);
+      const sx = Math.max(0.03, m.size.x), sy = Math.max(0.03, m.size.y), sz = Math.max(0.03, m.size.z);
 
       ent.meta.localCenter = m.localCenter.clone();
       ent.meta.localMinYOffset = m.minY;
@@ -819,17 +832,11 @@
         const isSphere = (m.hasSphereGeo || /\b(ball|sphere|orb)\b/.test(nameLow)) && (minD / maxD > 0.76);
         const isCylinder = !isSphere && (m.hasCylinderGeo || /\b(cup|mug|bottle|can|barrel|cylinder|jar)\b/.test(nameLow)) && (Math.abs(sx - sz) / Math.max(sx, sz) < 0.22);
 
-        if (isSphere) {
-          body.addShape(new CANNON.Sphere(Math.max(0.025, maxD * 0.5)));
-        } else if (isCylinder) {
-          const r = Math.max(0.02, Math.max(sx, sz) * 0.5);
-          body.addShape(new CANNON.Cylinder(r, r, sy, 12));
-        } else {
-          body.addShape(new CANNON.Box(new CANNON.Vec3(sx * 0.5, sy * 0.5, sz * 0.5)));
-        }
+        if (isSphere) body.addShape(new CANNON.Sphere(Math.max(0.025, maxD * 0.5)));
+        else if (isCylinder) { const r = Math.max(0.02, Math.max(sx, sz) * 0.5); body.addShape(new CANNON.Cylinder(r, r, sy, 12)); }
+        else body.addShape(new CANNON.Box(new CANNON.Vec3(sx * 0.5, sy * 0.5, sz * 0.5)));
       }
 
-      // Sync initial world center of mass from Three.js group
       _rbOffTmp.copy(m.localCenter).applyQuaternion(ent.group.quaternion);
       body.position.set(
         ent.group.position.x + _rbOffTmp.x,
@@ -854,11 +861,7 @@
       if (!body) return;
       const lc = ent.meta?.localCenter || _rbSizeTmp.set(0, 0, 0);
       _rbOffTmp.copy(lc).applyQuaternion(ent.group.quaternion);
-      body.position.set(
-        ent.group.position.x + _rbOffTmp.x,
-        ent.group.position.y + _rbOffTmp.y,
-        ent.group.position.z + _rbOffTmp.z
-      );
+      body.position.set(ent.group.position.x + _rbOffTmp.x, ent.group.position.y + _rbOffTmp.y, ent.group.position.z + _rbOffTmp.z);
       body.quaternion.set(ent.group.quaternion.x, ent.group.quaternion.y, ent.group.quaternion.z, ent.group.quaternion.w);
       if (wake && body.type === CANNON.Body.DYNAMIC) body.wakeUp();
       ent.physics._lastSyncedPos.copy(ent.group.position);
@@ -871,11 +874,7 @@
       ent.group.quaternion.set(body.quaternion.x, body.quaternion.y, body.quaternion.z, body.quaternion.w);
       const lc = ent.meta?.localCenter || _rbSizeTmp.set(0, 0, 0);
       _rbOffTmp.copy(lc).applyQuaternion(ent.group.quaternion);
-      ent.group.position.set(
-        body.position.x - _rbOffTmp.x,
-        body.position.y - _rbOffTmp.y,
-        body.position.z - _rbOffTmp.z
-      );
+      ent.group.position.set(body.position.x - _rbOffTmp.x, body.position.y - _rbOffTmp.y, body.position.z - _rbOffTmp.z);
       ent.group.updateMatrixWorld(true);
       ent.physics.vel.set(body.velocity.x, body.velocity.y, body.velocity.z);
       ent.physics.angVel.set(body.angularVelocity.x, body.angularVelocity.y, body.angularVelocity.z);
@@ -898,39 +897,19 @@
       const resolvedGrav = (opts.physics?.gravity !== undefined) ? !!opts.physics.gravity : (opts.hasGravity !== undefined ? !!opts.hasGravity : defaultGrav);
 
       const record = {
-        id,
-        name: opts.name || id,
-        category,
-        group,
-        mesh: group,
-        grabbable: opts.grabbable !== false,
-        holdable: !!opts.holdable,
-        isPen: !!opts.isPen,
-        isStroke: !!opts.isStroke,
-        nibMesh: opts.nibMesh || null,
+        id, name: opts.name || id, category, group, mesh: group,
+        grabbable: opts.grabbable !== false, holdable: !!opts.holdable,
+        isPen: !!opts.isPen, isStroke: !!opts.isStroke, nibMesh: opts.nibMesh || null,
         holdOffsetPos: opts.holdOffsetPos ? opts.holdOffsetPos.clone() : new THREE.Vector3(0, 0, 0),
         holdOffsetQuat: opts.holdOffsetQuat ? opts.holdOffsetQuat.clone() : new THREE.Quaternion(),
-        isHeld: false,
-        heldBy: null,
-        heldByBot: false,
-        grabbedByHand: false,
-        attachedHandKey: null,
+        isHeld: false, heldBy: null, heldByBot: false, grabbedByHand: false, attachedHandKey: null,
         physics: Object.assign({
-          enabled: !isNonRigid,
-          gravity: resolvedGrav,
+          enabled: !isNonRigid, gravity: resolvedGrav,
           vel: opts.velocity ? opts.velocity.clone() : new THREE.Vector3(),
-          angVel: new THREE.Vector3(),
-          bounce: opts.restitution ?? 0.22,
-          friction: 0.65,
-          mass: opts.mass ?? undefined,
-          radius: 0.12,
-          grounded: false,
-          sleeping: false,
-          body: null
+          angVel: new THREE.Vector3(), bounce: opts.restitution ?? 0.22, friction: 0.65,
+          mass: opts.mass ?? undefined, radius: 0.12, grounded: false, sleeping: false, body: null
         }, opts.physics || {}),
-        onUpdate: opts.onUpdate || null,
-        onGrab: opts.onGrab || null,
-        onRelease: opts.onRelease || null,
+        onUpdate: opts.onUpdate || null, onGrab: opts.onGrab || null, onRelease: opts.onRelease || null,
         meta: Object.assign({ isStatic }, opts.meta || {})
       };
 
@@ -939,11 +918,7 @@
       group.updateMatrixWorld(true);
       group.userData.entity = record;
       group.traverse((c) => {
-        if (c.isMesh) {
-          c.castShadow = true;
-          c.receiveShadow = true;
-          c.userData.entity = record;
-        }
+        if (c.isMesh) { c.castShadow = true; c.receiveShadow = true; c.userData.entity = record; }
       });
 
       if (!group.parent) scene.add(group);
@@ -988,27 +963,15 @@
       const idx = APP.entities.indexOf(ent);
       if (idx !== -1) APP.entities.splice(idx, 1);
 
-      if (ent.physics?.body) {
-        try { physicsWorld.removeBody(ent.physics.body); } catch (_) {}
-        ent.physics.body = null;
-      }
-
+      if (ent.physics?.body) { try { physicsWorld.removeBody(ent.physics.body); } catch (_) {} ent.physics.body = null; }
       if (ent.heldBy && typeof ent.heldBy === 'object' && ent.heldBy.heldEntity === ent) ent.heldBy.heldEntity = null;
       if (APP.bot && APP.bot.heldEntity === ent) APP.bot.heldEntity = null;
       APP.ik?.releaseHeldEntity?.(ent);
 
-      const cleanup = () => {
-        if (ent.group.parent) ent.group.parent.remove(ent.group);
-        APP.disposeObject3D(ent.group);
-      };
-
-      if (withDissolve && APP.visual && typeof APP.visual.dissolveAndRemove === 'function') {
-        APP.visual.dissolveAndRemove(ent.group, cleanup);
-      } else if (withDissolve && typeof APP.dissolveObject === 'function') {
-        APP.dissolveObject(ent.group, { removeOnDone: true });
-      } else {
-        cleanup();
-      }
+      const cleanup = () => { if (ent.group.parent) ent.group.parent.remove(ent.group); APP.disposeObject3D(ent.group); };
+      if (withDissolve && APP.visual && typeof APP.visual.dissolveAndRemove === 'function') APP.visual.dissolveAndRemove(ent.group, cleanup);
+      else if (withDissolve && typeof APP.dissolveObject === 'function') APP.dissolveObject(ent.group, { removeOnDone: true });
+      else cleanup();
       APP.emit('entity:removed', ent);
       return true;
     };
@@ -1026,45 +989,31 @@
     APP.craft = {
       mat(color = 0x38bdf8, opts = {}) {
         return new THREE.MeshStandardMaterial({
-          color,
-          roughness: opts.roughness ?? 0.38,
-          metalness: opts.metalness ?? 0.25,
-          emissive: opts.emissive ?? 0x000000,
-          emissiveIntensity: opts.emissiveIntensity ?? 1.0,
-          transparent: !!opts.transparent,
-          opacity: opts.opacity ?? 1.0,
+          color, roughness: opts.roughness ?? 0.38, metalness: opts.metalness ?? 0.25,
+          emissive: opts.emissive ?? 0x000000, emissiveIntensity: opts.emissiveIntensity ?? 1.0,
+          transparent: !!opts.transparent, opacity: opts.opacity ?? 1.0,
           side: opts.doubleSided ? THREE.DoubleSide : THREE.FrontSide
         });
       },
       organicSphere(radius = 0.2, detail = 24, noiseAmp = 0.12, seed = 1) {
         const geo = new THREE.SphereGeometry(radius, detail, detail);
-        const pos = geo.attributes.position;
-        const v = new THREE.Vector3();
+        const pos = geo.attributes.position, v = new THREE.Vector3();
         const fn = typeof noiseAmp === 'function' ? noiseAmp : null;
         for (let i = 0; i < pos.count; i++) {
           v.fromBufferAttribute(pos, i);
-          if (fn) {
-            const mult = fn(v.x, v.y, v.z);
-            if (typeof mult === 'number' && isFinite(mult)) v.multiplyScalar(mult);
-          } else {
-            const n = Math.sin(v.x * 9.1 + seed) * Math.cos(v.y * 7.3 - seed) * Math.sin(v.z * 8.4 + seed);
-            v.multiplyScalar(1 + n * noiseAmp);
-          }
+          if (fn) { const mult = fn(v.x, v.y, v.z); if (typeof mult === 'number' && isFinite(mult)) v.multiplyScalar(mult); }
+          else { const n = Math.sin(v.x * 9.1 + seed) * Math.cos(v.y * 7.3 - seed) * Math.sin(v.z * 8.4 + seed); v.multiplyScalar(1 + n * noiseAmp); }
           pos.setXYZ(i, v.x, v.y, v.z);
         }
         geo.computeVertexNormals();
         return geo;
       },
-      lathe(points2D, segments = 24) {
-        return new THREE.LatheGeometry(points2D.map(p => Array.isArray(p) ? new THREE.Vector2(p[0], p[1]) : p), segments);
-      },
+      lathe(points2D, segments = 24) { return new THREE.LatheGeometry(points2D.map(p => Array.isArray(p) ? new THREE.Vector2(p[0], p[1]) : p), segments); },
       tube(points3D, radius = 0.02, tubularSegments = 24, radialSegments = 10, closed = false) {
         const curve = new THREE.CatmullRomCurve3(points3D.map(p => p.isVector3 ? p : new THREE.Vector3(p[0], p[1], p[2])));
         return new THREE.TubeGeometry(curve, tubularSegments, radius, radialSegments, closed);
       },
-      bevelBox(w = 0.2, h = 0.2, d = 0.2, r = 0.02, segs = 3) {
-        return new RoundedBoxGeometry(w, h, d, segs, r);
-      }
+      bevelBox(w = 0.2, h = 0.2, d = 0.2, r = 0.02, segs = 3) { return new RoundedBoxGeometry(w, h, d, segs, r); }
     };
 
     APP.getSpawnPosition = function getSpawnPosition(dist = 1.15, groundY = true) {
@@ -1081,11 +1030,7 @@
       const group = new THREE.Group();
       const V3 = (x = 0, y = 0, z = 0) => new THREE.Vector3(x, y, z);
       try {
-        const cleanCode = String(codeString || '').trim()
-          .replace(/^```(?:javascript|js)?/i, '')
-          .replace(/```$/i, '')
-          .trim();
-
+        const cleanCode = String(codeString || '').trim().replace(/^```(?:javascript|js)?/i, '').replace(/```$/i, '').trim();
         const fn = new Function('APP', 'group', 'THREE', 'V3', cleanCode);
         const ret = fn(APP, group, THREE, V3);
         if (ret && ret.isObject3D && ret !== group) group.add(ret);
@@ -1098,10 +1043,7 @@
           }
         });
 
-        if (meshCount === 0) {
-          APP.disposeObject3D(group);
-          return { ok: false, error: 'Code executed but added 0 meshes with geometry to group.' };
-        }
+        if (meshCount === 0) { APP.disposeObject3D(group); return { ok: false, error: 'Code executed but added 0 meshes with geometry to group.' }; }
 
         const udPhys = (group.userData.physics && typeof group.userData.physics === 'object') ? group.userData.physics : {};
         const skipGround = !!(opts.skipGround || group.userData.skipGround || udPhys.skipGround);
@@ -1110,8 +1052,7 @@
         group.updateMatrixWorld(true);
         const box = new THREE.Box3().setFromObject(group);
         if (!box.isEmpty()) {
-          const size = new THREE.Vector3();
-          box.getSize(size);
+          const size = new THREE.Vector3(); box.getSize(size);
           const maxDim = Math.max(size.x, size.y, size.z);
           if (!preserveScale && maxDim > 2.8) group.scale.multiplyScalar(1.1 / maxDim);
           else if (!preserveScale && maxDim < 0.02 && maxDim > 0) group.scale.multiplyScalar(0.25 / maxDim);
@@ -1125,10 +1066,7 @@
         }
 
         const userOnUpdate = typeof group.userData.onUpdate === 'function' ? group.userData.onUpdate : null;
-        const wrappedUpdate = userOnUpdate
-          ? (dt, ent) => userOnUpdate(dt, performance.now() * 0.001, ent)
-          : null;
-
+        const wrappedUpdate = userOnUpdate ? (dt, ent) => userOnUpdate(dt, performance.now() * 0.001, ent) : null;
         const isFloating = !!(opts.floating || group.userData.floating);
         const isStaticFlag = (udPhys.isStatic !== undefined) ? !!udPhys.isStatic : (!!group.userData.isStatic || !!opts.isStatic);
         const isCustomSim = !!(group.userData.skipGround && userOnUpdate);
@@ -1149,10 +1087,8 @@
           holdable: (group.userData.holdable !== undefined) ? !!group.userData.holdable : !!opts.holdable,
           isPen: !!opts.isPen,
           physics: {
-            gravity: isStaticFlag ? false : hasDynamicGrav,
-            enabled: physEnabled,
-            bounce: udPhys.bounce ?? opts.bounce ?? 0.22,
-            friction: udPhys.friction ?? opts.friction ?? 0.65,
+            gravity: isStaticFlag ? false : hasDynamicGrav, enabled: physEnabled,
+            bounce: udPhys.bounce ?? opts.bounce ?? 0.22, friction: udPhys.friction ?? opts.friction ?? 0.65,
             mass: udPhys.mass ?? opts.mass
           },
           meta: { isStatic: isStaticFlag },
@@ -1179,61 +1115,32 @@
     // =========================================================================
     const TRAIN_MEM_LS_KEY = 'wxrmr_training_memory_dev_v1';
     const TM_STOP = new Set(['the','a','an','and','or','to','of','in','on','at','is','are','be','when','if','with','for','that','this','it','my','your','user','robot','always','never']);
-
     function tmTokenize(str) {
-      return String(str || '').toLowerCase()
-        .replace(/[^a-z0-9\u0600-\u06FF]+/g, ' ').trim()
-        .split(/\s+/).filter((t) => t && t.length >= 2 && !TM_STOP.has(t));
+      return String(str || '').toLowerCase().replace(/[^a-z0-9\u0600-\u06FF]+/g, ' ').trim().split(/\s+/).filter((t) => t && t.length >= 2 && !TM_STOP.has(t));
     }
 
     const trainingMemory = APP.trainingMemory = {
-      loaded: false,
-      raw: '',
-      entries: [],
-
+      loaded: false, raw: '', entries: [],
       parse(rawTxt, source = 'repo') {
-        const txt = String(rawTxt || '').replace(/\r\n/g, '\n');
-        this.raw = txt;
-        const lines = txt.split('\n');
-        const entries = [];
-        let curSection = 'General';
+        const txt = String(rawTxt || '').replace(/\r\n/g, '\n'); this.raw = txt;
+        const lines = txt.split('\n'), entries = []; let curSection = 'General';
         for (let i = 0; i < lines.length; i++) {
           const line = lines[i].trim();
           if (!line || line.startsWith('<!--') || line.startsWith('---') || line.startsWith('===')) continue;
           if (/^#{1,4}\s+/.test(line)) { curSection = line.replace(/^#{1,4}\s+/, '').trim() || 'General'; continue; }
           const cleaned = line.replace(/^[-*•]\s+/, '').replace(/^\d+[.)]\s+/, '').trim();
           if (cleaned.length < 6) continue;
-          entries.push({
-            id: `tm_${entries.length}`,
-            section: curSection,
-            text: cleaned,
-            tokens: tmTokenize(`${curSection} ${cleaned}`),
-            confidence: source === 'repo' ? 0.92 : 0.80,
-            source,
-            updatedMs: Date.now()
-          });
+          entries.push({ id: `tm_${entries.length}`, section: curSection, text: cleaned, tokens: tmTokenize(`${curSection} ${cleaned}`), confidence: source === 'repo' ? 0.92 : 0.80, source, updatedMs: Date.now() });
         }
-        this.entries = entries;
-        this.loaded = true;
-        return entries;
+        this.entries = entries; this.loaded = true; return entries;
       },
-
       serialize() {
         const groups = new Map();
-        for (const e of this.entries) {
-          const sec = e.section || 'General';
-          if (!groups.has(sec)) groups.set(sec, []);
-          groups.get(sec).push(e.text);
-        }
+        for (const e of this.entries) { const sec = e.section || 'General'; if (!groups.has(sec)) groups.set(sec, []); groups.get(sec).push(e.text); }
         const out = ['# Training Memory (Natural Language Behavioral & Embodied Knowledge)', ''];
-        for (const [sec, items] of groups.entries()) {
-          out.push(`## ${sec}`);
-          for (const item of items) out.push(`- ${item}`);
-          out.push('');
-        }
+        for (const [sec, items] of groups.entries()) { out.push(`## ${sec}`); for (const item of items) out.push(`- ${item}`); out.push(''); }
         return out.join('\n').trim() + '\n';
       },
-
       async reload() {
         const repoRaw = await fetchTextWithCache('training_memory.txt');
         const devSaved = localStorage.getItem(TRAIN_MEM_LS_KEY) || '';
@@ -1246,39 +1153,26 @@
               if (/^#{1,4}\s+/.test(l)) { sec = l.replace(/^#{1,4}\s+/, '').trim(); continue; }
               const c = l.replace(/^[-*•]\s+/, '').trim();
               if (c.length >= 6 && !this.entries.some((e) => e.text.toLowerCase() === c.toLowerCase())) {
-                this.entries.push({
-                  id: `tm_dev_${this.entries.length}`, section: sec, text: c,
-                  tokens: tmTokenize(`${sec} ${c}`), confidence: 0.82, source: 'developed', updatedMs: Date.now()
-                });
+                this.entries.push({ id: `tm_dev_${this.entries.length}`, section: sec, text: c, tokens: tmTokenize(`${sec} ${c}`), confidence: 0.82, source: 'developed', updatedMs: Date.now() });
               }
             }
           }
           APP.modules['training_memory.txt'] = this.serialize();
-        } else if (devSaved) {
-          this.parse(devSaved, 'developed');
-          APP.modules['training_memory.txt'] = devSaved;
-        }
+        } else if (devSaved) { this.parse(devSaved, 'developed'); APP.modules['training_memory.txt'] = devSaved; }
         if (APP.ai?.memory?.learn) {
-          for (const e of this.entries) {
-            APP.ai.memory.learn({ type: 'training_memory', taskType: e.section.toLowerCase(), rule: e.text, source: 'training_memory.txt' });
-          }
+          for (const e of this.entries) APP.ai.memory.learn({ type: 'training_memory', taskType: e.section.toLowerCase(), rule: e.text, source: 'training_memory.txt' });
         }
         return this.entries;
       },
-
       query(queryText = '', limit = 10, sectionHint = '') {
         if (!this.entries.length) return [];
-        const qToks = tmTokenize(queryText);
-        const secLow = String(sectionHint || '').toLowerCase();
+        const qToks = tmTokenize(queryText), secLow = String(sectionHint || '').toLowerCase();
         const scored = this.entries.map((e) => {
           let sc = e.confidence * 2.0 + (e.source === 'repo' ? 0.9 : 0.4);
           if (secLow && e.section.toLowerCase().includes(secLow)) sc += 3.0;
           if (qToks.length && e.tokens.length) {
             let ov = 0;
-            for (const qt of qToks) {
-              if (e.tokens.includes(qt)) ov += 2.2;
-              else if (e.tokens.some((et) => et.includes(qt) || qt.includes(et))) ov += 1.1;
-            }
+            for (const qt of qToks) { if (e.tokens.includes(qt)) ov += 2.2; else if (e.tokens.some((et) => et.includes(qt) || qt.includes(et))) ov += 1.1; }
             sc += ov;
           }
           return { entry: e, score: sc };
@@ -1286,33 +1180,21 @@
         scored.sort((a, b) => b.score - a.score);
         return scored.slice(0, limit).map((s) => s.entry);
       },
-
       getPromptBlock(queryText = '', limit = 10) {
         const list = this.query(queryText, limit);
         if (!list.length) return '';
         return 'TRAINING MEMORY (training_memory.txt):\n' + list.map((m) => `- [${m.section}] ${m.text}`).join('\n');
       },
-
       learn(ruleText, section = 'Learned Experience') {
         const clean = String(ruleText || '').replace(/\s+/g, ' ').trim();
         if (clean.length < 6) return { ok: false, error: 'Rule too short.' };
-        const low = clean.toLowerCase();
-        const existing = this.entries.find((e) => e.text.toLowerCase() === low);
-        if (existing) {
-          existing.confidence = Math.min(0.99, existing.confidence + 0.06);
-          existing.updatedMs = Date.now();
-        } else {
-          this.entries.push({
-            id: `tm_${Date.now()}`, section, text: clean,
-            tokens: tmTokenize(`${section} ${clean}`), confidence: 0.84, source: 'developed', updatedMs: Date.now()
-          });
-        }
-        const nextTxt = this.serialize();
-        APP.modules['training_memory.txt'] = nextTxt;
+        const low = clean.toLowerCase(), existing = this.entries.find((e) => e.text.toLowerCase() === low);
+        if (existing) { existing.confidence = Math.min(0.99, existing.confidence + 0.06); existing.updatedMs = Date.now(); }
+        else this.entries.push({ id: `tm_${Date.now()}`, section, text: clean, tokens: tmTokenize(`${section} ${clean}`), confidence: 0.84, source: 'developed', updatedMs: Date.now() });
+        const nextTxt = this.serialize(); APP.modules['training_memory.txt'] = nextTxt;
         try { localStorage.setItem(TRAIN_MEM_LS_KEY, nextTxt); } catch (_) {}
         return { ok: true, count: this.entries.length };
       },
-
       forget(queryText) {
         const q = String(queryText || '').toLowerCase().trim();
         if (!q) return { ok: false, removed: 0 };
@@ -1320,8 +1202,7 @@
         this.entries = this.entries.filter((e) => !e.text.toLowerCase().includes(q) && !e.section.toLowerCase().includes(q));
         const removed = before - this.entries.length;
         if (removed > 0) {
-          const nextTxt = this.serialize();
-          APP.modules['training_memory.txt'] = nextTxt;
+          const nextTxt = this.serialize(); APP.modules['training_memory.txt'] = nextTxt;
           try { localStorage.setItem(TRAIN_MEM_LS_KEY, nextTxt); } catch (_) {}
         }
         return { ok: true, removed };
@@ -1333,12 +1214,9 @@
       const origChat = APP.ai.chat.bind(APP.ai);
       APP.ai._tmWrapped = true;
       APP.ai.chat = async function (opts = {}) {
-        const nextOpts = Object.assign({}, opts);
-        const sys = String(nextOpts.systemPrompt || '');
+        const nextOpts = Object.assign({}, opts), sys = String(nextOpts.systemPrompt || '');
         if (!sys.includes('TRAINING MEMORY (training_memory.txt)')) {
-          const lastMsg = Array.isArray(nextOpts.messages) && nextOpts.messages.length
-            ? String(nextOpts.messages[nextOpts.messages.length - 1]?.content || '')
-            : String(nextOpts.prompt || '');
+          const lastMsg = Array.isArray(nextOpts.messages) && nextOpts.messages.length ? String(nextOpts.messages[nextOpts.messages.length - 1]?.content || '') : String(nextOpts.prompt || '');
           const tmBlock = APP.trainingMemory?.getPromptBlock?.(lastMsg, 10);
           nextOpts.systemPrompt = [sys, tmBlock].filter(Boolean).join('\n\n');
         }
@@ -1349,38 +1227,25 @@
     // =========================================================================
     // 7. UNIFIED HAND TRACKING, 3D POINTERS & DESKTOP INPUT
     // =========================================================================
-    function isObjVisible(obj) {
-      let cur = obj;
-      while (cur) { if (cur.visible === false) return false; cur = cur.parent; }
-      return true;
-    }
+    function isObjVisible(obj) { let cur = obj; while (cur) { if (cur.visible === false) return false; cur = cur.parent; } return true; }
 
     function createHandSlot(id, isController = false, isHand = false) {
       const beamGeo = new THREE.CylinderGeometry(0.0014, 0.0034, 1, 8, 1, true);
-      beamGeo.translate(0, 0.5, 0);
-      beamGeo.rotateX(-Math.PI / 2);
-      const rayLine = new THREE.Mesh(beamGeo, new THREE.MeshBasicMaterial({
-        color: 0x00f0b4, transparent: true, opacity: 0.85, blending: THREE.AdditiveBlending, depthWrite: false
-      }));
+      beamGeo.translate(0, 0.5, 0); beamGeo.rotateX(-Math.PI / 2);
+      const rayLine = new THREE.Mesh(beamGeo, new THREE.MeshBasicMaterial({ color: 0x00f0b4, transparent: true, opacity: 0.85, blending: THREE.AdditiveBlending, depthWrite: false }));
       rayLine.visible = false; rayLine.frustumCulled = false; rayLine.renderOrder = 998; rayLine.userData.skipRealism = true;
       scene.add(rayLine);
 
-      const hitDot = new THREE.Mesh(
-        new THREE.SphereGeometry(0.010, 12, 12),
-        new THREE.MeshBasicMaterial({ color: 0x7ef7d4, transparent: true, opacity: 0.96, depthTest: false })
-      );
+      const hitDot = new THREE.Mesh(new THREE.SphereGeometry(0.010, 12, 12), new THREE.MeshBasicMaterial({ color: 0x7ef7d4, transparent: true, opacity: 0.96, depthTest: false }));
       hitDot.visible = false; hitDot.frustumCulled = false; hitDot.renderOrder = 999; hitDot.userData.skipRealism = true;
       scene.add(hitDot);
 
       return {
         id, active: false, isController, isHand,
         pos: new THREE.Vector3(), prevPos: new THREE.Vector3(), vel: new THREE.Vector3(), hasPrevPos: false,
-        quat: new THREE.Quaternion(), dir: new THREE.Vector3(0, 0, -1),
-        rayQuat: new THREE.Quaternion(), wristPos: new THREE.Vector3(),
+        quat: new THREE.Quaternion(), dir: new THREE.Vector3(0, 0, -1), rayQuat: new THREE.Quaternion(), wristPos: new THREE.Vector3(),
         fingerTips: { thumb: new THREE.Vector3(), index: new THREE.Vector3(), middle: new THREE.Vector3(), ring: new THREE.Vector3(), pinky: new THREE.Vector3() },
-        pinching: false, justPinched: false,
-        gripping: false, justGripped: false,
-        trigger: false, justTriggered: false,
+        pinching: false, justPinched: false, gripping: false, justGripped: false, trigger: false, justTriggered: false,
         heldEntity: null, heldOffsetPos: new THREE.Vector3(), heldOffsetQuat: new THREE.Quaternion(),
         rayOrigin: new THREE.Vector3(), rayDir: new THREE.Vector3(0, 0, -1),
         rayLine, hitDot, xrController: null, xrHand: null, gamepad: null,
@@ -1398,12 +1263,10 @@
 
     const controllerModelFactory = new XRControllerModelFactory();
     const handModelFactory = new XRHandModelFactory();
-    const isSelectDown = [false, false];
-    const isSqueezeDown = [false, false];
+    const isSelectDown = [false, false], isSqueezeDown = [false, false];
 
     const xrControllers = [0, 1].map((idx) => {
-      const ctrl = renderer.xr.getController(idx);
-      const grip = renderer.xr.getControllerGrip(idx);
+      const ctrl = renderer.xr.getController(idx), grip = renderer.xr.getControllerGrip(idx);
       grip.add(controllerModelFactory.createControllerModel(grip));
       scene.add(ctrl); scene.add(grip);
 
@@ -1437,8 +1300,7 @@
       return { idx, ctrl, grip, hand, getHandedness: () => handedness };
     });
 
-    const raycaster = new THREE.Raycaster();
-    const pointerNDC = new THREE.Vector2();
+    const raycaster = new THREE.Raycaster(), pointerNDC = new THREE.Vector2();
     let pointerDown = false, pointerMode = 'none', lastPointerX = 0, lastPointerY = 0;
     let camYaw = 0, camPitch = -0.05, grabDistance = 1.1;
 
@@ -1448,11 +1310,9 @@
       raycaster.setFromCamera(pointerNDC, camera);
       const d = APP.hands.dhand;
       d.active = APP.xrMode === 'none';
-      d.rayOrigin.copy(raycaster.ray.origin);
-      d.rayDir.copy(raycaster.ray.direction);
+      d.rayOrigin.copy(raycaster.ray.origin); d.rayDir.copy(raycaster.ray.direction);
       d.pos.copy(raycaster.ray.origin).addScaledVector(raycaster.ray.direction, grabDistance);
-      d.dir.copy(raycaster.ray.direction);
-      d.quat.copy(camera.quaternion);
+      d.dir.copy(raycaster.ray.direction); d.quat.copy(camera.quaternion);
     }
 
     function tryPoke3D(origin, dir, slot = null) {
@@ -1463,32 +1323,22 @@
       const hits = raycaster.intersectObjects(targets, true);
       if (hits.length > 0 && hits[0].distance < 5.0) {
         let cur = hits[0].object;
-        while (cur) {
-          if (typeof cur.userData?.onPoke === 'function') {
-            cur.userData.onPoke(hits[0], slot);
-            return true;
-          }
-          cur = cur.parent;
-        }
+        while (cur) { if (typeof cur.userData?.onPoke === 'function') { cur.userData.onPoke(hits[0], slot); return true; } cur = cur.parent; }
       }
       return false;
     }
 
     function grabWithSlot(slot, entity) {
       if (!entity || !entity.grabbable || entity._drawingInProgress || entity._drawingLocked) return;
-      if (entity.heldByBot || (typeof entity.heldBy === 'string' && entity.heldBy.startsWith('robot'))) {
-        APP.ik?.releaseHeldEntity?.(entity);
-      } else if (entity.heldBy && typeof entity.heldBy === 'object' && entity.heldBy !== slot) {
-        releaseFromSlot(entity.heldBy);
-      }
+      if (entity.heldByBot || (typeof entity.heldBy === 'string' && entity.heldBy.startsWith('robot'))) APP.ik?.releaseHeldEntity?.(entity);
+      else if (entity.heldBy && typeof entity.heldBy === 'object' && entity.heldBy !== slot) releaseFromSlot(entity.heldBy);
       slot.heldEntity = entity;
       entity.isHeld = true; entity.grabbedByHand = true; entity.heldByBot = false;
       entity.heldBy = slot; entity.attachedHandKey = slot.id;
       if (entity.physics) { entity.physics.sleeping = false; entity.physics.grounded = false; }
 
       if (entity.holdable) {
-        slot.heldOffsetPos.copy(entity.holdOffsetPos);
-        slot.heldOffsetQuat.copy(entity.holdOffsetQuat);
+        slot.heldOffsetPos.copy(entity.holdOffsetPos); slot.heldOffsetQuat.copy(entity.holdOffsetQuat);
       } else {
         const invQ = slot.quat.clone().invert();
         slot.heldOffsetPos.copy(entity.group.position).sub(slot.pos).applyQuaternion(invQ);
@@ -1520,8 +1370,7 @@
       if (opts.localPosition) entity.holdOffsetPos.copy(opts.localPosition);
       if (opts.localEuler) entity.holdOffsetQuat.setFromEuler(opts.localEuler);
       else if (opts.localQuat) entity.holdOffsetQuat.copy(opts.localQuat);
-      const slot = (APP.hands.right.active ? APP.hands.right : null) ||
-        (APP.hands.left.active ? APP.hands.left : null) || APP.hands.dhand;
+      const slot = (APP.hands.right.active ? APP.hands.right : null) || (APP.hands.left.active ? APP.hands.left : null) || APP.hands.dhand;
       slot.active = true;
       if (slot.id === 'dhand') { grabDistance = 0.58; if (entity.isPen) APP.desktopDrawActive = true; }
       grabWithSlot(slot, entity);
@@ -1533,24 +1382,18 @@
       let best = null, bestDist = 0.28;
       for (const ent of APP.entities) {
         if (!ent.grabbable || ent._drawingInProgress || ent._drawingLocked || ent._noHandCollision) continue;
-        const p = new THREE.Vector3();
-        ent.group.getWorldPosition(p);
+        const p = new THREE.Vector3(); ent.group.getWorldPosition(p);
         const d = p.distanceTo(slot.pos);
         if (d < bestDist) { bestDist = d; best = ent; }
       }
       if (!best && APP.entities.length > 0) {
         raycaster.set(slot.rayOrigin, slot.rayDir);
-        const meshes = APP.entities
-          .filter(e => e.grabbable && !e._drawingInProgress && !e._drawingLocked && !e._noHandCollision && isObjVisible(e.group))
-          .map(e => e.group);
+        const meshes = APP.entities.filter(e => e.grabbable && !e._drawingInProgress && !e._drawingLocked && !e._noHandCollision && isObjVisible(e.group)).map(e => e.group);
         const hits = raycaster.intersectObjects(meshes, true);
         if (hits.length > 0 && hits[0].distance < 6.0) {
           let cur = hits[0].object;
           while (cur && !cur.userData.entity) cur = cur.parent;
-          if (cur?.userData?.entity) {
-            best = cur.userData.entity;
-            if (slot.id === 'dhand') grabDistance = Math.max(0.45, Math.min(3.5, hits[0].distance));
-          }
+          if (cur?.userData?.entity) { best = cur.userData.entity; if (slot.id === 'dhand') grabDistance = Math.max(0.45, Math.min(3.5, hits[0].distance)); }
         }
       }
       if (best) { grabWithSlot(slot, best); return true; }
@@ -1558,16 +1401,12 @@
     }
 
     canvas.addEventListener('contextmenu', (e) => e.preventDefault());
-
     canvas.addEventListener('pointerdown', (e) => {
       if (APP.xrMode !== 'none') return;
-      pointerDown = true;
-      lastPointerX = e.clientX; lastPointerY = e.clientY;
+      pointerDown = true; lastPointerX = e.clientX; lastPointerY = e.clientY;
       updatePointerRay(e.clientX, e.clientY);
       const d = APP.hands.dhand;
-
       if (e.button === 2) { pointerMode = 'look'; return; }
-
       d.trigger = true; d.justTriggered = true; d.pinching = true; d.justPinched = true;
       if (APP.xrUI?.onDesktopPointerDown?.(d.rayOrigin, d.rayDir)) { pointerMode = 'ui_drag'; return; }
       if (tryPoke3D(d.rayOrigin, d.rayDir, d)) { pointerMode = 'poke'; return; }
@@ -1576,7 +1415,6 @@
       if (!d.heldEntity && tryGrabEntity(d)) { pointerMode = 'grab'; return; }
       pointerMode = 'look';
     });
-
     window.addEventListener('pointermove', (e) => {
       if (APP.xrMode !== 'none') return;
       updatePointerRay(e.clientX, e.clientY);
@@ -1586,204 +1424,83 @@
       const dx = e.clientX - lastPointerX, dy = e.clientY - lastPointerY;
       lastPointerX = e.clientX; lastPointerY = e.clientY;
       if (pointerMode === 'look') {
-        camYaw -= dx * 0.0042;
-        camPitch = Math.max(-1.35, Math.min(1.35, camPitch - dy * 0.0042));
-        camera.rotation.order = 'YXZ';
-        camera.rotation.y = camYaw; camera.rotation.x = camPitch;
+        camYaw -= dx * 0.0042; camPitch = Math.max(-1.35, Math.min(1.35, camPitch - dy * 0.0042));
+        camera.rotation.order = 'YXZ'; camera.rotation.y = camYaw; camera.rotation.x = camPitch;
       }
     });
-
     window.addEventListener('pointerup', () => {
       if (APP.xrMode !== 'none') return;
-      pointerDown = false;
-      const d = APP.hands.dhand;
-      d.trigger = false; d.pinching = false;
+      pointerDown = false; const d = APP.hands.dhand; d.trigger = false; d.pinching = false;
       if (pointerMode === 'ui_drag') APP.xrUI?.onDesktopPointerUp?.();
       if (pointerMode === 'grab' && d.heldEntity && !d.heldEntity.holdable) releaseFromSlot(d);
       pointerMode = 'none';
     });
-
     canvas.addEventListener('wheel', (e) => {
       if (APP.xrMode !== 'none') return;
       if (APP.hands.dhand.heldEntity) grabDistance = Math.max(0.35, Math.min(4.0, grabDistance - e.deltaY * 0.001));
-      else {
-        const fwd = new THREE.Vector3(0, 0, -1).applyQuaternion(camera.quaternion);
-        camera.position.addScaledVector(fwd, -e.deltaY * 0.002);
-      }
+      else { const fwd = new THREE.Vector3(0, 0, -1).applyQuaternion(camera.quaternion); camera.position.addScaledVector(fwd, -e.deltaY * 0.002); }
     }, { passive: true });
 
     // =========================================================================
     // 8. IN-WEBXR 3D ASSET BROWSER & 3D VIRTUAL KEYBOARD (EN / AR)
     // =========================================================================
     APP.xrUI = (function createInXRAssetAndKeyboardUI() {
-      const uiRoot = new THREE.Group();
-      uiRoot.name = 'NXR_IN_XR_STUDIO_UI';
-      uiRoot.userData.skipRealism = true;
-      scene.add(uiRoot);
-
+      const uiRoot = new THREE.Group(); uiRoot.name = 'NXR_IN_XR_STUDIO_UI'; uiRoot.userData.skipRealism = true; scene.add(uiRoot);
       const UP = new THREE.Vector3(0, 1, 0);
+      const state = { assetsOpen: false, kbdOpen: false, dockOpen: false, assetsFilter: 'all', assetsPage: 0, searchQuery: '', cmdText: '', kbdMode: 'command', kbdLang: APP.lang?.startsWith('ar') ? 'ar' : 'en', shift: false, hoveredKeyId: null, hoveredAssetId: null, dockHoverId: null, dragTarget: null, lastTouchMap: new Map() };
+      const EN_ROWS = [['1','2','3','4','5','6','7','8','9','0','⌫'],['q','w','e','r','t','y','u','i','o','p'],['a','s','d','f','g','h','j','k','l','_'],['⇧','z','x','c','v','b','n','m','.','-'],['CLR','EN/AR','SPACE','SEND / GO']];
+      const AR_ROWS = [['1','2','3','4','5','6','7','8','9','0','⌫'],['ض','ص','ث','ق','ف','غ','ع','ه','خ','ح','ج'],['ش','س','ي','ب','ل','ا','ت','ن','م','ك','ط'],['ئ','ء','ؤ','ر','لا','ى','ة','و','ز','ظ','د'],['مسح','EN/AR','مسافة','إرسال / بحث']];
 
-      const state = {
-        assetsOpen: false,
-        kbdOpen: false,
-        dockOpen: false,
-        assetsFilter: 'all',
-        assetsPage: 0,
-        searchQuery: '',
-        cmdText: '',
-        kbdMode: 'command',
-        kbdLang: APP.lang?.startsWith('ar') ? 'ar' : 'en',
-        shift: false,
-        hoveredKeyId: null,
-        hoveredAssetId: null,
-        dockHoverId: null,
-        dragTarget: null,
-        lastTouchMap: new Map()
-      };
-
-      const EN_ROWS = [
-        ['1','2','3','4','5','6','7','8','9','0','⌫'],
-        ['q','w','e','r','t','y','u','i','o','p'],
-        ['a','s','d','f','g','h','j','k','l','_'],
-        ['⇧','z','x','c','v','b','n','m','.','-'],
-        ['CLR','EN/AR','SPACE','SEND / GO']
-      ];
-      const AR_ROWS = [
-        ['1','2','3','4','5','6','7','8','9','0','⌫'],
-        ['ض','ص','ث','ق','ف','غ','ع','ه','خ','ح','ج'],
-        ['ش','س','ي','ب','ل','ا','ت','ن','م','ك','ط'],
-        ['ئ','ء','ؤ','ر','لا','ى','ة','و','ز','ظ','د'],
-        ['مسح','EN/AR','مسافة','إرسال / بحث']
-      ];
-
-      function drawRoundRect(ctx, x, y, w, h, r, fill, stroke, lw = 2) {
-        ctx.beginPath();
-        ctx.roundRect(x, y, w, h, r);
-        if (fill) { ctx.fillStyle = fill; ctx.fill(); }
-        if (stroke) { ctx.strokeStyle = stroke; ctx.lineWidth = lw; ctx.stroke(); }
-      }
-
-      function drawTxt(ctx, txt, x, y, align = 'center', maxW = null) {
-        const s = String(txt || '');
-        ctx.direction = /[\u0600-\u06FF]/.test(s) ? 'rtl' : 'ltr';
-        ctx.textAlign = align; ctx.textBaseline = 'middle';
-        if (maxW) ctx.fillText(s, x, y, maxW); else ctx.fillText(s, x, y);
-      }
+      function drawRoundRect(ctx, x, y, w, h, r, fill, stroke, lw = 2) { ctx.beginPath(); ctx.roundRect(x, y, w, h, r); if (fill) { ctx.fillStyle = fill; ctx.fill(); } if (stroke) { ctx.strokeStyle = stroke; ctx.lineWidth = lw; ctx.stroke(); } }
+      function drawTxt(ctx, txt, x, y, align = 'center', maxW = null) { const s = String(txt || ''); ctx.direction = /[\u0600-\u06FF]/.test(s) ? 'rtl' : 'ltr'; ctx.textAlign = align; ctx.textBaseline = 'middle'; if (maxW) ctx.fillText(s, x, y, maxW); else ctx.fillText(s, x, y); }
 
       function makeBoard({ id, width, height, canvasW, canvasH, drawFn }) {
-        const grp = new THREE.Group();
-        grp.visible = false;
-        grp.userData.skipRealism = true;
-        uiRoot.add(grp);
-
+        const grp = new THREE.Group(); grp.visible = false; grp.userData.skipRealism = true; uiRoot.add(grp);
         const cv = document.createElement('canvas'); cv.width = canvasW; cv.height = canvasH;
-        const ctx = cv.getContext('2d');
-        const tex = new THREE.CanvasTexture(cv);
-        tex.colorSpace = THREE.SRGBColorSpace;
-        tex.anisotropy = 4;
-
-        const screen = new THREE.Mesh(
-          new THREE.PlaneGeometry(width, height),
-          new THREE.MeshBasicMaterial({ map: tex, transparent: true, side: THREE.DoubleSide })
-        );
+        const ctx = cv.getContext('2d'), tex = new THREE.CanvasTexture(cv); tex.colorSpace = THREE.SRGBColorSpace; tex.anisotropy = 4;
+        const screen = new THREE.Mesh(new THREE.PlaneGeometry(width, height), new THREE.MeshBasicMaterial({ map: tex, transparent: true, side: THREE.DoubleSide }));
         grp.add(screen);
-
-        const dragBar = new THREE.Mesh(
-          new THREE.BoxGeometry(width * 0.56, 0.026, 0.016),
-          new THREE.MeshStandardMaterial({ color: 0x0f2942, emissive: 0x00f0b4, emissiveIntensity: 0.75, roughness: 0.3 })
-        );
-        dragBar.position.set(0, -height * 0.5 - 0.018, 0.005);
-        grp.add(dragBar);
-
-        const cursor = new THREE.Mesh(
-          new THREE.RingGeometry(0.006, 0.011, 20),
-          new THREE.MeshBasicMaterial({ color: 0x7ef7d4, side: THREE.DoubleSide, transparent: true, opacity: 0.9, depthTest: false })
-        );
-        cursor.visible = false; cursor.renderOrder = 999;
-        grp.add(cursor);
+        const dragBar = new THREE.Mesh(new THREE.BoxGeometry(width * 0.56, 0.026, 0.016), new THREE.MeshStandardMaterial({ color: 0x0f2942, emissive: 0x00f0b4, emissiveIntensity: 0.75, roughness: 0.3 }));
+        dragBar.position.set(0, -height * 0.5 - 0.018, 0.005); grp.add(dragBar);
+        const cursor = new THREE.Mesh(new THREE.RingGeometry(0.006, 0.011, 20), new THREE.MeshBasicMaterial({ color: 0x7ef7d4, side: THREE.DoubleSide, transparent: true, opacity: 0.9, depthTest: false }));
+        cursor.visible = false; cursor.renderOrder = 999; grp.add(cursor);
 
         const board = {
-          id, grp, screen, dragBar, cursor, width, height, canvasW, canvasH, cv, ctx, tex,
-          zones: [], placed: false, lastAct: 0,
-          addZone(zid, x, y, w, h, fn) {
-            board.zones.push({ id: zid, u0: x / canvasW, u1: (x + w) / canvasW, v0: 1 - (y + h) / canvasH, v1: 1 - y / canvasH, fn });
-          },
-          redraw() {
-            board.zones = [];
-            drawFn(board);
-            tex.needsUpdate = true;
-          }
+          id, grp, screen, dragBar, cursor, width, height, canvasW, canvasH, cv, ctx, tex, zones: [], placed: false, lastAct: 0,
+          addZone(zid, x, y, w, h, fn) { board.zones.push({ id: zid, u0: x / canvasW, u1: (x + w) / canvasW, v0: 1 - (y + h) / canvasH, v1: 1 - y / canvasH, fn }); },
+          redraw() { board.zones = []; drawFn(board); tex.needsUpdate = true; }
         };
-
         screen.userData.onPoke = (hit, slot) => {
           if (!grp.visible || !hit?.uv) return;
-          const now = performance.now();
-          if (now - board.lastAct < 170) return;
-          for (const z of board.zones) {
-            if (hit.uv.x >= z.u0 && hit.uv.x <= z.u1 && hit.uv.y >= z.v0 && hit.uv.y <= z.v1) {
-              board.lastAct = now;
-              try { slot?.gamepad?.hapticActuators?.[0]?.pulse(0.32, 20); } catch (_) {}
-              z.fn();
-              break;
-            }
-          }
+          const now = performance.now(); if (now - board.lastAct < 170) return;
+          for (const z of board.zones) { if (hit.uv.x >= z.u0 && hit.uv.x <= z.u1 && hit.uv.y >= z.v0 && hit.uv.y <= z.v1) { board.lastAct = now; try { slot?.gamepad?.hapticActuators?.[0]?.pulse(0.32, 20); } catch (_) {} z.fn(); break; } }
         };
-        dragBar.userData.onPoke = (hit, slot) => {
-          if (!grp.visible || !slot) return;
-          state.dragTarget = {
-            board, slotId: slot.id, isRay: true,
-            rayDist: hit.distance || 0.85,
-            offset: grp.position.clone().sub(hit.point)
-          };
-        };
-
+        dragBar.userData.onPoke = (hit, slot) => { if (!grp.visible || !slot) return; state.dragTarget = { board, slotId: slot.id, isRay: true, rayDist: hit.distance || 0.85, offset: grp.position.clone().sub(hit.point) }; };
         return board;
       }
 
       function getFilteredAssets() {
-        const list = [
-          ...Array.from(APP.importedGLBs.values()).map(r => ({ ...r, kind: 'glb', tag: 'GLB' })),
-          ...Array.from(APP.importedSplats.values()).map(r => ({ ...r, kind: 'splat', tag: 'SPLAT' })),
-          ...Array.from(APP.importedImages.values()).map(r => ({ ...r, kind: 'img', tag: 'IMG' })),
-          ...Array.from(APP.importedVideos.values()).map(r => ({ ...r, kind: 'vid', tag: 'VID' }))
-        ];
+        const list = [...Array.from(APP.importedGLBs.values()).map(r => ({ ...r, kind: 'glb', tag: 'GLB' })), ...Array.from(APP.importedSplats.values()).map(r => ({ ...r, kind: 'splat', tag: 'SPLAT' })), ...Array.from(APP.importedImages.values()).map(r => ({ ...r, kind: 'img', tag: 'IMG' })), ...Array.from(APP.importedVideos.values()).map(r => ({ ...r, kind: 'vid', tag: 'VID' }))];
         const q = state.searchQuery.trim().toLowerCase();
-        return list.filter((a) => {
-          if (state.assetsFilter !== 'all' && a.kind !== state.assetsFilter) return false;
-          if (q && !a.name.toLowerCase().includes(q) && !(a.relPath || '').toLowerCase().includes(q)) return false;
-          return true;
-        });
+        return list.filter((a) => (state.assetsFilter === 'all' || a.kind === state.assetsFilter) && (!q || a.name.toLowerCase().includes(q) || (a.relPath || '').toLowerCase().includes(q)));
       }
 
       const assetsBoard = makeBoard({
         id: 'xr_assets', width: 0.68, height: 0.44, canvasW: 920, canvasH: 600,
         drawFn(b) {
-          const { ctx, canvasW: W, canvasH: H } = b;
-          ctx.clearRect(0, 0, W, H);
+          const { ctx, canvasW: W, canvasH: H } = b; ctx.clearRect(0, 0, W, H);
           drawRoundRect(ctx, 4, 4, W - 8, H - 8, 20, 'rgba(6,16,28,0.94)', '#00f0b4', 3);
-
-          ctx.fillStyle = '#00f0b4'; ctx.font = 'bold 24px system-ui,sans-serif';
-          drawTxt(ctx, '📦 Assets Browser', 24, 34, 'left', 240);
-
-          const tabs = [['all','All'],['glb','GLB'],['splat','Splat'],['img','Img'],['vid','Vid']];
-          let tx = 285;
+          ctx.fillStyle = '#00f0b4'; ctx.font = 'bold 24px system-ui,sans-serif'; drawTxt(ctx, '📦 Assets Browser', 24, 34, 'left', 240);
+          const tabs = [['all','All'],['glb','GLB'],['splat','Splat'],['img','Img'],['vid','Vid']]; let tx = 285;
           for (const [tid, tlbl] of tabs) {
             const act = state.assetsFilter === tid, hov = state.hoveredAssetId === 'tab_' + tid;
             drawRoundRect(ctx, tx, 15, 76, 38, 10, act ? '#065f46' : (hov ? '#0e7490' : '#0f253d'), act ? '#00f0b4' : '#38bdf8', 2);
-            ctx.fillStyle = '#fff'; ctx.font = 'bold 17px system-ui,sans-serif';
-            drawTxt(ctx, tlbl, tx + 38, 34);
-            b.addZone('tab_' + tid, tx, 15, 76, 38, () => { state.assetsFilter = tid; state.assetsPage = 0; assetsBoard.redraw(); });
-            tx += 84;
+            ctx.fillStyle = '#fff'; ctx.font = 'bold 17px system-ui,sans-serif'; drawTxt(ctx, tlbl, tx + 38, 34);
+            b.addZone('tab_' + tid, tx, 15, 76, 38, () => { state.assetsFilter = tid; state.assetsPage = 0; assetsBoard.redraw(); }); tx += 84;
           }
-
-          drawRoundRect(ctx, 718, 15, 102, 38, 10, '#0f253d', '#38bdf8', 2);
-          ctx.fillStyle = '#bae6fd'; ctx.font = 'bold 16px system-ui,sans-serif';
-          drawTxt(ctx, '↻ Scan', 769, 34);
+          drawRoundRect(ctx, 718, 15, 102, 38, 10, '#0f253d', '#38bdf8', 2); ctx.fillStyle = '#bae6fd'; ctx.font = 'bold 16px system-ui,sans-serif'; drawTxt(ctx, '↻ Scan', 769, 34);
           b.addZone('scan', 718, 15, 102, 38, async () => { await APP.scanRepoAssets(); assetsBoard.redraw(); });
-
-          drawRoundRect(ctx, 830, 15, 70, 38, 10, '#5f1626', '#fb7185', 2);
-          ctx.fillStyle = '#ffe4e6'; ctx.font = 'bold 18px system-ui,sans-serif';
-          drawTxt(ctx, '✕', 865, 34);
+          drawRoundRect(ctx, 830, 15, 70, 38, 10, '#5f1626', '#fb7185', 2); ctx.fillStyle = '#ffe4e6'; ctx.font = 'bold 18px system-ui,sans-serif'; drawTxt(ctx, '✕', 865, 34);
           b.addZone('close_assets', 830, 15, 70, 38, () => openAssets(false));
 
           const hasQ = !!state.searchQuery.trim();
@@ -1792,60 +1509,31 @@
           drawTxt(ctx, hasQ ? `🔍 Search: ${state.searchQuery}` : '🔍 Tap here to search assets with 3D Keyboard...', 36, 88, 'left', 740);
           b.addZone('search_bar', 20, 66, hasQ ? 775 : 880, 44, () => openKeyboard(true, 'search'));
           if (hasQ) {
-            drawRoundRect(ctx, 804, 66, 96, 44, 10, '#451a24', '#fb7185', 2);
-            ctx.fillStyle = '#ffe4e6'; ctx.font = 'bold 16px system-ui,sans-serif';
-            drawTxt(ctx, 'Clear', 852, 88);
+            drawRoundRect(ctx, 804, 66, 96, 44, 10, '#451a24', '#fb7185', 2); ctx.fillStyle = '#ffe4e6'; ctx.font = 'bold 16px system-ui,sans-serif'; drawTxt(ctx, 'Clear', 852, 88);
             b.addZone('clear_search', 804, 66, 96, 44, () => { state.searchQuery = ''; state.assetsPage = 0; assetsBoard.redraw(); kbdBoard.redraw(); });
           }
 
-          const items = getFilteredAssets();
-          const perPage = 9, pCount = Math.max(1, Math.ceil(items.length / perPage));
+          const items = getFilteredAssets(), perPage = 9, pCount = Math.max(1, Math.ceil(items.length / perPage));
           if (state.assetsPage >= pCount) state.assetsPage = 0;
           const slice = items.slice(state.assetsPage * perPage, (state.assetsPage + 1) * perPage);
-
-          if (!slice.length) {
-            ctx.fillStyle = '#94a3b8'; ctx.font = 'bold 22px system-ui,sans-serif';
-            drawTxt(ctx, 'No matching assets found. Import files or click Scan.', W / 2, 310);
-          } else {
+          if (!slice.length) { ctx.fillStyle = '#94a3b8'; ctx.font = 'bold 22px system-ui,sans-serif'; drawTxt(ctx, 'No matching assets found.', W / 2, 310); }
+          else {
             const cols = 3, gx = 20, gy = 124, gap = 14, cw = (W - gx * 2 - gap * 2) / cols, ch = 122;
             slice.forEach((a, idx) => {
-              const c = idx % cols, r = Math.floor(idx / cols);
-              const ax = gx + c * (cw + gap), ay = gy + r * (ch + gap);
-              const zid = 'asset_' + idx;
-              const hov = state.hoveredAssetId === zid;
+              const c = idx % cols, r = Math.floor(idx / cols), ax = gx + c * (cw + gap), ay = gy + r * (ch + gap), zid = 'asset_' + idx, hov = state.hoveredAssetId === zid;
               drawRoundRect(ctx, ax, ay, cw, ch, 14, hov ? '#103b54' : '#0b2238', hov ? '#ffffff' : 'rgba(56,189,248,0.45)', hov ? 3.5 : 2);
-              drawRoundRect(ctx, ax + 12, ay + 12, 66, 24, 6, '#064e3b', '#00f0b4', 1);
-              ctx.fillStyle = '#6ee7b7'; ctx.font = 'bold 13px system-ui,sans-serif';
-              drawTxt(ctx, a.tag, ax + 45, ay + 24);
-
-              ctx.fillStyle = '#f8fafc'; ctx.font = 'bold 19px system-ui,sans-serif';
-              drawTxt(ctx, a.name, ax + cw / 2, ay + 64, 'center', cw - 20);
-              ctx.fillStyle = '#94a3b8'; ctx.font = '13px system-ui,sans-serif';
-              drawTxt(ctx, a.relPath || 'Tap to Spawn', ax + cw / 2, ay + 98, 'center', cw - 20);
-
-              b.addZone(zid, ax, ay, cw, ch, () => {
-                APP.spawnAsset(a.url || a.cleanName);
-                APP.ui.toast(`Spawning ${a.name}...`, 1800);
-              });
+              drawRoundRect(ctx, ax + 12, ay + 12, 66, 24, 6, '#064e3b', '#00f0b4', 1); ctx.fillStyle = '#6ee7b7'; ctx.font = 'bold 13px system-ui,sans-serif'; drawTxt(ctx, a.tag, ax + 45, ay + 24);
+              ctx.fillStyle = '#f8fafc'; ctx.font = 'bold 19px system-ui,sans-serif'; drawTxt(ctx, a.name, ax + cw / 2, ay + 64, 'center', cw - 20);
+              ctx.fillStyle = '#94a3b8'; ctx.font = '13px system-ui,sans-serif'; drawTxt(ctx, a.relPath || 'Tap to Spawn', ax + cw / 2, ay + 98, 'center', cw - 20);
+              b.addZone(zid, ax, ay, cw, ch, () => { APP.spawnAsset(a.url || a.cleanName); APP.ui.toast(`Spawning ${a.name}...`, 1800); });
             });
           }
-
-          drawRoundRect(ctx, 20, 536, 150, 44, 10, '#0f253d', '#38bdf8', 2);
-          ctx.fillStyle = '#e0f2fe'; ctx.font = 'bold 18px system-ui,sans-serif';
-          drawTxt(ctx, '< Prev', 95, 558);
+          drawRoundRect(ctx, 20, 536, 150, 44, 10, '#0f253d', '#38bdf8', 2); ctx.fillStyle = '#e0f2fe'; ctx.font = 'bold 18px system-ui,sans-serif'; drawTxt(ctx, '< Prev', 95, 558);
           b.addZone('prev_p', 20, 536, 150, 44, () => { state.assetsPage = (state.assetsPage - 1 + pCount) % pCount; assetsBoard.redraw(); });
-
-          ctx.fillStyle = '#bae6fd'; ctx.font = 'bold 18px system-ui,sans-serif';
-          drawTxt(ctx, `Page ${state.assetsPage + 1} / ${pCount} (${items.length})`, 360, 558);
-
-          drawRoundRect(ctx, 540, 536, 150, 44, 10, '#0f253d', '#38bdf8', 2);
-          ctx.fillStyle = '#e0f2fe'; ctx.font = 'bold 18px system-ui,sans-serif';
-          drawTxt(ctx, 'Next >', 615, 558);
+          ctx.fillStyle = '#bae6fd'; ctx.font = 'bold 18px system-ui,sans-serif'; drawTxt(ctx, `Page ${state.assetsPage + 1} / ${pCount} (${items.length})`, 360, 558);
+          drawRoundRect(ctx, 540, 536, 150, 44, 10, '#0f253d', '#38bdf8', 2); ctx.fillStyle = '#e0f2fe'; ctx.font = 'bold 18px system-ui,sans-serif'; drawTxt(ctx, 'Next >', 615, 558);
           b.addZone('next_p', 540, 536, 150, 44, () => { state.assetsPage = (state.assetsPage + 1) % pCount; assetsBoard.redraw(); });
-
-          drawRoundRect(ctx, 706, 536, 194, 44, 10, '#065f46', '#00f0b4', 2);
-          ctx.fillStyle = '#fff'; ctx.font = 'bold 17px system-ui,sans-serif';
-          drawTxt(ctx, '⌨️ Command Keys', 803, 558);
+          drawRoundRect(ctx, 706, 536, 194, 44, 10, '#065f46', '#00f0b4', 2); ctx.fillStyle = '#fff'; ctx.font = 'bold 17px system-ui,sans-serif'; drawTxt(ctx, '⌨️ Command Keys', 803, 558);
           b.addZone('open_cmd_k', 706, 536, 194, 44, () => openKeyboard(true, 'command'));
         }
       });
@@ -1853,67 +1541,28 @@
       const kbdBoard = makeBoard({
         id: 'xr_kbd', width: 0.76, height: 0.35, canvasW: 1024, canvasH: 472,
         drawFn(b) {
-          const { ctx, canvasW: W, canvasH: H } = b;
-          ctx.clearRect(0, 0, W, H);
+          const { ctx, canvasW: W, canvasH: H } = b; ctx.clearRect(0, 0, W, H);
           drawRoundRect(ctx, 4, 4, W - 8, H - 8, 20, 'rgba(6,16,28,0.95)', '#38bdf8', 3);
-
-          const isSearch = state.kbdMode === 'search';
-          const buf = isSearch ? state.searchQuery : state.cmdText;
-
-          drawRoundRect(ctx, 18, 16, 155, 42, 10, !isSearch ? '#065f46' : '#0f253d', !isSearch ? '#00f0b4' : '#38bdf8', 2);
-          ctx.fillStyle = '#fff'; ctx.font = 'bold 16px system-ui,sans-serif';
-          drawTxt(ctx, '💬 Command', 95, 37);
+          const isSearch = state.kbdMode === 'search', buf = isSearch ? state.searchQuery : state.cmdText;
+          drawRoundRect(ctx, 18, 16, 155, 42, 10, !isSearch ? '#065f46' : '#0f253d', !isSearch ? '#00f0b4' : '#38bdf8', 2); ctx.fillStyle = '#fff'; ctx.font = 'bold 16px system-ui,sans-serif'; drawTxt(ctx, '💬 Command', 95, 37);
           b.addZone('mode_cmd', 18, 16, 155, 42, () => { state.kbdMode = 'command'; kbdBoard.redraw(); });
-
-          drawRoundRect(ctx, 182, 16, 175, 42, 10, isSearch ? '#065f46' : '#0f253d', isSearch ? '#00f0b4' : '#38bdf8', 2);
-          ctx.fillStyle = '#fff'; ctx.font = 'bold 16px system-ui,sans-serif';
-          drawTxt(ctx, '🔍 Search Assets', 269, 37);
+          drawRoundRect(ctx, 182, 16, 175, 42, 10, isSearch ? '#065f46' : '#0f253d', isSearch ? '#00f0b4' : '#38bdf8', 2); ctx.fillStyle = '#fff'; ctx.font = 'bold 16px system-ui,sans-serif'; drawTxt(ctx, '🔍 Search Assets', 269, 37);
           b.addZone('mode_src', 182, 16, 175, 42, () => { state.kbdMode = 'search'; if (!state.assetsOpen) openAssets(true); kbdBoard.redraw(); });
-
-          drawRoundRect(ctx, 368, 16, 560, 42, 10, '#040b14', '#38bdf8', 2);
-          ctx.fillStyle = buf ? '#ffffff' : '#64748b'; ctx.font = 'bold 19px system-ui,sans-serif';
-          const placeholder = isSearch ? 'Type asset name to filter...' : 'Type command for AI / Robot...';
-          drawTxt(ctx, buf ? (buf + '│') : placeholder, 384, 37, 'left', 530);
-
-          drawRoundRect(ctx, 938, 16, 68, 42, 10, '#5f1626', '#fb7185', 2);
-          ctx.fillStyle = '#ffe4e6'; ctx.font = 'bold 18px system-ui,sans-serif';
-          drawTxt(ctx, '✕', 972, 37);
+          drawRoundRect(ctx, 368, 16, 560, 42, 10, '#040b14', '#38bdf8', 2); ctx.fillStyle = buf ? '#ffffff' : '#64748b'; ctx.font = 'bold 19px system-ui,sans-serif';
+          drawTxt(ctx, buf ? (buf + '│') : (isSearch ? 'Type asset name to filter...' : 'Type command for AI / Robot...'), 384, 37, 'left', 530);
+          drawRoundRect(ctx, 938, 16, 68, 42, 10, '#5f1626', '#fb7185', 2); ctx.fillStyle = '#ffe4e6'; ctx.font = 'bold 18px system-ui,sans-serif'; drawTxt(ctx, '✕', 972, 37);
           b.addZone('close_kbd', 938, 16, 68, 42, () => openKeyboard(false));
-
-          const rows = state.kbdLang === 'ar' ? AR_ROWS : EN_ROWS;
-          const startY = 72, rowH = 68, rowGap = 10;
-
+          const rows = state.kbdLang === 'ar' ? AR_ROWS : EN_ROWS, startY = 72, rowH = 68, rowGap = 10;
           rows.forEach((row, rIdx) => {
-            const ry = startY + rIdx * (rowH + rowGap);
-            const padX = 18, kGap = 8, usableW = W - padX * 2;
-
-            const weights = row.map((k) => {
-              if (k === 'SPACE' || k === 'مسافة') return 4.2;
-              if (k === 'SEND / GO' || k === 'إرسال / بحث') return 2.4;
-              if (k === 'EN/AR' || k === 'CLR' || k === 'مسح' || k === '⌫') return 1.5;
-              return 1.0;
-            });
-            const totalW = weights.reduce((a, c) => a + c, 0);
-            const unitW = (usableW - kGap * (row.length - 1)) / totalW;
-
-            let kx = padX;
+            const ry = startY + rIdx * (rowH + rowGap), padX = 18, kGap = 8, usableW = W - padX * 2;
+            const weights = row.map((k) => (k === 'SPACE' || k === 'مسافة') ? 4.2 : (k === 'SEND / GO' || k === 'إرسال / بحث') ? 2.4 : (k === 'EN/AR' || k === 'CLR' || k === 'مسح' || k === '⌫') ? 1.5 : 1.0);
+            const unitW = (usableW - kGap * (row.length - 1)) / weights.reduce((a, c) => a + c, 0); let kx = padX;
             row.forEach((keyRaw, kIdx) => {
-              const kw = unitW * weights[kIdx];
-              const zid = `k_${rIdx}_${kIdx}`;
-              const hov = state.hoveredKeyId === zid;
-              const isAction = (keyRaw === 'SEND / GO' || keyRaw === 'إرسال / بحث');
-              const isShiftActive = (keyRaw === '⇧' && state.shift);
+              const kw = unitW * weights[kIdx], zid = `k_${rIdx}_${kIdx}`, hov = state.hoveredKeyId === zid, isAction = (keyRaw === 'SEND / GO' || keyRaw === 'إرسال / بحث'), isShiftActive = (keyRaw === '⇧' && state.shift);
               const disp = (state.shift && state.kbdLang === 'en' && keyRaw.length === 1) ? keyRaw.toUpperCase() : keyRaw;
-
-              const fill = isAction ? '#065f46' : (isShiftActive ? '#0e7490' : (hov ? '#14426b' : '#0c233a'));
-              const stroke = isAction ? '#00f0b4' : (hov ? '#ffffff' : 'rgba(56,189,248,0.45)');
-              drawRoundRect(ctx, kx, ry, kw, rowH, 10, fill, stroke, hov ? 3.5 : 2);
-              ctx.fillStyle = '#f8fafc';
-              ctx.font = `bold ${disp.length > 3 ? 19 : 24}px system-ui,sans-serif`;
-              drawTxt(ctx, disp, kx + kw / 2, ry + rowH / 2, 'center', kw - 10);
-
-              b.addZone(zid, kx, ry, kw, rowH, () => handleKeyPress(keyRaw));
-              kx += kw + kGap;
+              drawRoundRect(ctx, kx, ry, kw, rowH, 10, isAction ? '#065f46' : (isShiftActive ? '#0e7490' : (hov ? '#14426b' : '#0c233a')), isAction ? '#00f0b4' : (hov ? '#ffffff' : 'rgba(56,189,248,0.45)'), hov ? 3.5 : 2);
+              ctx.fillStyle = '#f8fafc'; ctx.font = `bold ${disp.length > 3 ? 19 : 24}px system-ui,sans-serif`; drawTxt(ctx, disp, kx + kw / 2, ry + rowH / 2, 'center', kw - 10);
+              b.addZone(zid, kx, ry, kw, rowH, () => handleKeyPress(keyRaw)); kx += kw + kGap;
             });
           });
         }
@@ -1921,85 +1570,36 @@
 
       function handleKeyPress(keyRaw) {
         const isSearch = state.kbdMode === 'search';
-        if (keyRaw === 'EN/AR') {
-          state.kbdLang = state.kbdLang === 'ar' ? 'en' : 'ar';
-          kbdBoard.redraw();
-          return;
-        }
-        if (keyRaw === '⇧') {
-          state.shift = !state.shift;
-          kbdBoard.redraw();
-          return;
-        }
-        if (keyRaw === 'CLR' || keyRaw === 'مسح') {
-          if (isSearch) { state.searchQuery = ''; state.assetsPage = 0; assetsBoard.redraw(); }
-          else state.cmdText = '';
-          kbdBoard.redraw();
-          return;
-        }
-        if (keyRaw === '⌫') {
-          if (isSearch) { state.searchQuery = state.searchQuery.slice(0, -1); state.assetsPage = 0; assetsBoard.redraw(); }
-          else state.cmdText = state.cmdText.slice(0, -1);
-          kbdBoard.redraw();
-          return;
-        }
+        if (keyRaw === 'EN/AR') { state.kbdLang = state.kbdLang === 'ar' ? 'en' : 'ar'; kbdBoard.redraw(); return; }
+        if (keyRaw === '⇧') { state.shift = !state.shift; kbdBoard.redraw(); return; }
+        if (keyRaw === 'CLR' || keyRaw === 'مسح') { if (isSearch) { state.searchQuery = ''; state.assetsPage = 0; assetsBoard.redraw(); } else state.cmdText = ''; kbdBoard.redraw(); return; }
+        if (keyRaw === '⌫') { if (isSearch) { state.searchQuery = state.searchQuery.slice(0, -1); state.assetsPage = 0; assetsBoard.redraw(); } else state.cmdText = state.cmdText.slice(0, -1); kbdBoard.redraw(); return; }
         if (keyRaw === 'SEND / GO' || keyRaw === 'إرسال / بحث') {
-          if (isSearch) {
-            const hits = getFilteredAssets();
-            if (hits.length) {
-              APP.spawnAsset(hits[0].url || hits[0].cleanName);
-              APP.ui.toast(`Spawning ${hits[0].name}...`, 1800);
-            } else {
-              APP.ui.toast('No matching asset to spawn.', 1800);
-            }
-          } else {
-            const txt = state.cmdText.trim();
-            if (txt) {
-              state.cmdText = '';
-              kbdBoard.redraw();
-              APP.executeCommand(txt, 'xr_keyboard');
-            }
-          }
+          if (isSearch) { const hits = getFilteredAssets(); if (hits.length) { APP.spawnAsset(hits[0].url || hits[0].cleanName); APP.ui.toast(`Spawning ${hits[0].name}...`, 1800); } else APP.ui.toast('No matching asset to spawn.', 1800); }
+          else { const txt = state.cmdText.trim(); if (txt) { state.cmdText = ''; kbdBoard.redraw(); APP.executeCommand(txt, 'xr_keyboard'); } }
           return;
         }
-
         let ch = (keyRaw === 'SPACE' || keyRaw === 'مسافة') ? ' ' : keyRaw;
         if (state.shift && state.kbdLang === 'en' && ch.length === 1) ch = ch.toUpperCase();
-
-        if (isSearch) {
-          state.searchQuery += ch;
-          state.assetsPage = 0;
-          assetsBoard.redraw();
-        } else {
-          state.cmdText += ch;
-        }
+        if (isSearch) { state.searchQuery += ch; state.assetsPage = 0; assetsBoard.redraw(); } else state.cmdText += ch;
         kbdBoard.redraw();
       }
 
       const dockBoard = makeBoard({
         id: 'xr_dock', width: 0.34, height: 0.085, canvasW: 440, canvasH: 110,
         drawFn(b) {
-          const { ctx, canvasW: W, canvasH: H } = b;
-          ctx.clearRect(0, 0, W, H);
+          const { ctx, canvasW: W, canvasH: H } = b; ctx.clearRect(0, 0, W, H);
           drawRoundRect(ctx, 4, 4, W - 8, H - 8, 18, 'rgba(6,16,28,0.88)', 'rgba(0,240,180,0.55)', 2.5);
           drawRoundRect(ctx, 14, 14, 200, 82, 12, state.assetsOpen ? '#065f46' : (state.dockHoverId === 'd_assets' ? '#0e7490' : '#0f253d'), state.assetsOpen ? '#00f0b4' : '#38bdf8', 2.2);
-          ctx.fillStyle = '#fff'; ctx.font = 'bold 26px system-ui,sans-serif';
-          drawTxt(ctx, '📦 الأصول', 114, 55);
-          b.addZone('d_assets', 14, 14, 200, 82, () => toggleAssets());
-
+          ctx.fillStyle = '#fff'; ctx.font = 'bold 26px system-ui,sans-serif'; drawTxt(ctx, '📦 الأصول', 114, 55); b.addZone('d_assets', 14, 14, 200, 82, () => toggleAssets());
           drawRoundRect(ctx, 226, 14, 200, 82, 12, state.kbdOpen ? '#065f46' : (state.dockHoverId === 'd_kbd' ? '#0e7490' : '#0f253d'), state.kbdOpen ? '#00f0b4' : '#38bdf8', 2.2);
-          ctx.fillStyle = '#fff'; ctx.font = 'bold 26px system-ui,sans-serif';
-          drawTxt(ctx, '⌨️ كيبورد', 326, 55);
-          b.addZone('d_kbd', 226, 14, 200, 82, () => toggleKeyboard());
+          ctx.fillStyle = '#fff'; ctx.font = 'bold 26px system-ui,sans-serif'; drawTxt(ctx, '⌨️ كيبورد', 326, 55); b.addZone('d_kbd', 226, 14, 200, 82, () => toggleKeyboard());
         }
       });
       dockBoard.dragBar.visible = false;
 
       function placeInFront(board, dist = 0.85, yOffset = -0.10, xOffset = 0, pitchTilt = 0) {
-        APP.updateHeadPose();
-        const flat = new THREE.Vector3(APP.headFwd.x, 0, APP.headFwd.z);
-        if (flat.lengthSq() < 0.001) flat.set(0, 0, -1);
-        flat.normalize();
+        APP.updateHeadPose(); const flat = new THREE.Vector3(APP.headFwd.x, 0, APP.headFwd.z); if (flat.lengthSq() < 0.001) flat.set(0, 0, -1); flat.normalize();
         const right = new THREE.Vector3().crossVectors(flat, UP).normalize();
         board.grp.position.copy(APP.headPos).addScaledVector(flat, dist).addScaledVector(right, xOffset);
         board.grp.position.y = Math.max(0.65, APP.headPos.y + yOffset);
@@ -2010,219 +1610,75 @@
 
       function syncPokeRegistration() {
         for (const b of [assetsBoard, kbdBoard, dockBoard]) {
-          if (b.grp.visible) {
-            APP.pokeTargets.add(b.screen);
-            if (b.dragBar.visible) APP.pokeTargets.add(b.dragBar);
-          } else {
-            APP.pokeTargets.delete(b.screen);
-            APP.pokeTargets.delete(b.dragBar);
-          }
+          if (b.grp.visible) { APP.pokeTargets.add(b.screen); if (b.dragBar.visible) APP.pokeTargets.add(b.dragBar); }
+          else { APP.pokeTargets.delete(b.screen); APP.pokeTargets.delete(b.dragBar); }
         }
       }
 
-      function openAssets(show = true) {
-        state.assetsOpen = !!show;
-        assetsBoard.grp.visible = state.assetsOpen;
-        if (state.assetsOpen) {
-          if (!assetsBoard.placed) placeInFront(assetsBoard, 0.94, 0.04, 0, 0);
-          assetsBoard.redraw();
-        }
-        dockBoard.redraw();
-        syncPokeRegistration();
-      }
-
+      function openAssets(show = true) { state.assetsOpen = !!show; assetsBoard.grp.visible = state.assetsOpen; if (state.assetsOpen) { if (!assetsBoard.placed) placeInFront(assetsBoard, 0.94, 0.04, 0, 0); assetsBoard.redraw(); } dockBoard.redraw(); syncPokeRegistration(); }
       function toggleAssets() { openAssets(!state.assetsOpen); }
-
-      function openKeyboard(show = true, mode = null) {
-        if (mode) state.kbdMode = mode;
-        state.kbdOpen = !!show;
-        kbdBoard.grp.visible = state.kbdOpen;
-        if (state.kbdOpen) {
-          if (!kbdBoard.placed) placeInFront(kbdBoard, 0.72, -0.34, 0, -0.36);
-          kbdBoard.redraw();
-        }
-        dockBoard.redraw();
-        syncPokeRegistration();
-      }
-
+      function openKeyboard(show = true, mode = null) { if (mode) state.kbdMode = mode; state.kbdOpen = !!show; kbdBoard.grp.visible = state.kbdOpen; if (state.kbdOpen) { if (!kbdBoard.placed) placeInFront(kbdBoard, 0.72, -0.34, 0, -0.36); kbdBoard.redraw(); } dockBoard.redraw(); syncPokeRegistration(); }
       function toggleKeyboard(mode = null) { openKeyboard(!state.kbdOpen, mode); }
+      function showXRDock(show) { state.dockOpen = !!show; dockBoard.grp.visible = state.dockOpen; if (state.dockOpen) { placeInFront(dockBoard, 0.78, -0.42, -0.44, -0.25); dockBoard.redraw(); } syncPokeRegistration(); }
 
-      function showXRDock(show) {
-        state.dockOpen = !!show;
-        dockBoard.grp.visible = state.dockOpen;
-        if (state.dockOpen) {
-          placeInFront(dockBoard, 0.78, -0.42, -0.44, -0.25);
-          dockBoard.redraw();
-        }
-        syncPokeRegistration();
-      }
-
-      const xrRay = new THREE.Raycaster(), tmpLocal = new THREE.Vector3(), tmpDir = new THREE.Vector3();
-      const boards = [assetsBoard, kbdBoard, dockBoard];
-
+      const xrRay = new THREE.Raycaster(), tmpLocal = new THREE.Vector3(), tmpDir = new THREE.Vector3(), boards = [assetsBoard, kbdBoard, dockBoard];
       function update(dt) {
-        let activeAny = false;
-        for (const b of boards) {
-          if (b.grp.visible) { activeAny = true; b.cursor.visible = false; }
-        }
-        if (!activeAny) return;
-
+        let activeAny = false; for (const b of boards) if (b.grp.visible) { activeAny = true; b.cursor.visible = false; } if (!activeAny) return;
         if (state.dragTarget && !state.dragTarget.isDesktop) {
-          const dtg = state.dragTarget;
-          const slot = APP.hands[dtg.slotId];
-          const held = !!(slot && slot.active && (slot.trigger || slot.pinching || slot.gripping));
-          if (!held || !dtg.board.grp.visible) {
-            state.dragTarget = null;
-          } else {
-            tmpDir.copy(slot.rayDir).normalize();
-            const pt = slot.rayOrigin.clone().addScaledVector(tmpDir, dtg.rayDist);
-            dtg.board.grp.position.lerp(pt.add(dtg.offset), 0.72);
-            dtg.board.grp.lookAt(APP.headPos.x, dtg.board.grp.position.y, APP.headPos.z);
-            if (dtg.board === kbdBoard) dtg.board.grp.rotateX(-0.36);
-          }
+          const dtg = state.dragTarget, slot = APP.hands[dtg.slotId], held = !!(slot && slot.active && (slot.trigger || slot.pinching || slot.gripping));
+          if (!held || !dtg.board.grp.visible) state.dragTarget = null;
+          else { tmpDir.copy(slot.rayDir).normalize(); const pt = slot.rayOrigin.clone().addScaledVector(tmpDir, dtg.rayDist); dtg.board.grp.position.lerp(pt.add(dtg.offset), 0.72); dtg.board.grp.lookAt(APP.headPos.x, dtg.board.grp.position.y, APP.headPos.z); if (dtg.board === kbdBoard) dtg.board.grp.rotateX(-0.36); }
         }
-
         for (const hk of ['left', 'right']) {
-          const slot = APP.hands[hk];
-          if (!slot || !slot.active) continue;
-
+          const slot = APP.hands[hk]; if (!slot || !slot.active) continue;
           if (slot.isHand && slot.fingerTips?.index) {
             const tip = slot.fingerTips.index;
             for (const b of boards) {
               if (!b.grp.visible) continue;
-              tmpLocal.copy(tip);
-              b.screen.worldToLocal(tmpLocal);
-              const u = tmpLocal.x / b.width + 0.5;
-              const v = tmpLocal.y / b.height + 0.5;
-              const key = `${b.id}:${hk}`;
-              const prevZ = state.lastTouchMap.get(key) ?? 1.0;
-
+              tmpLocal.copy(tip); b.screen.worldToLocal(tmpLocal);
+              const u = tmpLocal.x / b.width + 0.5, v = tmpLocal.y / b.height + 0.5, key = `${b.id}:${hk}`, prevZ = state.lastTouchMap.get(key) ?? 1.0;
               if (u >= 0 && u <= 1 && v >= 0 && v <= 1 && tmpLocal.z > -0.045 && tmpLocal.z < 0.08) {
-                b.cursor.visible = true;
-                b.cursor.position.set(tmpLocal.x, tmpLocal.y, 0.008);
-                const now = performance.now();
-                const tapped = prevZ > 0.012 && tmpLocal.z <= 0.012 && (now - b.lastAct > 220);
-                for (const z of b.zones) {
-                  if (u >= z.u0 && u <= z.u1 && v >= z.v0 && v <= z.v1) {
-                    setHover(b, z.id);
-                    if (tapped) {
-                      b.lastAct = now;
-                      try { slot.gamepad?.hapticActuators?.[0]?.pulse(0.32, 20); } catch (_) {}
-                      z.fn();
-                    }
-                    break;
-                  }
-                }
+                b.cursor.visible = true; b.cursor.position.set(tmpLocal.x, tmpLocal.y, 0.008);
+                const now = performance.now(), tapped = prevZ > 0.012 && tmpLocal.z <= 0.012 && (now - b.lastAct > 220);
+                for (const z of b.zones) if (u >= z.u0 && u <= z.u1 && v >= z.v0 && v <= z.v1) { setHover(b, z.id); if (tapped) { b.lastAct = now; try { slot.gamepad?.hapticActuators?.[0]?.pulse(0.32, 20); } catch (_) {} z.fn(); } break; }
               }
               state.lastTouchMap.set(key, tmpLocal.z);
             }
           }
-
           if (slot.rayOrigin && slot.rayDir) {
             xrRay.set(slot.rayOrigin, slot.rayDir);
             for (const b of boards) {
               if (!b.grp.visible) continue;
               const hits = xrRay.intersectObject(b.screen, false);
               if (hits.length && hits[0].distance < 4.5 && hits[0].uv) {
-                tmpLocal.copy(hits[0].point); b.screen.worldToLocal(tmpLocal);
-                b.cursor.visible = true; b.cursor.position.set(tmpLocal.x, tmpLocal.y, 0.008);
-                const uv = hits[0].uv;
-                for (const z of b.zones) {
-                  if (uv.x >= z.u0 && uv.x <= z.u1 && uv.y >= z.v0 && uv.y <= z.v1) { setHover(b, z.id); break; }
-                }
+                tmpLocal.copy(hits[0].point); b.screen.worldToLocal(tmpLocal); b.cursor.visible = true; b.cursor.position.set(tmpLocal.x, tmpLocal.y, 0.008);
+                const uv = hits[0].uv; for (const z of b.zones) if (uv.x >= z.u0 && uv.x <= z.u1 && uv.y >= z.v0 && uv.y <= z.v1) { setHover(b, z.id); break; }
               }
             }
           }
         }
       }
-
       function setHover(board, zid) {
         if (board === kbdBoard && state.hoveredKeyId !== zid) { state.hoveredKeyId = zid; kbdBoard.redraw(); }
         else if (board === assetsBoard && state.hoveredAssetId !== zid) { state.hoveredAssetId = zid; assetsBoard.redraw(); }
         else if (board === dockBoard && state.dockHoverId !== zid) { state.dockHoverId = zid; dockBoard.redraw(); }
       }
-
       const dRay = new THREE.Raycaster();
-      function onDesktopPointerDown(origin, dir) {
-        dRay.set(origin, dir);
-        for (const b of boards) {
-          if (!b.grp.visible || !b.dragBar.visible) continue;
-          const h = dRay.intersectObject(b.dragBar, false);
-          if (h.length) {
-            state.dragTarget = { board: b, isDesktop: true, rayDist: h[0].distance, offset: b.grp.position.clone().sub(h[0].point) };
-            return true;
-          }
-        }
-        return false;
-      }
-      function onDesktopPointerMove(origin, dir) {
-        if (!state.dragTarget?.isDesktop) return;
-        const dtg = state.dragTarget;
-        const pt = origin.clone().addScaledVector(dir, dtg.rayDist);
-        dtg.board.grp.position.lerp(pt.add(dtg.offset), 0.75);
-        dtg.board.grp.lookAt(APP.headPos.x, dtg.board.grp.position.y, APP.headPos.z);
-        if (dtg.board === kbdBoard) dtg.board.grp.rotateX(-0.36);
-      }
-      function onDesktopPointerUp() {
-        if (state.dragTarget?.isDesktop) state.dragTarget = null;
-      }
-      function onDesktopHover(origin, dir) {
-        dRay.set(origin, dir);
-        for (const b of boards) {
-          if (!b.grp.visible) continue;
-          const h = dRay.intersectObject(b.screen, false);
-          if (h.length && h[0].uv) {
-            for (const z of b.zones) {
-              if (h[0].uv.x >= z.u0 && h[0].uv.x <= z.u1 && h[0].uv.y >= z.v0 && h[0].uv.y <= z.v1) { setHover(b, z.id); return; }
-            }
-          }
-        }
-      }
-
-      return {
-        openAssets, toggleAssets,
-        openKeyboard, toggleKeyboard,
-        showXRDock,
-        refreshAssets: () => { if (assetsBoard.grp.visible) assetsBoard.redraw(); },
-        update,
-        onDesktopPointerDown, onDesktopPointerMove, onDesktopPointerUp, onDesktopHover
-      };
+      function onDesktopPointerDown(origin, dir) { dRay.set(origin, dir); for (const b of boards) { if (!b.grp.visible || !b.dragBar.visible) continue; const h = dRay.intersectObject(b.dragBar, false); if (h.length) { state.dragTarget = { board: b, isDesktop: true, rayDist: h[0].distance, offset: b.grp.position.clone().sub(h[0].point) }; return true; } } return false; }
+      function onDesktopPointerMove(origin, dir) { if (!state.dragTarget?.isDesktop) return; const dtg = state.dragTarget, pt = origin.clone().addScaledVector(dir, dtg.rayDist); dtg.board.grp.position.lerp(pt.add(dtg.offset), 0.75); dtg.board.grp.lookAt(APP.headPos.x, dtg.board.grp.position.y, APP.headPos.z); if (dtg.board === kbdBoard) dtg.board.grp.rotateX(-0.36); }
+      function onDesktopPointerUp() { if (state.dragTarget?.isDesktop) state.dragTarget = null; }
+      function onDesktopHover(origin, dir) { dRay.set(origin, dir); for (const b of boards) { if (!b.grp.visible) continue; const h = dRay.intersectObject(b.screen, false); if (h.length && h[0].uv) for (const z of b.zones) if (h[0].uv.x >= z.u0 && h[0].uv.x <= z.u1 && h[0].uv.y >= z.v0 && h[0].uv.y <= z.v1) { setHover(b, z.id); return; } } }
+      return { openAssets, toggleAssets, openKeyboard, toggleKeyboard, showXRDock, refreshAssets: () => { if (assetsBoard.grp.visible) assetsBoard.redraw(); }, update, onDesktopPointerDown, onDesktopPointerMove, onDesktopPointerUp, onDesktopHover };
     })();
 
     function registerCoreXRPins() {
       const pins = [
-        {
-          id: 'xr_assets_browser',
-          file: 'core_ui',
-          autorun: false,
-          pin: true,
-          pinLabel: '📦 الأصول 3D',
-          label: '📦 الأصول 3D',
-          desc: 'Open 3D Assets Browser inside WebXR to spawn .glb, .vsplat, images, and videos.',
-          match: ['assets 3d', 'open assets', 'spawn asset menu', 'الأصول'],
-          samplePhrase: 'assets 3d',
-          code: 'APP.xrUI?.toggleAssets();'
-        },
-        {
-          id: 'xr_virtual_keyboard',
-          file: 'core_ui',
-          autorun: false,
-          pin: true,
-          pinLabel: '⌨️ الكيبورد 3D',
-          label: '⌨️ الكيبورد 3D',
-          desc: 'Open 3D Virtual Keyboard (EN/AR) inside WebXR to type commands or search assets.',
-          match: ['keyboard 3d', 'open keyboard', 'virtual keyboard', 'الكيبورد'],
-          samplePhrase: 'keyboard 3d',
-          code: 'APP.xrUI?.toggleKeyboard("command");'
-        }
+        { id: 'xr_assets_browser', file: 'core_ui', autorun: false, pin: true, pinLabel: '📦 الأصول 3D', label: '📦 الأصول 3D', desc: 'Open 3D Assets Browser inside WebXR.', match: ['assets 3d', 'open assets', 'spawn asset menu', 'الأصول'], samplePhrase: 'assets 3d', code: 'APP.xrUI?.toggleAssets();' },
+        { id: 'xr_virtual_keyboard', file: 'core_ui', autorun: false, pin: true, pinLabel: '⌨️ الكيبورد 3D', label: '⌨️ الكيبورد 3D', desc: 'Open 3D Virtual Keyboard (EN/AR) inside WebXR.', match: ['keyboard 3d', 'open keyboard', 'virtual keyboard', 'الكيبورد'], samplePhrase: 'keyboard 3d', code: 'APP.xrUI?.toggleKeyboard("command");' }
       ];
       for (const ab of pins) {
         APP.abilities.set(ab.id, ab);
-        APP.registerAbilityHandler(ab.id, () => {
-          if (ab.id === 'xr_assets_browser') APP.xrUI.toggleAssets();
-          else APP.xrUI.toggleKeyboard('command');
-          return { ok: true };
-        });
+        APP.registerAbilityHandler(ab.id, () => { if (ab.id === 'xr_assets_browser') APP.xrUI.toggleAssets(); else APP.xrUI.toggleKeyboard('command'); return { ok: true }; });
         APP.emit('ability:registered', ab);
       }
     }
@@ -2231,47 +1687,29 @@
     // 9. WEBXR SESSION MANAGEMENT (Quest AR Passthrough + VR Fallback)
     // =========================================================================
     async function startXR(mode) {
-      if (!navigator.xr) {
-        APP.ui.toast('WebXR not available in this browser — using Desktop/Mobile 3D mode.');
-        return;
-      }
+      if (!navigator.xr) { APP.ui.toast('WebXR not available in this browser — using Desktop/Mobile 3D mode.'); return; }
       try {
         const sessionMode = mode === 'ar' ? 'immersive-ar' : 'immersive-vr';
         const supported = await navigator.xr.isSessionSupported(sessionMode);
         if (!supported) { APP.ui.toast(`${sessionMode} is not supported on this device.`); return; }
-        const sessionInit = mode === 'ar'
-          ? { requiredFeatures: ['local-floor'], optionalFeatures: ['hand-tracking', 'plane-detection', 'light-estimation', 'hit-test', 'bounded-floor'] }
-          : { requiredFeatures: ['local-floor'], optionalFeatures: ['hand-tracking', 'bounded-floor'] };
-
+        const sessionInit = mode === 'ar' ? { requiredFeatures: ['local-floor'], optionalFeatures: ['hand-tracking', 'plane-detection', 'light-estimation', 'hit-test', 'bounded-floor'] } : { requiredFeatures: ['local-floor'], optionalFeatures: ['hand-tracking', 'bounded-floor'] };
         const session = await navigator.xr.requestSession(sessionMode, sessionInit);
         session.addEventListener('end', () => {
           APP.xrMode = 'none'; APP.isAR = false; APP.isVR = false;
           if (APP.activeEnv === 'default') scene.background = DEFAULT_STUDIO_BG;
-          renderer.setClearAlpha(1);
-          APP.xrUI?.showXRDock(false);
+          renderer.setClearAlpha(1); APP.xrUI?.showXRDock(false);
           if (APP.visual?.onXRModeChange) APP.visual.onXRModeChange('none');
-          APP.emit('xr:end');
-          APP.ui.setStatus('Browser 3D Mode', 'ok');
+          APP.emit('xr:end'); APP.ui.setStatus('Browser 3D Mode', 'ok');
         });
         await renderer.xr.setSession(session);
         APP.xrMode = mode; APP.isAR = mode === 'ar'; APP.isVR = mode === 'vr';
-        if (mode === 'ar') {
-          scene.background = null;
-          renderer.setClearAlpha(0);
-        } else {
-          if (!scene.background) scene.background = DEFAULT_STUDIO_BG;
-          renderer.setClearAlpha(1);
-        }
-        APP._visionCaptureWanted = true;
-        APP.xrUI?.showXRDock(true);
+        if (mode === 'ar') { scene.background = null; renderer.setClearAlpha(0); }
+        else { if (!scene.background) scene.background = DEFAULT_STUDIO_BG; renderer.setClearAlpha(1); }
+        APP._visionCaptureWanted = true; APP.xrUI?.showXRDock(true);
         if (APP.visual?.onXRModeChange) APP.visual.onXRModeChange(mode);
-        APP.emit('xr:start', { mode, session });
-        APP.ui.setStatus(mode === 'ar' ? 'AR Passthrough Active' : 'VR Immersive Active', 'ok');
-      } catch (err) {
-        APP.ui.toast(`XR Launch Error: ${err.message}`);
-      }
+        APP.emit('xr:start', { mode, session }); APP.ui.setStatus(mode === 'ar' ? 'AR Passthrough Active' : 'VR Immersive Active', 'ok');
+      } catch (err) { APP.ui.toast(`XR Launch Error: ${err.message}`); }
     }
-
     document.getElementById('btn-enter-ar').onclick = () => startXR('ar');
     document.getElementById('btn-enter-vr').onclick = () => startXR('vr');
 
@@ -2279,114 +1717,50 @@
     // 10. .TXT MODULE PARSER, PARALLEL FAST LOADER & REPO SYNC
     // =========================================================================
     APP.parseModuleText = function parseModuleText(filename, rawText) {
-      const lines = rawText.replace(/\r\n/g, '\n').split('\n');
-      const abilities = [];
+      const lines = rawText.replace(/\r\n/g, '\n').split('\n'), abilities = [];
       let current = null, inCode = false, codeBuf = [];
-
-      const flush = () => {
-        if (current) {
-          current.code = codeBuf.join('\n').trim();
-          if (current.code) abilities.push(current);
-        }
-        current = null; codeBuf = []; inCode = false;
-      };
-
+      const flush = () => { if (current) { current.code = codeBuf.join('\n').trim(); if (current.code) abilities.push(current); } current = null; codeBuf = []; inCode = false; };
       for (let i = 0; i < lines.length; i++) {
-        const line = lines[i];
-        const trimmed = line.trim();
-
+        const line = lines[i], trimmed = line.trim();
         if (!inCode) {
           if (!trimmed || trimmed.startsWith('#')) continue;
-          if (trimmed.startsWith('@ability:')) {
-            flush();
-            current = {
-              id: trimmed.slice(9).trim(), file: filename, autorun: false, pin: false,
-              pinLabel: '', label: '', desc: '', matchRaw: '', match: [], samplePhrase: '', code: ''
-            };
-          } else if (current && trimmed === '@autorun') {
-            current.autorun = true;
-          } else if (current && trimmed.startsWith('@pin')) {
-            current.pin = true;
-            current.pinLabel = trimmed.includes(':') ? trimmed.split(':').slice(1).join(':').trim() : (current.label || current.id);
-          } else if (current && trimmed.startsWith('@label:')) {
-            current.label = trimmed.slice(7).trim();
-            if (current.pin && (!current.pinLabel || current.pinLabel === current.id)) current.pinLabel = current.label;
-          } else if (current && trimmed.startsWith('@desc:')) {
-            current.desc = trimmed.slice(6).trim();
-          } else if (current && trimmed.startsWith('@match:')) {
-            const rawMatch = trimmed.slice(7).trim();
-            current.matchRaw = rawMatch;
-            current.match = rawMatch.split('|').map(s => s.trim()).filter(Boolean);
-            current.samplePhrase = (current.match[0] || '').replace(/&/g, ' ').replace(/\s+/g, ' ').trim();
-          } else if (current && (trimmed === '@code:' || trimmed === '@do:' || trimmed.startsWith('@code:') || trimmed.startsWith('@do:'))) {
-            inCode = true;
-            const colonIdx = trimmed.indexOf(':');
-            const after = trimmed.slice(colonIdx + 1).trim();
-            if (after) codeBuf.push(after);
-          }
+          if (trimmed.startsWith('@ability:')) { flush(); current = { id: trimmed.slice(9).trim(), file: filename, autorun: false, pin: false, pinLabel: '', label: '', desc: '', matchRaw: '', match: [], samplePhrase: '', code: '' }; }
+          else if (current && trimmed === '@autorun') current.autorun = true;
+          else if (current && trimmed.startsWith('@pin')) { current.pin = true; current.pinLabel = trimmed.includes(':') ? trimmed.split(':').slice(1).join(':').trim() : (current.label || current.id); }
+          else if (current && trimmed.startsWith('@label:')) { current.label = trimmed.slice(7).trim(); if (current.pin && (!current.pinLabel || current.pinLabel === current.id)) current.pinLabel = current.label; }
+          else if (current && trimmed.startsWith('@desc:')) current.desc = trimmed.slice(6).trim();
+          else if (current && trimmed.startsWith('@match:')) { const rawMatch = trimmed.slice(7).trim(); current.matchRaw = rawMatch; current.match = rawMatch.split('|').map(s => s.trim()).filter(Boolean); current.samplePhrase = (current.match[0] || '').replace(/&/g, ' ').replace(/\s+/g, ' ').trim(); }
+          else if (current && (trimmed === '@code:' || trimmed === '@do:' || trimmed.startsWith('@code:') || trimmed.startsWith('@do:'))) { inCode = true; const after = trimmed.slice(trimmed.indexOf(':') + 1).trim(); if (after) codeBuf.push(after); }
         } else {
-          if (trimmed === '@end') {
-            flush();
-          } else if (/^@ability:\s*\S+/.test(trimmed) && line === trimmed) {
-            flush(); i--;
-          } else {
-            codeBuf.push(line);
-          }
+          if (trimmed === '@end') flush();
+          else if (/^@ability:\s*\S+/.test(trimmed) && line === trimmed) { flush(); i--; }
+          else codeBuf.push(line);
         }
       }
-      flush();
-      return abilities;
+      flush(); return abilities;
     };
 
-    APP.normalizeText = function normalizeText(str) {
-      return String(str || '').toLowerCase()
-        .replace(/[\u064B-\u065F\u0670]/g, '')
-        .replace(/[أإآ]/g, 'ا').replace(/ة/g, 'ه').replace(/ى/g, 'ي')
-        .replace(/[^\p{L}\p{N}\s]/gu, ' ').replace(/\s+/g, ' ').trim();
-    };
-
+    APP.normalizeText = function normalizeText(str) { return String(str || '').toLowerCase().replace(/[\u064B-\u065F\u0670]/g, '').replace(/[أإآ]/g, 'ا').replace(/ة/g, 'ه').replace(/ى/g, 'ي').replace(/[^\p{L}\p{N}\s]/gu, ' ').replace(/\s+/g, ' ').trim(); };
     APP.matchScore = function matchScore(patterns, input) {
       if (!patterns || !patterns.length) return 0;
-      const normInput = APP.normalizeText(input);
-      let best = 0;
+      const normInput = APP.normalizeText(input); let best = 0;
       for (const clause of patterns) {
-        const terms = clause.split('&').map(t => APP.normalizeText(t)).filter(Boolean);
-        if (!terms.length) continue;
-        let ok = true;
-        for (const t of terms) { if (!normInput.includes(t)) { ok = false; break; } }
-        if (ok) {
-          const score = terms.length * 10 + terms.reduce((a, b) => a + b.length, 0) * 0.1;
-          if (score > best) best = score;
-        }
+        const terms = clause.split('&').map(t => APP.normalizeText(t)).filter(Boolean); if (!terms.length) continue;
+        let ok = true; for (const t of terms) if (!normInput.includes(t)) { ok = false; break; }
+        if (ok) { const score = terms.length * 10 + terms.reduce((a, b) => a + b.length, 0) * 0.1; if (score > best) best = score; }
       }
       return best;
     };
 
     function clearStaleInstructionCaches(validFilesSet) {
-      try {
-        for (let i = localStorage.length - 1; i >= 0; i--) {
-          const k = localStorage.key(i);
-          if (k && k.startsWith('APP_CACHE_instruction')) {
-            const fname = k.slice('APP_CACHE_'.length);
-            if (!validFilesSet.has(fname) && typeof APP.sandboxFiles[fname] !== 'string') localStorage.removeItem(k);
-          }
-        }
-      } catch (_) {}
+      try { for (let i = localStorage.length - 1; i >= 0; i--) { const k = localStorage.key(i); if (k && k.startsWith('APP_CACHE_instruction')) { const fname = k.slice('APP_CACHE_'.length); if (!validFilesSet.has(fname) && typeof APP.sandboxFiles[fname] !== 'string') localStorage.removeItem(k); } } } catch (_) {}
     }
-
     APP.clearModuleCache = function clearModuleCache() {
-      try {
-        for (let i = localStorage.length - 1; i >= 0; i--) {
-          const k = localStorage.key(i);
-          if (k && k.startsWith('APP_CACHE_')) localStorage.removeItem(k);
-        }
-        APP.sandboxFiles = {};
-      } catch (_) {}
+      try { for (let i = localStorage.length - 1; i >= 0; i--) { const k = localStorage.key(i); if (k && k.startsWith('APP_CACHE_')) localStorage.removeItem(k); } APP.sandboxFiles = {}; } catch (_) {}
     };
 
     async function fetchTextWithCache(filename) {
       if (typeof APP.sandboxFiles[filename] === 'string') return APP.sandboxFiles[filename];
-
       let gotExplicit404 = false, networkFailed = false;
       if (APP.repo.pat && APP.repo.owner && APP.repo.name) {
         try {
@@ -2396,22 +1770,10 @@
           if (res.status === 404) { localStorage.removeItem(`APP_CACHE_${filename}`); return null; }
         } catch (_) { networkFailed = true; }
       }
-
-      try {
-        const res = await fetch(`./${filename}?t=${Date.now()}`, { cache: 'no-store' });
-        if (res.ok) { const txt = await res.text(); localStorage.setItem(`APP_CACHE_${filename}`, txt); return txt; }
-        if (res.status === 404) gotExplicit404 = true;
-      } catch (_) { networkFailed = true; }
-
+      try { const res = await fetch(`./${filename}?t=${Date.now()}`, { cache: 'no-store' }); if (res.ok) { const txt = await res.text(); localStorage.setItem(`APP_CACHE_${filename}`, txt); return txt; } if (res.status === 404) gotExplicit404 = true; } catch (_) { networkFailed = true; }
       if (APP.repo.owner && APP.repo.name) {
-        try {
-          const rawUrl = `https://raw.githubusercontent.com/${encodeURIComponent(APP.repo.owner)}/${encodeURIComponent(APP.repo.name)}/${encodeURIComponent(APP.repo.branch || 'main')}/${encodeURIComponent(filename)}?t=${Date.now()}`;
-          const res = await fetch(rawUrl, { cache: 'no-store' });
-          if (res.ok) { const txt = await res.text(); localStorage.setItem(`APP_CACHE_${filename}`, txt); return txt; }
-          if (res.status === 404) gotExplicit404 = true;
-        } catch (_) { networkFailed = true; }
+        try { const rawUrl = `https://raw.githubusercontent.com/${encodeURIComponent(APP.repo.owner)}/${encodeURIComponent(APP.repo.name)}/${encodeURIComponent(APP.repo.branch || 'main')}/${encodeURIComponent(filename)}?t=${Date.now()}`; const res = await fetch(rawUrl, { cache: 'no-store' }); if (res.ok) { const txt = await res.text(); localStorage.setItem(`APP_CACHE_${filename}`, txt); return txt; } if (res.status === 404) gotExplicit404 = true; } catch (_) { networkFailed = true; }
       }
-
       if (gotExplicit404 && !networkFailed) { localStorage.removeItem(`APP_CACHE_${filename}`); return null; }
       return networkFailed ? localStorage.getItem(`APP_CACHE_${filename}`) : null;
     }
@@ -2422,25 +1784,13 @@
       await Promise.all(Array.from({ length: 12 }, (_, idx) => {
         const name = `instruction${idx + 1}.txt`;
         if (typeof APP.sandboxFiles[name] === 'string') { found.add(name); return Promise.resolve(); }
-        return fetch(`./${name}?t=${Date.now()}`, { method: 'HEAD', cache: 'no-store' })
-          .then((res) => { if (res.ok) found.add(name); else if (res.status === 404) localStorage.removeItem(`APP_CACHE_${name}`); })
-          .catch(() => { if (localStorage.getItem(`APP_CACHE_${name}`)) found.add(name); });
+        return fetch(`./${name}?t=${Date.now()}`, { method: 'HEAD', cache: 'no-store' }).then((res) => { if (res.ok) found.add(name); else if (res.status === 404) localStorage.removeItem(`APP_CACHE_${name}`); }).catch(() => { if (localStorage.getItem(`APP_CACHE_${name}`)) found.add(name); });
       }));
-
       if (!found.size && APP.repo.owner && APP.repo.name) {
         try {
           const headers = APP.repo.pat ? { Authorization: `Bearer ${APP.repo.pat}` } : {};
-          const res = await fetch(
-            `https://api.github.com/repos/${encodeURIComponent(APP.repo.owner)}/${encodeURIComponent(APP.repo.name)}/contents/?ref=${encodeURIComponent(APP.repo.branch || 'main')}&t=${Date.now()}`,
-            { cache: 'no-store', headers }
-          );
-          if (res.ok) {
-            const items = await res.json();
-            if (Array.isArray(items)) {
-              items.forEach(it => { if (/^instruction\d+\.txt$/i.test(it.name)) found.add(it.name); });
-              clearStaleInstructionCaches(found);
-            }
-          }
+          const res = await fetch(`https://api.github.com/repos/${encodeURIComponent(APP.repo.owner)}/${encodeURIComponent(APP.repo.name)}/contents/?ref=${encodeURIComponent(APP.repo.branch || 'main')}&t=${Date.now()}`, { cache: 'no-store', headers });
+          if (res.ok) { const items = await res.json(); if (Array.isArray(items)) { items.forEach(it => { if (/^instruction\d+\.txt$/i.test(it.name)) found.add(it.name); }); clearStaleInstructionCaches(found); } }
         } catch (_) {}
       }
       return Array.from(found).sort((a, b) => parseInt(a.match(/\d+/)?.[0] || '0', 10) - parseInt(b.match(/\d+/)?.[0] || '0', 10));
@@ -2450,140 +1800,67 @@
       const ab = typeof abilityOrId === 'string' ? APP.abilities.get(abilityOrId) : abilityOrId;
       if (!ab) return { ok: false, error: `Ability "${abilityOrId}" not found.` };
       if (APP.abilityHandlers.has(ab.id)) {
-        try {
-          const out = await APP.abilityHandlers.get(ab.id)(commandText, ab);
-          return out && typeof out === 'object' ? out : { ok: true, result: out };
-        } catch (err) { return { ok: false, error: err.message }; }
+        try { const out = await APP.abilityHandlers.get(ab.id)(commandText, ab); return out && typeof out === 'object' ? out : { ok: true, result: out }; }
+        catch (err) { return { ok: false, error: err.message }; }
       }
       try {
         const AsyncFn = Object.getPrototypeOf(async function () {}).constructor;
-        const fn = new AsyncFn('APP', 'THREE', 'command', 'ability', ab.code);
-        const result = await fn(APP, THREE, commandText, ab);
+        const result = await (new AsyncFn('APP', 'THREE', 'command', 'ability', ab.code))(APP, THREE, commandText, ab);
         return { ok: true, result };
-      } catch (err) {
-        console.error(`[Ability Error: ${ab.id}]`, err);
-        APP.ui.toast(`Ability "${ab.id}" error: ${err.message}`, 5500);
-        return { ok: false, error: err.message };
-      }
+      } catch (err) { console.error(`[Ability Error: ${ab.id}]`, err); APP.ui.toast(`Ability "${ab.id}" error: ${err.message}`, 5500); return { ok: false, error: err.message }; }
     };
     APP.runAbilityById = APP.runAbility;
-
-    APP.getPinnedAbilities = function getPinnedAbilities() {
-      return Array.from(APP.abilities.values()).filter(a => a.pin);
-    };
-
-    APP.findInstructionMatch = function findInstructionMatch(commandText) {
-      let bestAb = null, bestScore = 0;
-      for (const ab of APP.abilities.values()) {
-        if (!ab.file.startsWith('instruction')) continue;
-        const s = APP.matchScore(ab.match, commandText);
-        if (s > bestScore) { bestScore = s; bestAb = ab; }
-      }
-      return bestAb;
-    };
-
-    APP.runInstructionMatch = async function runInstructionMatch(commandText) {
-      const bestAb = APP.findInstructionMatch(commandText);
-      if (!bestAb) return null;
-      return await APP.runAbility(bestAb, commandText);
-    };
-
-    APP.getInstructionSummaryForAI = function getInstructionSummaryForAI() {
-      const lines = [];
-      for (const ab of APP.abilities.values()) {
-        if (!ab.file.startsWith('instruction')) continue;
-        lines.push(`- Ability "${ab.id}" (${ab.file}): ${ab.desc || 'match: ' + ab.match.join(' | ')}`);
-      }
-      return lines.join('\n');
-    };
+    APP.getPinnedAbilities = function getPinnedAbilities() { return Array.from(APP.abilities.values()).filter(a => a.pin); };
+    APP.findInstructionMatch = function findInstructionMatch(commandText) { let bestAb = null, bestScore = 0; for (const ab of APP.abilities.values()) { if (!ab.file.startsWith('instruction')) continue; const s = APP.matchScore(ab.match, commandText); if (s > bestScore) { bestScore = s; bestAb = ab; } } return bestAb; };
+    APP.runInstructionMatch = async function runInstructionMatch(commandText) { const bestAb = APP.findInstructionMatch(commandText); return bestAb ? await APP.runAbility(bestAb, commandText) : null; };
+    APP.getInstructionSummaryForAI = function getInstructionSummaryForAI() { const lines = []; for (const ab of APP.abilities.values()) if (ab.file.startsWith('instruction')) lines.push(`- Ability "${ab.id}" (${ab.file}): ${ab.desc || 'match: ' + ab.match.join(' | ')}`); return lines.join('\n'); };
 
     async function executeModuleFile(file, raw) {
-      for (const [id, ab] of Array.from(APP.abilities.entries())) {
-        if (ab.file === file) { APP.abilities.delete(id); APP.abilityHandlers.delete(id); }
-      }
+      for (const [id, ab] of Array.from(APP.abilities.entries())) if (ab.file === file) { APP.abilities.delete(id); APP.abilityHandlers.delete(id); }
       APP.modules[file] = raw;
       const parsed = APP.parseModuleText(file, raw);
       for (const ab of parsed) {
-        APP.abilities.set(ab.id, ab);
-        APP.emit('ability:registered', ab);
-        if (ab.autorun) {
-          const res = await APP.runAbility(ab, '');
-          if (!res.ok) APP.ui.toast(`${file} (${ab.id}) error: ${res.error}`, 6500);
-        }
+        APP.abilities.set(ab.id, ab); APP.emit('ability:registered', ab);
+        if (ab.autorun) { const res = await APP.runAbility(ab, ''); if (!res.ok) APP.ui.toast(`${file} (${ab.id}) error: ${res.error}`, 6500); }
       }
     }
 
     APP.reloadModuleText = async function reloadModuleText(filename, newText) {
       APP.sandboxFiles[filename] = newText;
       try { localStorage.setItem(`APP_CACHE_${filename}`, newText); } catch (_) {}
-      if (filename === 'training_memory.txt') {
-        APP.modules['training_memory.txt'] = newText;
-        APP.trainingMemory.parse(newText, 'developed');
-        try { localStorage.setItem(TRAIN_MEM_LS_KEY, newText); } catch (_) {}
-        return;
-      }
-      if (filename === 'personality.txt') {
-        APP.modules['personality.txt'] = newText;
-        await APP.bot?.reloadPersonality?.();
-        return;
-      }
+      if (filename === 'training_memory.txt') { APP.modules['training_memory.txt'] = newText; APP.trainingMemory.parse(newText, 'developed'); try { localStorage.setItem(TRAIN_MEM_LS_KEY, newText); } catch (_) {} return; }
+      if (filename === 'personality.txt') { APP.modules['personality.txt'] = newText; await APP.bot?.reloadPersonality?.(); return; }
       await executeModuleFile(filename, newText);
       if (APP.toolbar?.refresh) APP.toolbar.refresh();
       APP.emit('modules:loaded', Object.keys(APP.modules));
     };
 
     APP.loadAllModules = async function loadAllModules() {
-      if (location.protocol === 'file:') {
-        APP.ui.toast('Warning: Opened via file:// — host on GitHub Pages HTTPS or local HTTP server.', 8000);
-      }
+      if (location.protocol === 'file:') APP.ui.toast('Warning: Opened via file:// — host on GitHub Pages HTTPS or local HTTP server.', 8000);
       APP.ui.setStatus('Loading modules (parallel)...', 'busy');
       for (let i = 1; i <= 25; i++) { try { APP[`_inst${i}Cleanup`]?.(); } catch (_) {} }
-      try { APP._botCleanup?.(); } catch (_) {}
-      try { APP._handsCleanup?.(); } catch (_) {}
-      try { APP._toolbarCleanup?.(); } catch (_) {}
-      try { APP._visualCleanup?.(); } catch (_) {}
-
-      APP.autorunHandles.forEach(fn => { try { fn(); } catch (_) {} });
-      APP.autorunHandles = [];
-      APP.abilities.clear();
-      APP.abilityHandlers.clear();
-      APP.modules = {};
+      try { APP._botCleanup?.(); } catch (_) {} try { APP._handsCleanup?.(); } catch (_) {}
+      try { APP._toolbarCleanup?.(); } catch (_) {} try { APP._visualCleanup?.(); } catch (_) {}
+      APP.autorunHandles.forEach(fn => { try { fn(); } catch (_) {} }); APP.autorunHandles = [];
+      APP.abilities.clear(); APP.abilityHandlers.clear(); APP.modules = {};
 
       const coreOrder = ['ai_models.txt', 'visual.txt', 'toolbar.txt', 'bot.txt', 'ik.txt', 'motion.txt', 'brain.txt', 'hands.txt'];
-
       const instrFilesPromise = discoverInstructionFiles();
-      const [persRaw, , coreTexts] = await Promise.all([
-        fetchTextWithCache('personality.txt'),
-        APP.trainingMemory.reload(),
-        Promise.all(coreOrder.map(f => fetchTextWithCache(f)))
-      ]);
+      const [persRaw, , coreTexts] = await Promise.all([fetchTextWithCache('personality.txt'), APP.trainingMemory.reload(), Promise.all(coreOrder.map(f => fetchTextWithCache(f)))]);
       if (persRaw) APP.modules['personality.txt'] = persRaw;
-
-      const instrTextsPromise = instrFilesPromise.then((files) =>
-        Promise.all(files.map(f => fetchTextWithCache(f))).then((texts) => ({ files, texts }))
-      );
+      const instrTextsPromise = instrFilesPromise.then((files) => Promise.all(files.map(f => fetchTextWithCache(f))).then((texts) => ({ files, texts })));
 
       for (let i = 0; i < coreOrder.length; i++) {
         const file = coreOrder[i], raw = coreTexts[i];
-        if (!raw) {
-          if (file === 'ai_models.txt') APP.ui.toast('Could not load ./ai_models.txt', 7000);
-          continue;
-        }
+        if (!raw) { if (file === 'ai_models.txt') APP.ui.toast('Could not load ./ai_models.txt', 7000); continue; }
         await executeModuleFile(file, raw);
         if (file === 'ai_models.txt') {
           bindTrainingMemoryToAI();
-          if (APP.ai?.memory?.learn) {
-            for (const e of APP.trainingMemory.entries) {
-              APP.ai.memory.learn({ type: 'training_memory', taskType: e.section.toLowerCase(), rule: e.text, source: 'training_memory.txt' });
-            }
-          }
+          if (APP.ai?.memory?.learn) for (const e of APP.trainingMemory.entries) APP.ai.memory.learn({ type: 'training_memory', taskType: e.section.toLowerCase(), rule: e.text, source: 'training_memory.txt' });
         }
       }
-
       const { files: instrFiles, texts: instrTexts } = await instrTextsPromise;
-      for (let i = 0; i < instrFiles.length; i++) {
-        if (instrTexts[i]) await executeModuleFile(instrFiles[i], instrTexts[i]);
-      }
+      for (let i = 0; i < instrFiles.length; i++) if (instrTexts[i]) await executeModuleFile(instrFiles[i], instrTexts[i]);
 
       registerCoreXRPins();
       if (APP.toolbar?.refresh) APP.toolbar.refresh();
@@ -2593,301 +1870,136 @@
     };
 
     // =========================================================================
-    // 11. REPO & LOCAL ASSET LOADER (Parallel Probing + Real Physics)
+    // 11. REPO & LOCAL ASSET LOADER
     // =========================================================================
-    const ASSET_EXT_GLB = /\.(glb|gltf)$/i;
-    const ASSET_EXT_IMG = /\.(png|jpe?g|webp)$/i;
-    const ASSET_EXT_VID = /\.(mp4|webm)$/i;
-    const ASSET_EXT_SPLAT = /\.(vsplat|ply|spz|sog|splat|ksplat)$/i;
-
+    const ASSET_EXT_GLB = /\.(glb|gltf)$/i, ASSET_EXT_IMG = /\.(png|jpe?g|webp)$/i, ASSET_EXT_VID = /\.(mp4|webm)$/i, ASSET_EXT_SPLAT = /\.(vsplat|ply|spz|sog|splat|ksplat)$/i;
     function registerAssetRecord(name, url, ext, relPath = '') {
-      const cleanName = name.replace(/\.[^.]+$/, '').toLowerCase().trim();
-      const mapKey = relPath ? relPath.toLowerCase() : cleanName;
+      const cleanName = name.replace(/\.[^.]+$/, '').toLowerCase().trim(), mapKey = relPath ? relPath.toLowerCase() : cleanName;
       const rec = { name, cleanName, relPath: relPath || name, url, ext: ext.toLowerCase() };
       if (ASSET_EXT_GLB.test(name)) APP.importedGLBs.set(mapKey, rec);
       else if (ASSET_EXT_IMG.test(name)) APP.importedImages.set(mapKey, rec);
       else if (ASSET_EXT_VID.test(name)) APP.importedVideos.set(mapKey, rec);
       else if (ASSET_EXT_SPLAT.test(name)) APP.importedSplats.set(mapKey, rec);
     }
-
-    function clearNonLocalAssets(map) {
-      for (const [k, rec] of map.entries()) {
-        if (!String(rec?.url || '').startsWith('blob:')) map.delete(k);
-      }
-    }
-
-    async function probeAssetExists(url) {
-      try {
-        const head = await fetch(url, { method: 'HEAD' });
-        if (head.ok) return true;
-        if (head.status === 405) {
-          const get = await fetch(url, { method: 'GET', headers: { Range: 'bytes=0-0' } });
-          return get.ok;
-        }
-      } catch (_) {}
-      return false;
-    }
-
+    function clearNonLocalAssets(map) { for (const [k, rec] of map.entries()) if (!String(rec?.url || '').startsWith('blob:')) map.delete(k); }
+    async function probeAssetExists(url) { try { const head = await fetch(url, { method: 'HEAD' }); if (head.ok) return true; if (head.status === 405) { const get = await fetch(url, { method: 'GET', headers: { Range: 'bytes=0-0' } }); return get.ok; } } catch (_) {} return false; }
     async function scanFolderContentsRecursive(folderPath, headers, br, depth = 0) {
       if (depth > 4) return;
       try {
         const apiPath = folderPath ? `contents/${folderPath}` : 'contents';
-        const res = await fetch(
-          `https://api.github.com/repos/${encodeURIComponent(APP.repo.owner)}/${encodeURIComponent(APP.repo.name)}/${apiPath}?ref=${br}&t=${Date.now()}`,
-          { cache: 'no-store', headers }
-        );
-        if (!res.ok) return;
-        const items = await res.json();
-        if (!Array.isArray(items)) return;
+        const res = await fetch(`https://api.github.com/repos/${encodeURIComponent(APP.repo.owner)}/${encodeURIComponent(APP.repo.name)}/${apiPath}?ref=${br}&t=${Date.now()}`, { cache: 'no-store', headers });
+        if (!res.ok) return; const items = await res.json(); if (!Array.isArray(items)) return;
         for (const it of items) {
-          if (it.type === 'dir' && (folderPath !== '' || it.name === 'assets')) {
-            await scanFolderContentsRecursive(it.path, headers, br, depth + 1);
-          } else if (it.type === 'file' && (ASSET_EXT_GLB.test(it.name) || ASSET_EXT_IMG.test(it.name) || ASSET_EXT_VID.test(it.name) || ASSET_EXT_SPLAT.test(it.name))) {
-            const relUrl = './' + it.path.split('/').map(encodeURIComponent).join('/');
-            registerAssetRecord(it.name, relUrl, it.name.split('.').pop(), it.path);
-          }
+          if (it.type === 'dir' && (folderPath !== '' || it.name === 'assets')) await scanFolderContentsRecursive(it.path, headers, br, depth + 1);
+          else if (it.type === 'file' && (ASSET_EXT_GLB.test(it.name) || ASSET_EXT_IMG.test(it.name) || ASSET_EXT_VID.test(it.name) || ASSET_EXT_SPLAT.test(it.name))) registerAssetRecord(it.name, './' + it.path.split('/').map(encodeURIComponent).join('/'), it.name.split('.').pop(), it.path);
         }
       } catch (_) {}
     }
 
     APP.scanRepoAssets = async function scanRepoAssets() {
-      clearNonLocalAssets(APP.importedGLBs);
-      clearNonLocalAssets(APP.importedImages);
-      clearNonLocalAssets(APP.importedVideos);
-      clearNonLocalAssets(APP.importedSplats);
-
+      clearNonLocalAssets(APP.importedGLBs); clearNonLocalAssets(APP.importedImages); clearNonLocalAssets(APP.importedVideos); clearNonLocalAssets(APP.importedSplats);
       if (APP.repo.owner && APP.repo.name) {
-        const headers = APP.repo.pat ? { Authorization: `Bearer ${APP.repo.pat}` } : {};
-        const br = encodeURIComponent(APP.repo.branch || 'main');
-        let usedTree = false;
-
+        const headers = APP.repo.pat ? { Authorization: `Bearer ${APP.repo.pat}` } : {}, br = encodeURIComponent(APP.repo.branch || 'main'); let usedTree = false;
         try {
-          const treeRes = await fetch(
-            `https://api.github.com/repos/${encodeURIComponent(APP.repo.owner)}/${encodeURIComponent(APP.repo.name)}/git/trees/${br}?recursive=1&t=${Date.now()}`,
-            { cache: 'no-store', headers }
-          );
-          if (treeRes.ok) {
-            const data = await treeRes.json();
-            if (Array.isArray(data?.tree)) {
-              usedTree = true;
-              for (const it of data.tree) {
-                if (it.type !== 'blob') continue;
-                const fileName = it.path.split('/').pop();
-                if (ASSET_EXT_GLB.test(fileName) || ASSET_EXT_IMG.test(fileName) || ASSET_EXT_VID.test(fileName) || ASSET_EXT_SPLAT.test(fileName)) {
-                  const relUrl = './' + it.path.split('/').map(encodeURIComponent).join('/');
-                  registerAssetRecord(fileName, relUrl, fileName.split('.').pop(), it.path);
-                }
-              }
-            }
-          }
+          const treeRes = await fetch(`https://api.github.com/repos/${encodeURIComponent(APP.repo.owner)}/${encodeURIComponent(APP.repo.name)}/git/trees/${br}?recursive=1&t=${Date.now()}`, { cache: 'no-store', headers });
+          if (treeRes.ok) { const data = await treeRes.json(); if (Array.isArray(data?.tree)) { usedTree = true; for (const it of data.tree) { if (it.type !== 'blob') continue; const fileName = it.path.split('/').pop(); if (ASSET_EXT_GLB.test(fileName) || ASSET_EXT_IMG.test(fileName) || ASSET_EXT_VID.test(fileName) || ASSET_EXT_SPLAT.test(fileName)) registerAssetRecord(fileName, './' + it.path.split('/').map(encodeURIComponent).join('/'), fileName.split('.').pop(), it.path); } } }
         } catch (_) {}
-
-        if (!usedTree) {
-          await scanFolderContentsRecursive('assets', headers, br, 0);
-          await scanFolderContentsRecursive('', headers, br, 0);
-        }
+        if (!usedTree) { await scanFolderContentsRecursive('assets', headers, br, 0); await scanFolderContentsRecursive('', headers, br, 0); }
       }
-      APP.renderAssetTray();
-      APP.xrUI?.refreshAssets();
+      APP.renderAssetTray(); APP.xrUI?.refreshAssets();
     };
 
     APP.equipRobotFromAsset = async function equipRobotFromAsset(url, name = '') {
-      if (!APP.bot?.loadRobotModel) {
-        APP.ui.toast('Robot loader unavailable.');
-        return { ok: false };
-      }
+      if (!APP.bot?.loadRobotModel) { APP.ui.toast('Robot loader unavailable.'); return { ok: false }; }
       return await APP.bot.loadRobotModel(url, name);
     };
 
     APP.renderAssetTray = function renderAssetTray() {
-      const container = document.getElementById('asset-tray-list');
-      if (!container) return;
-      const all = [
-        ...Array.from(APP.importedGLBs.values()).map(r => ({ ...r, kind: '3D GLB', isGlb: true })),
-        ...Array.from(APP.importedSplats.values()).map(r => ({ ...r, kind: 'Splat' })),
-        ...Array.from(APP.importedImages.values()).map(r => ({ ...r, kind: 'Image' })),
-        ...Array.from(APP.importedVideos.values()).map(r => ({ ...r, kind: 'Video' }))
-      ];
-      if (!all.length) {
-        container.innerHTML = `<div style="grid-column:1/-1;color:var(--muted);font-size:13px;">No assets cached yet. Import local files or place assets inside <code>/assets/</code> in your repo.</div>`;
-        return;
-      }
+      const container = document.getElementById('asset-tray-list'); if (!container) return;
+      const all = [...Array.from(APP.importedGLBs.values()).map(r => ({ ...r, kind: '3D GLB', isGlb: true })), ...Array.from(APP.importedSplats.values()).map(r => ({ ...r, kind: 'Splat' })), ...Array.from(APP.importedImages.values()).map(r => ({ ...r, kind: 'Image' })), ...Array.from(APP.importedVideos.values()).map(r => ({ ...r, kind: 'Video' }))];
+      if (!all.length) { container.innerHTML = `<div style="grid-column:1/-1;color:var(--muted);font-size:13px;">No assets cached yet. Import local files or place assets inside <code>/assets/</code> in your repo.</div>`; return; }
       container.innerHTML = '';
       for (const a of all) {
-        const card = document.createElement('div');
-        card.className = 'glass';
-        card.style.cssText = 'display:flex;flex-direction:column;gap:6px;padding:10px;border-radius:10px;overflow:hidden;';
+        const card = document.createElement('div'); card.className = 'glass'; card.style.cssText = 'display:flex;flex-direction:column;gap:6px;padding:10px;border-radius:10px;overflow:hidden;';
         card.innerHTML = `<span style="font-size:10px;color:var(--accent);text-transform:uppercase;font-weight:700;">${a.kind}</span><span style="font-size:12px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${a.relPath || a.name}">${a.name}</span><span style="font-size:9.5px;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${a.relPath || ''}</span>`;
-        const row = document.createElement('div');
-        row.style.cssText = 'display:flex;gap:5px;flex-wrap:wrap;margin-top:2px;';
-        const spBtn = document.createElement('button');
-        spBtn.className = 'btn active';
-        spBtn.style.cssText = 'flex:1;justify-content:center;padding:5px 7px;font-size:11px;';
-        spBtn.textContent = 'Spawn';
-        spBtn.onclick = () => { APP.spawnAsset(a.url || a.cleanName); APP.ui.closeModals(); };
-        row.appendChild(spBtn);
-        if (a.isGlb) {
-          const rbBtn = document.createElement('button');
-          rbBtn.className = 'btn';
-          rbBtn.style.cssText = 'flex:1;justify-content:center;padding:5px 7px;font-size:11px;border-color:rgba(56,189,248,0.55);color:#bae6fd;';
-          rbBtn.textContent = 'Use as Robot';
-          rbBtn.onclick = async () => { await APP.equipRobotFromAsset(a.url, a.name); APP.ui.closeModals(); };
-          row.appendChild(rbBtn);
-        }
-        card.appendChild(row);
-        container.appendChild(card);
+        const row = document.createElement('div'); row.style.cssText = 'display:flex;gap:5px;flex-wrap:wrap;margin-top:2px;';
+        const spBtn = document.createElement('button'); spBtn.className = 'btn active'; spBtn.style.cssText = 'flex:1;justify-content:center;padding:5px 7px;font-size:11px;'; spBtn.textContent = 'Spawn'; spBtn.onclick = () => { APP.spawnAsset(a.url || a.cleanName); APP.ui.closeModals(); }; row.appendChild(spBtn);
+        if (a.isGlb) { const rbBtn = document.createElement('button'); rbBtn.className = 'btn'; rbBtn.style.cssText = 'flex:1;justify-content:center;padding:5px 7px;font-size:11px;border-color:rgba(56,189,248,0.55);color:#bae6fd;'; rbBtn.textContent = 'Use as Robot'; rbBtn.onclick = async () => { await APP.equipRobotFromAsset(a.url, a.name); APP.ui.closeModals(); }; row.appendChild(rbBtn); }
+        card.appendChild(row); container.appendChild(card);
       }
     };
 
     document.getElementById('btn-refresh-assets').onclick = () => APP.scanRepoAssets();
     document.getElementById('local-asset-input').addEventListener('change', (e) => {
       const files = Array.from(e.target.files || []);
-      for (const f of files) {
-        const url = URL.createObjectURL(f);
-        registerAssetRecord(f.name, url, f.name.split('.').pop(), f.name);
-      }
-      e.target.value = '';
-      APP.renderAssetTray();
-      APP.xrUI?.refreshAssets();
-      APP.ui.toast(`Imported ${files.length} local asset(s).`);
+      for (const f of files) { const url = URL.createObjectURL(f); registerAssetRecord(f.name, url, f.name.split('.').pop(), f.name); }
+      e.target.value = ''; APP.renderAssetTray(); APP.xrUI?.refreshAssets(); APP.ui.toast(`Imported ${files.length} local asset(s).`);
     });
 
     APP.spawnAsset = async function spawnAsset(queryName, opts = {}) {
-      const rawInput = String(queryName || '').trim();
-      const rawBase = rawInput.replace(/\.[^.]+$/, '');
-      const key = rawBase.toLowerCase();
+      const rawInput = String(queryName || '').trim(), rawBase = rawInput.replace(/\.[^.]+$/, ''), key = rawBase.toLowerCase();
       const findIn = (map) => map.get(rawInput.toLowerCase()) || map.get(key) || Array.from(map.values()).find(r => r.url === rawInput || r.cleanName === key || r.cleanName.includes(key));
-
-      let glbRec = findIn(APP.importedGLBs);
-      let imgRec = findIn(APP.importedImages);
-      let vidRec = findIn(APP.importedVideos);
-      let splatRec = findIn(APP.importedSplats);
-
+      let glbRec = findIn(APP.importedGLBs), imgRec = findIn(APP.importedImages), vidRec = findIn(APP.importedVideos), splatRec = findIn(APP.importedSplats);
       if (splatRec) {
         if (splatRec.relPath?.includes('splat/scenes') && APP._inst1?.loadSplatWorldScene) return await APP._inst1.loadSplatWorldScene(splatRec.url);
         if (APP._inst1?.spawnVsplatModel) return await APP._inst1.spawnVsplatModel(splatRec.url);
       }
-
       if (!glbRec && !imgRec && !vidRec && key) {
         const directUrl = /^(https?:|blob:|data:|\.\/)/i.test(rawInput);
         if (directUrl) {
-          const ext = (rawInput.split('?')[0].split('.').pop() || '').toLowerCase();
-          const rec = { name: rawInput.split('/').pop(), cleanName: key, url: rawInput, ext };
-          if (ASSET_EXT_GLB.test(rawInput)) glbRec = rec;
-          else if (ASSET_EXT_IMG.test(rawInput)) imgRec = rec;
-          else if (ASSET_EXT_VID.test(rawInput)) vidRec = rec;
+          const ext = (rawInput.split('?')[0].split('.').pop() || '').toLowerCase(), rec = { name: rawInput.split('/').pop(), cleanName: key, url: rawInput, ext };
+          if (ASSET_EXT_GLB.test(rawInput)) glbRec = rec; else if (ASSET_EXT_IMG.test(rawInput)) imgRec = rec; else if (ASSET_EXT_VID.test(rawInput)) vidRec = rec;
         } else {
-          const namesToTry = rawBase === key ? [key] : [rawBase, key];
-          const probeExts = [];
-          for (const nm of namesToTry) {
-            const enc = encodeURIComponent(nm);
-            probeExts.push(
-              { path: `./assets/glb/${enc}.glb`, type: 'glb' }, { path: `./assets/glb/${enc}.gltf`, type: 'glb' },
-              { path: `./assets/${enc}.glb`, type: 'glb' }, { path: `./assets/${enc}.gltf`, type: 'glb' },
-              { path: `./${enc}.glb`, type: 'glb' },
-              { path: `./assets/360/${enc}.jpg`, type: 'img' }, { path: `./assets/360/${enc}.png`, type: 'img' },
-              { path: `./assets/360/${enc}.webp`, type: 'img' }, { path: `./assets/${enc}.png`, type: 'img' },
-              { path: `./assets/${enc}.jpg`, type: 'img' }, { path: `./assets/${enc}.jpeg`, type: 'img' },
-              { path: `./assets/${enc}.webp`, type: 'img' }, { path: `./assets/${enc}.mp4`, type: 'vid' },
-              { path: `./assets/${enc}.webm`, type: 'vid' }
-            );
-          }
-          const checks = await Promise.all(probeExts.map(async (c) => (await probeAssetExists(c.path)) ? c : null));
-          const found = checks.find(Boolean);
-          if (found) {
-            const rec = { name: decodeURIComponent(found.path.split('/').pop()), cleanName: key, url: found.path, ext: found.type };
-            if (found.type === 'glb') glbRec = rec; else if (found.type === 'img') imgRec = rec; else vidRec = rec;
-          }
+          const namesToTry = rawBase === key ? [key] : [rawBase, key], probeExts = [];
+          for (const nm of namesToTry) { const enc = encodeURIComponent(nm); probeExts.push({ path: `./assets/glb/${enc}.glb`, type: 'glb' }, { path: `./assets/glb/${enc}.gltf`, type: 'glb' }, { path: `./assets/${enc}.glb`, type: 'glb' }, { path: `./assets/${enc}.gltf`, type: 'glb' }, { path: `./${enc}.glb`, type: 'glb' }, { path: `./assets/360/${enc}.jpg`, type: 'img' }, { path: `./assets/360/${enc}.png`, type: 'img' }, { path: `./assets/360/${enc}.webp`, type: 'img' }, { path: `./assets/${enc}.png`, type: 'img' }, { path: `./assets/${enc}.jpg`, type: 'img' }, { path: `./assets/${enc}.jpeg`, type: 'img' }, { path: `./assets/${enc}.webp`, type: 'img' }, { path: `./assets/${enc}.mp4`, type: 'vid' }, { path: `./assets/${enc}.webm`, type: 'vid' }); }
+          const checks = await Promise.all(probeExts.map(async (c) => (await probeAssetExists(c.path)) ? c : null)), found = checks.find(Boolean);
+          if (found) { const rec = { name: decodeURIComponent(found.path.split('/').pop()), cleanName: key, url: found.path, ext: found.type }; if (found.type === 'glb') glbRec = rec; else if (found.type === 'img') imgRec = rec; else vidRec = rec; }
         }
       }
-
       const spawnPos = opts.position || APP.getSpawnPosition(1.15, true);
-
       if (glbRec) {
         return new Promise((resolve) => {
           APP.ui.setStatus(`Loading ${glbRec.name}...`, 'busy');
           gltfLoader.load(glbRec.url, (gltf) => {
             try {
-              const group = new THREE.Group();
-              const model = gltf.scene || gltf.scenes?.[0];
-              if (!model) throw new Error('GLB contained no scene.');
-              group.add(model);
-
-              group.updateMatrixWorld(true);
+              const group = new THREE.Group(), model = gltf.scene || gltf.scenes?.[0]; if (!model) throw new Error('GLB contained no scene.');
+              group.add(model); group.updateMatrixWorld(true);
               const box = new THREE.Box3().setFromObject(model);
               if (!box.isEmpty() && isFinite(box.min.y)) {
-                const size = new THREE.Vector3(); box.getSize(size);
-                const maxDim = Math.max(size.x, size.y, size.z) || 1;
-                model.scale.multiplyScalar((opts.targetSize || 0.52) / maxDim);
-                group.updateMatrixWorld(true);
+                const size = new THREE.Vector3(); box.getSize(size); const maxDim = Math.max(size.x, size.y, size.z) || 1;
+                model.scale.multiplyScalar((opts.targetSize || 0.52) / maxDim); group.updateMatrixWorld(true);
                 const box2 = new THREE.Box3().setFromObject(model);
-                if (!box2.isEmpty() && isFinite(box2.min.y)) {
-                  model.position.y -= box2.min.y;
-                  const center = new THREE.Vector3(); box2.getCenter(center);
-                  model.position.x -= center.x; model.position.z -= center.z;
-                }
+                if (!box2.isEmpty() && isFinite(box2.min.y)) { model.position.y -= box2.min.y; const center = new THREE.Vector3(); box2.getCenter(center); model.position.x -= center.x; model.position.z -= center.z; }
               }
-
-              group.position.copy(spawnPos);
-              if (opts.gravity !== false) group.position.y = Math.max(group.position.y, 0.04);
-
-              const ent = APP.registerEntity(group, {
-                name: glbRec.cleanName,
-                category: 'asset_glb',
-                physics: { gravity: opts.gravity !== false, enabled: true }
-              });
-              try {
-                if (APP.visual?.applyDissolveShader) APP.visual.applyDissolveShader(group, 'materialize');
-                else if (typeof APP.materializeObject === 'function') APP.materializeObject(group);
-              } catch (_) {}
-              APP.emit('entity:created', ent);
-              if (APP.bot?.onEntityCreated) APP.bot.onEntityCreated(ent);
-              APP.ui.setStatus('Ready', 'ok');
-              resolve({ ok: true, entity: ent });
-            } catch (procErr) {
-              APP.ui.setStatus('Asset process error', 'err');
-              resolve({ ok: false, error: procErr.message });
-            }
-          }, undefined, (err) => {
-            APP.ui.setStatus('Asset load error', 'err');
-            resolve({ ok: false, error: `Failed to load ${glbRec.name}: ${err?.message || err}` });
-          });
+              group.position.copy(spawnPos); if (opts.gravity !== false) group.position.y = Math.max(group.position.y, 0.04);
+              const ent = APP.registerEntity(group, { name: glbRec.cleanName, category: 'asset_glb', physics: { gravity: opts.gravity !== false, enabled: true } });
+              try { if (APP.visual?.applyDissolveShader) APP.visual.applyDissolveShader(group, 'materialize'); else if (typeof APP.materializeObject === 'function') APP.materializeObject(group); } catch (_) {}
+              APP.emit('entity:created', ent); if (APP.bot?.onEntityCreated) APP.bot.onEntityCreated(ent); APP.ui.setStatus('Ready', 'ok'); resolve({ ok: true, entity: ent });
+            } catch (procErr) { APP.ui.setStatus('Asset process error', 'err'); resolve({ ok: false, error: procErr.message }); }
+          }, undefined, (err) => { APP.ui.setStatus('Asset load error', 'err'); resolve({ ok: false, error: `Failed to load ${glbRec.name}: ${err?.message || err}` }); });
         });
       }
-
       if (imgRec) {
         try {
-          const loader = new THREE.TextureLoader(); loader.setCrossOrigin('anonymous');
-          const tex = await loader.loadAsync(imgRec.url); tex.colorSpace = THREE.SRGBColorSpace;
-          const aspect = (tex.image?.width || 1) / (tex.image?.height || 1), h = 0.55, w = h * aspect;
-          const group = new THREE.Group();
-          const mesh = new THREE.Mesh(new THREE.PlaneGeometry(w, h), new THREE.MeshBasicMaterial({ map: tex, side: THREE.DoubleSide, transparent: true }));
-          mesh.position.y = h * 0.5 + 0.15; group.add(mesh); group.position.copy(spawnPos);
+          const loader = new THREE.TextureLoader(); loader.setCrossOrigin('anonymous'); const tex = await loader.loadAsync(imgRec.url); tex.colorSpace = THREE.SRGBColorSpace;
+          const aspect = (tex.image?.width || 1) / (tex.image?.height || 1), h = 0.55, w = h * aspect, group = new THREE.Group();
+          const mesh = new THREE.Mesh(new THREE.PlaneGeometry(w, h), new THREE.MeshBasicMaterial({ map: tex, side: THREE.DoubleSide, transparent: true })); mesh.position.y = h * 0.5 + 0.15; group.add(mesh); group.position.copy(spawnPos);
           const ent = APP.registerEntity(group, { name: imgRec.cleanName, category: 'asset_image', physics: { enabled: false, gravity: false } });
-          if (APP.visual?.applyDissolveShader) APP.visual.applyDissolveShader(group, 'materialize');
-          APP.emit('entity:created', ent);
-          if (APP.bot?.onEntityCreated) APP.bot.onEntityCreated(ent);
+          if (APP.visual?.applyDissolveShader) APP.visual.applyDissolveShader(group, 'materialize'); APP.emit('entity:created', ent); if (APP.bot?.onEntityCreated) APP.bot.onEntityCreated(ent);
           return { ok: true, entity: ent };
         } catch (err) { return { ok: false, error: `Failed to load image ${imgRec.name}: ${err.message}` }; }
       }
-
       if (vidRec) {
         try {
-          const video = document.createElement('video');
-          video.src = vidRec.url; video.crossOrigin = 'anonymous'; video.loop = true; video.muted = false; video.playsInline = true;
+          const video = document.createElement('video'); video.src = vidRec.url; video.crossOrigin = 'anonymous'; video.loop = true; video.muted = false; video.playsInline = true;
           await video.play().catch(() => { video.muted = true; return video.play().catch(() => {}); });
-          const tex = new THREE.VideoTexture(video); tex.colorSpace = THREE.SRGBColorSpace;
-          const group = new THREE.Group();
-          const mesh = new THREE.Mesh(new THREE.PlaneGeometry(0.8, 0.45), new THREE.MeshBasicMaterial({ map: tex, side: THREE.DoubleSide }));
-          mesh.position.y = 0.45; group.add(mesh); group.position.copy(spawnPos);
+          const tex = new THREE.VideoTexture(video); tex.colorSpace = THREE.SRGBColorSpace; const group = new THREE.Group();
+          const mesh = new THREE.Mesh(new THREE.PlaneGeometry(0.8, 0.45), new THREE.MeshBasicMaterial({ map: tex, side: THREE.DoubleSide })); mesh.position.y = 0.45; group.add(mesh); group.position.copy(spawnPos);
           const ent = APP.registerEntity(group, { name: vidRec.cleanName, category: 'asset_video', physics: { enabled: false, gravity: false } });
-          if (APP.visual?.applyDissolveShader) APP.visual.applyDissolveShader(group, 'materialize');
-          APP.emit('entity:created', ent);
-          if (APP.bot?.onEntityCreated) APP.bot.onEntityCreated(ent);
+          if (APP.visual?.applyDissolveShader) APP.visual.applyDissolveShader(group, 'materialize'); APP.emit('entity:created', ent); if (APP.bot?.onEntityCreated) APP.bot.onEntityCreated(ent);
           return { ok: true, entity: ent };
         } catch (err) { return { ok: false, error: `Failed to load video ${vidRec.name}: ${err.message}` }; }
       }
-
       return { ok: false, error: `Asset "${queryName}" not found in repo /assets/ or local imports.` };
     };
     APP.spawnAssetByName = APP.spawnAsset;
@@ -2896,83 +2008,36 @@
     // 12. LOW-LATENCY VOICE COMMAND PIPELINE
     // =========================================================================
     const HALLUCINATIONS = ['gracias', 'subtitulos', 'subtítulos', 'thank you for watching', 'thanks for watching', 'subscribe', 'amara.org', 'mbc', 'you', '.'];
-    function isPhantomTranscript(text) {
-      const t = APP.normalizeText(text);
-      return !t || t.length < 2 || HALLUCINATIONS.some(h => t === APP.normalizeText(h));
-    }
-
+    function isPhantomTranscript(text) { const t = APP.normalizeText(text); return !t || t.length < 2 || HALLUCINATIONS.some(h => t === APP.normalizeText(h)); }
     let recognition = null, whisperRecorder = null, whisperStream = null, _speechCommitTimer = null, _lastCommittedVoice = '', _lastCommittedAt = 0;
 
     APP.speakTTS = function speakTTS(text) {
       if (!text || !('speechSynthesis' in window)) return;
-      try {
-        window.speechSynthesis.cancel();
-        const u = new SpeechSynthesisUtterance(text);
-        u.lang = /[\u0600-\u06FF]/.test(text) ? 'ar-SA' : (APP.lang || 'en-US');
-        u.rate = 1.05;
-        APP.isSpeakingTTS = true; APP.ttsSpeaking = true;
-        u.onend = () => { setTimeout(() => { APP.isSpeakingTTS = false; APP.ttsSpeaking = false; }, 220); };
-        u.onerror = () => { APP.isSpeakingTTS = false; APP.ttsSpeaking = false; };
-        window.speechSynthesis.speak(u);
-      } catch (_) { APP.isSpeakingTTS = false; APP.ttsSpeaking = false; }
+      try { window.speechSynthesis.cancel(); const u = new SpeechSynthesisUtterance(text); u.lang = /[\u0600-\u06FF]/.test(text) ? 'ar-SA' : (APP.lang || 'en-US'); u.rate = 1.05; APP.isSpeakingTTS = true; APP.ttsSpeaking = true; u.onend = () => { setTimeout(() => { APP.isSpeakingTTS = false; APP.ttsSpeaking = false; }, 220); }; u.onerror = () => { APP.isSpeakingTTS = false; APP.ttsSpeaking = false; }; window.speechSynthesis.speak(u); } catch (_) { APP.isSpeakingTTS = false; APP.ttsSpeaking = false; }
     };
 
     APP.toggleMic = async function toggleMic(forceState) {
       const target = typeof forceState === 'boolean' ? forceState : !APP.micActive;
-      APP.micActive = target;
-      syncCoreHUD();
-      APP.emit('mic:changed', APP.micActive);
+      APP.micActive = target; syncCoreHUD(); APP.emit('mic:changed', APP.micActive);
       if (APP.toolbar?.syncState) APP.toolbar.syncState();
-
-      if (APP.ai?.isLiveModelSelected?.() && APP.bot?.setLiveMic) {
-        await APP.bot.setLiveMic(APP.micActive);
-        return APP.micActive;
-      }
-
+      if (APP.ai?.isLiveModelSelected?.() && APP.bot?.setLiveMic) { await APP.bot.setLiveMic(APP.micActive); return APP.micActive; }
       const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
       if (APP.micActive) {
         if (SpeechRec) {
-          recognition = new SpeechRec();
-          recognition.lang = APP.lang || 'en-US';
-          recognition.continuous = true;
-          recognition.interimResults = true;
+          recognition = new SpeechRec(); recognition.lang = APP.lang || 'en-US'; recognition.continuous = true; recognition.interimResults = true;
           recognition.onresult = (ev) => {
-            const res = ev.results[ev.results.length - 1];
-            const transcript = (res[0]?.transcript || '').trim();
+            const res = ev.results[ev.results.length - 1], transcript = (res[0]?.transcript || '').trim();
             if (!transcript || isPhantomTranscript(transcript)) return;
-            if (APP.isSpeakingTTS || APP.botSpeaking) {
-              APP.bot?.interruptSpeech?.();
-              try { window.speechSynthesis?.cancel?.(); } catch (_) {}
-              APP.isSpeakingTTS = false;
-            }
+            if (APP.isSpeakingTTS || APP.botSpeaking) { APP.bot?.interruptSpeech?.(); try { window.speechSynthesis?.cancel?.(); } catch (_) {} APP.isSpeakingTTS = false; }
             clearTimeout(_speechCommitTimer);
-            const commit = (txt) => {
-              const now = Date.now();
-              if (txt === _lastCommittedVoice && now - _lastCommittedAt < 1500) return;
-              _lastCommittedVoice = txt; _lastCommittedAt = now;
-              APP.executeCommand(txt, 'voice');
-            };
-            if (res.isFinal) {
-              commit(transcript);
-            } else {
-              _speechCommitTimer = setTimeout(() => commit(transcript), 340);
-            }
+            const commit = (txt) => { const now = Date.now(); if (txt === _lastCommittedVoice && now - _lastCommittedAt < 1500) return; _lastCommittedVoice = txt; _lastCommittedAt = now; APP.executeCommand(txt, 'voice'); };
+            if (res.isFinal) commit(transcript); else _speechCommitTimer = setTimeout(() => commit(transcript), 340);
           };
-          recognition.onerror = (e) => {
-            if (e.error === 'not-allowed') {
-              APP.ui.toast('Microphone permission denied.');
-              APP.micActive = false; syncCoreHUD(); APP.emit('mic:changed', false);
-            }
-          };
+          recognition.onerror = (e) => { if (e.error === 'not-allowed') { APP.ui.toast('Microphone permission denied.'); APP.micActive = false; syncCoreHUD(); APP.emit('mic:changed', false); } };
           recognition.onend = () => { if (APP.micActive) { try { recognition.start(); } catch (_) {} } };
-          try { recognition.start(); APP.ui.toast(`Mic ON (${APP.lang})`); }
-          catch (e) { APP.ui.toast(`Mic error: ${e.message}`); }
-        } else if (APP.ai?.keys?.groq) {
-          await startGroqWhisperLoop();
-        } else {
-          APP.micActive = false; syncCoreHUD(); APP.emit('mic:changed', false);
-          APP.ui.toast('SpeechRecognition unavailable; enter a Groq key for Whisper fallback.');
-        }
+          try { recognition.start(); APP.ui.toast(`Mic ON (${APP.lang})`); } catch (e) { APP.ui.toast(`Mic error: ${e.message}`); }
+        } else if (APP.ai?.keys?.groq) await startGroqWhisperLoop();
+        else { APP.micActive = false; syncCoreHUD(); APP.emit('mic:changed', false); APP.ui.toast('SpeechRecognition unavailable; enter a Groq key for Whisper fallback.'); }
       } else {
         clearTimeout(_speechCommitTimer);
         if (recognition) { try { recognition.stop(); } catch (_) {} recognition = null; }
@@ -2987,97 +2052,50 @@
     async function startGroqWhisperLoop() {
       try {
         whisperStream = await navigator.mediaDevices.getUserMedia({ audio: true });
-        const ctx = new (window.AudioContext || window.webkitAudioContext)();
-        const src = ctx.createMediaStreamSource(whisperStream);
-        const analyser = ctx.createAnalyser(); analyser.fftSize = 512; src.connect(analyser);
+        const ctx = new (window.AudioContext || window.webkitAudioContext)(), src = ctx.createMediaStreamSource(whisperStream), analyser = ctx.createAnalyser(); analyser.fftSize = 512; src.connect(analyser);
         const buf = new Float32Array(analyser.fftSize);
-
         const recordChunk = () => {
           if (!APP.micActive || !whisperStream) { ctx.close(); return; }
-          let peakRMS = 0; const chunks = [];
-          whisperRecorder = new MediaRecorder(whisperStream);
+          let peakRMS = 0; const chunks = []; whisperRecorder = new MediaRecorder(whisperStream);
           whisperRecorder.ondataavailable = (e) => { if (e.data.size > 0) chunks.push(e.data); };
-          const meter = setInterval(() => {
-            analyser.getFloatTimeDomainData(buf);
-            let sum = 0; for (let i = 0; i < buf.length; i++) sum += buf[i] * buf[i];
-            const rms = Math.sqrt(sum / buf.length);
-            APP.micLevel = Math.min(1, rms * 5); peakRMS = Math.max(peakRMS, rms);
-          }, 50);
-
+          const meter = setInterval(() => { analyser.getFloatTimeDomainData(buf); let sum = 0; for (let i = 0; i < buf.length; i++) sum += buf[i] * buf[i]; const rms = Math.sqrt(sum / buf.length); APP.micLevel = Math.min(1, rms * 5); peakRMS = Math.max(peakRMS, rms); }, 50);
           whisperRecorder.onstop = async () => {
             clearInterval(meter);
             if (peakRMS > 0.018 && !APP.isSpeakingTTS && !APP.botSpeaking && chunks.length) {
-              const blob = new Blob(chunks, { type: 'audio/webm' });
-              const fd = new FormData();
-              fd.append('file', blob, 'speech.webm'); fd.append('model', 'whisper-large-v3-turbo');
-              fd.append('language', APP.lang.startsWith('ar') ? 'ar' : 'en');
-              try {
-                const res = await fetch('https://api.groq.com/openai/v1/audio/transcriptions', {
-                  method: 'POST', headers: { Authorization: `Bearer ${APP.ai.keys.groq}` }, body: fd
-                });
-                const data = await res.json();
-                if (data.text && !isPhantomTranscript(data.text)) APP.executeCommand(data.text.trim(), 'whisper');
-              } catch (_) {}
+              const fd = new FormData(); fd.append('file', new Blob(chunks, { type: 'audio/webm' }), 'speech.webm'); fd.append('model', 'whisper-large-v3-turbo'); fd.append('language', APP.lang.startsWith('ar') ? 'ar' : 'en');
+              try { const res = await fetch('https://api.groq.com/openai/v1/audio/transcriptions', { method: 'POST', headers: { Authorization: `Bearer ${APP.ai.keys.groq}` }, body: fd }); const data = await res.json(); if (data.text && !isPhantomTranscript(data.text)) APP.executeCommand(data.text.trim(), 'whisper'); } catch (_) {}
             }
             if (APP.micActive) recordChunk();
           };
-          whisperRecorder.start();
-          setTimeout(() => { if (whisperRecorder && whisperRecorder.state === 'recording') whisperRecorder.stop(); }, 1300);
+          whisperRecorder.start(); setTimeout(() => { if (whisperRecorder && whisperRecorder.state === 'recording') whisperRecorder.stop(); }, 1300);
         };
-        recordChunk();
-        APP.ui.toast(`Groq Whisper Mic ON (${APP.lang})`);
-      } catch (err) {
-        APP.micActive = false; syncCoreHUD(); APP.ui.toast(`Whisper Mic Error: ${err.message}`);
-      }
+        recordChunk(); APP.ui.toast(`Groq Whisper Mic ON (${APP.lang})`);
+      } catch (err) { APP.micActive = false; syncCoreHUD(); APP.ui.toast(`Whisper Mic Error: ${err.message}`); }
     }
 
     // =========================================================================
     // 13. CONTINUOUS SLIDER COMMAND ROUTER
     // =========================================================================
     APP.executeCommand = async function executeCommand(rawText, source = 'text') {
-      const text = String(rawText || '').trim();
-      if (!text) return;
+      const text = String(rawText || '').trim(); if (!text) return;
       APP.ui.toast(`> "${text}"`);
-
       const norm = APP.normalizeText(text);
       if (norm === 'clear all' || norm === 'امسح الكل') { APP.clearAllEntities(); return; }
-
       const w = APP.instWeight;
       if (w >= 100) {
         const bestAb = APP.findInstructionMatch(text);
-        if (bestAb) {
-          APP.ui.setStatus(`Running ${bestAb.id}...`, 'busy');
-          await APP.runAbility(bestAb, text);
-          APP.ui.setStatus('Ready (100% Instructions)', 'ok');
-        } else {
-          APP.ui.toast('100% Instructions mode: no matching @ability found. Slide toward AI for infinite creation.');
-        }
+        if (bestAb) { APP.ui.setStatus(`Running ${bestAb.id}...`, 'busy'); await APP.runAbility(bestAb, text); APP.ui.setStatus('Ready (100% Instructions)', 'ok'); }
+        else APP.ui.toast('100% Instructions mode: no matching @ability found.');
         return;
       }
-
       if (w >= 70) {
         const bestAb = APP.findInstructionMatch(text);
-        if (bestAb) {
-          APP.ui.setStatus(`Running ${bestAb.id} (${w}% Inst)...`, 'busy');
-          await APP.runAbility(bestAb, text);
-          APP.ui.setStatus('Ready', 'ok');
-          return;
-        }
+        if (bestAb) { APP.ui.setStatus(`Running ${bestAb.id} (${w}% Inst)...`, 'busy'); await APP.runAbility(bestAb, text); APP.ui.setStatus('Ready', 'ok'); return; }
       }
-
-      if (w > 0) {
-        const isDirectUtility = /^(make.*pen|give.*pen|drawing gravity|toggle drawing gravity|جاذبية الرسم|spawn |احضر |جيبلي |open portal|show.*portal|افتح بوابة|اظهر بوابة)/i.test(norm);
-        if (isDirectUtility) {
-          const matched = await APP.runInstructionMatch(text);
-          if (matched) return;
-        }
+      if (w > 0 && /^(make.*pen|give.*pen|drawing gravity|toggle drawing gravity|جاذبية الرسم|spawn |احضر |جيبلي |open portal|show.*portal|افتح بوابة|اظهر بوابة)/i.test(norm)) {
+        const matched = await APP.runInstructionMatch(text); if (matched) return;
       }
-
-      if (!APP.ai || typeof APP.ai.runTurn !== 'function') {
-        APP.ui.toast('AI module (ai_models.txt) not loaded yet.');
-        return;
-      }
-
+      if (!APP.ai || typeof APP.ai.runTurn !== 'function') { APP.ui.toast('AI module (ai_models.txt) not loaded yet.'); return; }
       await APP.ai.runTurn(text, { ignoreInstructions: w <= 0, instWeight: w, source });
     };
 
@@ -3085,27 +2103,18 @@
     // 14. POSE, REAL RIGIDBODY STEPPING (CANNON-ES) & XR PLANE COLLISIONS
     // =========================================================================
     APP.updateHeadPose = function updateHeadPose() {
-      if (renderer.xr.isPresenting && typeof renderer.xr.updateCamera === 'function') {
-        try { renderer.xr.updateCamera(camera); } catch (_) {}
-      }
+      if (renderer.xr.isPresenting && typeof renderer.xr.updateCamera === 'function') { try { renderer.xr.updateCamera(camera); } catch (_) {} }
       const activeCam = renderer.xr.isPresenting ? renderer.xr.getCamera() : camera;
       activeCam.updateMatrixWorld(true);
-      activeCam.getWorldPosition(APP.headPos);
-      activeCam.getWorldQuaternion(APP.headQuat);
+      activeCam.getWorldPosition(APP.headPos); activeCam.getWorldQuaternion(APP.headQuat);
       APP.headFwd.set(0, 0, -1).applyQuaternion(APP.headQuat).normalize();
     };
 
-    const xrRaycaster = new THREE.Raycaster();
-    const _handVelTmp = new THREE.Vector3();
-
+    const xrRaycaster = new THREE.Raycaster(), _handVelTmp = new THREE.Vector3();
     function updateSlotVelocity(slot, dt) {
       if (!slot.active) { slot.hasPrevPos = false; slot.vel.set(0, 0, 0); return; }
       if (!slot.hasPrevPos) { slot.prevPos.copy(slot.pos); slot.hasPrevPos = true; slot.vel.set(0, 0, 0); return; }
-      if (dt > 1e-4) {
-        _handVelTmp.subVectors(slot.pos, slot.prevPos).divideScalar(dt);
-        if (_handVelTmp.lengthSq() > 144) _handVelTmp.setLength(12);
-        slot.vel.lerp(_handVelTmp, 0.45);
-      }
+      if (dt > 1e-4) { _handVelTmp.subVectors(slot.pos, slot.prevPos).divideScalar(dt); if (_handVelTmp.lengthSq() > 144) _handVelTmp.setLength(12); slot.vel.lerp(_handVelTmp, 0.45); }
       slot.prevPos.copy(slot.pos);
     }
 
@@ -3115,89 +2124,45 @@
         APP.hands.left.hasPrevPos = false; APP.hands.right.hasPrevPos = false;
         APP.hands.left.rayLine.visible = false; APP.hands.right.rayLine.visible = false;
         APP.hands.left.hitDot.visible = false; APP.hands.right.hitDot.visible = false;
-        APP.hands.dhand.active = true;
-        updateSlotVelocity(APP.hands.dhand, dt);
+        APP.hands.dhand.active = true; updateSlotVelocity(APP.hands.dhand, dt);
         return;
       }
-      APP.hands.dhand.active = false;
-      APP.hands.dhand.hasPrevPos = false;
-
+      APP.hands.dhand.active = false; APP.hands.dhand.hasPrevPos = false;
       for (const entry of xrControllers) {
         const slot = APP.hands[entry.getHandedness()] || APP.hands.right;
         const prevPinch = slot.pinching, prevGrip = slot.gripping, prevTrig = slot.trigger;
-
-        const jIndex = entry.hand?.joints?.['index-finger-tip'];
-        const handTrackedNow = !!(jIndex && jIndex.visible);
-
+        const jIndex = entry.hand?.joints?.['index-finger-tip'], handTrackedNow = !!(jIndex && jIndex.visible);
         if (handTrackedNow) {
-          const jWrist = entry.hand.joints['wrist'], jThumb = entry.hand.joints['thumb-tip'];
-          const jMid = entry.hand.joints['middle-finger-tip'], jRing = entry.hand.joints['ring-finger-tip'], jPinky = entry.hand.joints['pinky-finger-tip'];
+          const jWrist = entry.hand.joints['wrist'], jThumb = entry.hand.joints['thumb-tip'], jMid = entry.hand.joints['middle-finger-tip'], jRing = entry.hand.joints['ring-finger-tip'], jPinky = entry.hand.joints['pinky-finger-tip'];
           slot.active = true; slot.isHand = true; slot.isController = false;
           jIndex.getWorldPosition(slot.fingerTips.index);
-          if (jThumb) jThumb.getWorldPosition(slot.fingerTips.thumb);
-          if (jMid) jMid.getWorldPosition(slot.fingerTips.middle);
-          if (jRing) jRing.getWorldPosition(slot.fingerTips.ring);
-          if (jPinky) jPinky.getWorldPosition(slot.fingerTips.pinky);
+          if (jThumb) jThumb.getWorldPosition(slot.fingerTips.thumb); if (jMid) jMid.getWorldPosition(slot.fingerTips.middle);
+          if (jRing) jRing.getWorldPosition(slot.fingerTips.ring); if (jPinky) jPinky.getWorldPosition(slot.fingerTips.pinky);
           if (jWrist) { jWrist.getWorldPosition(slot.wristPos); jWrist.getWorldQuaternion(slot.quat); }
-
           slot.pos.lerpVectors(slot.fingerTips.index, slot.fingerTips.thumb, 0.5);
-          if (entry.ctrl && entry.ctrl.visible) {
-            entry.ctrl.updateMatrixWorld(true);
-            entry.ctrl.getWorldPosition(slot.rayOrigin);
-            entry.ctrl.getWorldQuaternion(slot.rayQuat);
-            slot.dir.set(0, 0, -1).applyQuaternion(slot.rayQuat).normalize();
-            slot.rayDir.copy(slot.dir);
-          } else {
-            slot.rayOrigin.copy(slot.pos); slot.rayQuat.copy(slot.quat);
-            slot.dir.set(0, 0, -1).applyQuaternion(slot.quat).normalize();
-            slot.rayDir.copy(slot.dir);
-          }
-
-          const pinchDist = slot.fingerTips.index.distanceTo(slot.fingerTips.thumb);
-          slot.pinching = pinchDist < 0.028 || isSelectDown[entry.idx];
+          if (entry.ctrl && entry.ctrl.visible) { entry.ctrl.updateMatrixWorld(true); entry.ctrl.getWorldPosition(slot.rayOrigin); entry.ctrl.getWorldQuaternion(slot.rayQuat); slot.dir.set(0, 0, -1).applyQuaternion(slot.rayQuat).normalize(); slot.rayDir.copy(slot.dir); }
+          else { slot.rayOrigin.copy(slot.pos); slot.rayQuat.copy(slot.quat); slot.dir.set(0, 0, -1).applyQuaternion(slot.quat).normalize(); slot.rayDir.copy(slot.dir); }
+          slot.pinching = slot.fingerTips.index.distanceTo(slot.fingerTips.thumb) < 0.028 || isSelectDown[entry.idx];
           slot.trigger = slot.pinching;
           slot.gripping = (slot.fingerTips.middle.distanceTo(slot.wristPos) < 0.085) || isSqueezeDown[entry.idx];
         } else if (entry.ctrl && (entry.ctrl.visible || slot.active)) {
           slot.isHand = false; slot.isController = true; slot.active = true;
-          entry.ctrl.updateMatrixWorld(true);
-          entry.ctrl.getWorldPosition(slot.pos);
-          entry.ctrl.getWorldQuaternion(slot.quat);
-          slot.rayQuat.copy(slot.quat);
-          slot.dir.set(0, 0, -1).applyQuaternion(slot.quat).normalize();
-          slot.rayOrigin.copy(slot.pos); slot.rayDir.copy(slot.dir);
-
+          entry.ctrl.updateMatrixWorld(true); entry.ctrl.getWorldPosition(slot.pos); entry.ctrl.getWorldQuaternion(slot.quat);
+          slot.rayQuat.copy(slot.quat); slot.dir.set(0, 0, -1).applyQuaternion(slot.quat).normalize(); slot.rayOrigin.copy(slot.pos); slot.rayDir.copy(slot.dir);
           const src = slot.gamepad;
-          const btnTrig = !!(src?.buttons?.[0] && (src.buttons[0].pressed || src.buttons[0].value > 0.35));
-          const btnGrip = !!(src?.buttons?.[1] && (src.buttons[1].pressed || src.buttons[1].value > 0.35));
-          slot.trigger = btnTrig || isSelectDown[entry.idx];
+          slot.trigger = !!(src?.buttons?.[0] && (src.buttons[0].pressed || src.buttons[0].value > 0.35)) || isSelectDown[entry.idx];
           slot.pinching = slot.trigger;
-          slot.gripping = btnGrip || isSqueezeDown[entry.idx];
+          slot.gripping = !!(src?.buttons?.[1] && (src.buttons[1].pressed || src.buttons[1].value > 0.35)) || isSqueezeDown[entry.idx];
         }
-
         updateSlotVelocity(slot, dt);
-        slot.justPinched = slot.pinching && !prevPinch;
-        slot.justTriggered = slot.trigger && !prevTrig;
-        slot.justGripped = slot.gripping && !prevGrip;
-
+        slot.justPinched = slot.pinching && !prevPinch; slot.justTriggered = slot.trigger && !prevTrig; slot.justGripped = slot.gripping && !prevGrip;
         if (slot.active && (entry.ctrl?.visible || !slot.isHand)) {
-          let beamLen = 3.0, hitPoint = null;
-          xrRaycaster.set(slot.rayOrigin, slot.rayDir);
-          const targets = [
-            ...Array.from(APP.pokeTargets).filter(isObjVisible),
-            ...APP.entities.filter(e => e && e.group?.parent && e.grabbable && !e._drawingInProgress && !e._drawingLocked && isObjVisible(e.group)).map(e => e.group)
-          ];
-          if (targets.length) {
-            const hits = xrRaycaster.intersectObjects(targets, true).filter(h => h.object !== slot.rayLine && h.object !== slot.hitDot);
-            if (hits.length && hits[0].distance < 5.0) { beamLen = Math.max(0.05, hits[0].distance); hitPoint = hits[0].point; }
-          }
-
-          slot.rayLine.visible = true;
-          slot.rayLine.position.copy(slot.rayOrigin); slot.rayLine.quaternion.copy(slot.rayQuat); slot.rayLine.scale.set(1, 1, beamLen);
+          let beamLen = 3.0, hitPoint = null; xrRaycaster.set(slot.rayOrigin, slot.rayDir);
+          const targets = [...Array.from(APP.pokeTargets).filter(isObjVisible), ...APP.entities.filter(e => e && e.group?.parent && e.grabbable && !e._drawingInProgress && !e._drawingLocked && isObjVisible(e.group)).map(e => e.group)];
+          if (targets.length) { const hits = xrRaycaster.intersectObjects(targets, true).filter(h => h.object !== slot.rayLine && h.object !== slot.hitDot); if (hits.length && hits[0].distance < 5.0) { beamLen = Math.max(0.05, hits[0].distance); hitPoint = hits[0].point; } }
+          slot.rayLine.visible = true; slot.rayLine.position.copy(slot.rayOrigin); slot.rayLine.quaternion.copy(slot.rayQuat); slot.rayLine.scale.set(1, 1, beamLen);
           if (hitPoint) { slot.hitDot.visible = true; slot.hitDot.position.copy(hitPoint); } else slot.hitDot.visible = false;
-        } else {
-          slot.rayLine.visible = false; slot.hitDot.visible = false;
-        }
-
+        } else { slot.rayLine.visible = false; slot.hitDot.visible = false; }
         if (slot.active) {
           const poked = (slot.justTriggered || slot.justPinched) ? tryPoke3D(slot.rayOrigin, slot.rayDir, slot) : false;
           const isDrawMode = !!(APP.drawingEnabled || APP.toolbar?.vrDraw?.enabled);
@@ -3212,14 +2177,10 @@
       if (!frame || !frame.detectedPlanes || !refSpace) return;
       APP.planes = [];
       for (const xrPlane of frame.detectedPlanes) {
-        const pose = frame.getPose(xrPlane.planeSpace, refSpace);
-        if (!pose) continue;
-        const m = new THREE.Matrix4().fromArray(pose.transform.matrix);
-        const pos = new THREE.Vector3().setFromMatrixPosition(m);
-        const quat = new THREE.Quaternion().setFromRotationMatrix(m);
+        const pose = frame.getPose(xrPlane.planeSpace, refSpace); if (!pose) continue;
+        const m = new THREE.Matrix4().fromArray(pose.transform.matrix), pos = new THREE.Vector3().setFromMatrixPosition(m), quat = new THREE.Quaternion().setFromRotationMatrix(m);
         const normal = new THREE.Vector3(0, 1, 0).applyQuaternion(quat).normalize();
-        const pts = xrPlane.polygon.map(p => new THREE.Vector3(p.x, 0, p.z).applyMatrix4(m));
-        const box = new THREE.Box3().setFromPoints(pts);
+        const pts = xrPlane.polygon.map(p => new THREE.Vector3(p.x, 0, p.z).applyMatrix4(m)), box = new THREE.Box3().setFromPoints(pts);
         box.min.y -= 0.03; box.max.y += 0.03;
         APP.planes.push({ semantic: xrPlane.semanticLabel || xrPlane.orientation || 'surface', orientation: xrPlane.orientation, pos, normal, box });
       }
@@ -3233,87 +2194,30 @@
         tableSig = sig;
         if (tableBody) { try { physicsWorld.removeBody(tableBody); } catch (_) {} tableBody = null; }
         if (T) {
-          const w = Math.max(0.1, T.maxX - T.minX), d = Math.max(0.1, T.maxZ - T.minZ);
-          const h = Math.max(0.04, (T.topY - (T.bottomY ?? T.topY - 0.06)));
+          const w = Math.max(0.1, T.maxX - T.minX), d = Math.max(0.1, T.maxZ - T.minZ), h = Math.max(0.04, (T.topY - (T.bottomY ?? T.topY - 0.06)));
           tableBody = new CANNON.Body({ mass: 0, material: physDefaultMat });
           tableBody.addShape(new CANNON.Box(new CANNON.Vec3(w * 0.5, h * 0.5, d * 0.5)));
           tableBody.position.set((T.minX + T.maxX) * 0.5, T.topY - h * 0.5, (T.minZ + T.maxZ) * 0.5);
           physicsWorld.addBody(tableBody);
         }
       }
-
       if (APP.xrMode !== 'none') {
         const horiz = APP.planes.filter(p => p.orientation === 'horizontal' && p.pos.y > 0.12);
-        while (xrPlaneBodies.length > horiz.length) {
-          const b = xrPlaneBodies.pop();
-          try { physicsWorld.removeBody(b); } catch (_) {}
-        }
+        while (xrPlaneBodies.length > horiz.length) { const b = xrPlaneBodies.pop(); try { physicsWorld.removeBody(b); } catch (_) {} }
         for (let i = 0; i < horiz.length; i++) {
-          const p = horiz[i];
-          const hx = Math.max(0.08, (p.box.max.x - p.box.min.x) * 0.5);
-          const hz = Math.max(0.08, (p.box.max.z - p.box.min.z) * 0.5);
+          const p = horiz[i], hx = Math.max(0.08, (p.box.max.x - p.box.min.x) * 0.5), hz = Math.max(0.08, (p.box.max.z - p.box.min.z) * 0.5);
           let b = xrPlaneBodies[i];
-          if (!b) {
-            b = new CANNON.Body({ mass: 0, material: physDefaultMat });
-            b.addShape(new CANNON.Box(new CANNON.Vec3(hx, 0.025, hz)));
-            physicsWorld.addBody(b);
-            xrPlaneBodies.push(b);
-          } else {
-            b.shapes[0].halfExtents.set(hx, 0.025, hz);
-            b.shapes[0].updateConvexPolyhedronRepresentation?.();
-            b.updateBoundingRadius();
-          }
+          if (!b) { b = new CANNON.Body({ mass: 0, material: physDefaultMat }); b.addShape(new CANNON.Box(new CANNON.Vec3(hx, 0.025, hz))); physicsWorld.addBody(b); xrPlaneBodies.push(b); }
+          else { b.shapes[0].halfExtents.set(hx, 0.025, hz); b.shapes[0].updateConvexPolyhedronRepresentation?.(); b.updateBoundingRadius(); }
           b.position.set((p.box.min.x + p.box.max.x) * 0.5, p.pos.y - 0.025, (p.box.min.z + p.box.max.z) * 0.5);
         }
       } else if (xrPlaneBodies.length) {
-        while (xrPlaneBodies.length) {
-          const b = xrPlaneBodies.pop();
-          try { physicsWorld.removeBody(b); } catch (_) {}
-        }
-      }
-    }
-
-    const _capSeg = new THREE.Vector3(), _capToC = new THREE.Vector3(), _capClosest = new THREE.Vector3(), _objCenter = new THREE.Vector3();
-
-    function pushDynamicEntityOutsideRobotCapsules(ent, caps) {
-      if (!caps || !caps.length || !ent?.group) return;
-      if (ent.isHeld || ent.heldByBot || APP.ik?.isTargetObject?.(ent)) return;
-      const b = APP.bvh?.getEntityBoundsWorld?.(ent);
-      const rad = b ? Math.min(0.28, b.radius) : (ent.physics?.radius || 0.08);
-      if (b) _objCenter.set(b.center[0], b.center[1], b.center[2]);
-      else ent.group.getWorldPosition(_objCenter);
-
-      let pushed = false;
-      for (let i = 0; i < caps.length; i++) {
-        const cap = caps[i];
-        if (cap.part && /arm|hand|wrist|finger|elbow/i.test(cap.part)) continue;
-        _capSeg.subVectors(cap.b, cap.a);
-        const lenSq = _capSeg.lengthSq();
-        if (lenSq < 1e-8) _capClosest.copy(cap.a);
-        else _capClosest.copy(cap.a).addScaledVector(_capSeg, Math.max(0, Math.min(1, _capToC.subVectors(_objCenter, cap.a).dot(_capSeg) / lenSq)));
-
-        _capToC.subVectors(_objCenter, _capClosest);
-        const minR = cap.r + rad + 0.008;
-        const dSq = _capToC.lengthSq();
-        if (dSq < minR * minR) {
-          if (dSq > 1e-8) _capToC.divideScalar(Math.sqrt(dSq));
-          else _capToC.set(0, 0, 1);
-          if (ent.physics?.grounded && _capToC.y < 0) _capToC.y = 0;
-          if (_capToC.lengthSq() > 1e-8) _capToC.normalize();
-          const pen = minR - Math.sqrt(dSq);
-          ent.group.position.addScaledVector(_capToC, pen);
-          _objCenter.addScaledVector(_capToC, pen);
-          pushed = true;
-        }
-      }
-      if (pushed) {
-        ent.group.updateMatrixWorld(true);
-        syncGroupToCannonBody(ent, true);
+        while (xrPlaneBodies.length) { const b = xrPlaneBodies.pop(); try { physicsWorld.removeBody(b); } catch (_) {} }
       }
     }
 
     function stepPhysics(dt) {
-      // 1. Update hand-held transforms
+      // 1. Update user-hand held transforms
       for (const key of ['left', 'right', 'dhand']) {
         const slot = APP.hands[key];
         if (slot.active && slot.heldEntity) {
@@ -3333,15 +2237,10 @@
 
       syncStaticEnvColliders();
 
-      const robotCaps = APP.ik?.getRobotBodyCapsules?.() || null;
-      const nowMs = performance.now();
-
       // 2. Run entity custom hooks & sync Three.js -> Cannon before step
       for (let i = 0; i < APP.entities.length; i++) {
         const ent = APP.entities[i];
-        if (typeof ent.onUpdate === 'function') {
-          try { ent.onUpdate(dt, ent); } catch (err) { console.error('[Entity onUpdate Error]', ent.name, err); }
-        }
+        if (typeof ent.onUpdate === 'function') { try { ent.onUpdate(dt, ent); } catch (err) { console.error('[Entity onUpdate Error]', ent.name, err); } }
         if (ent._drawingInProgress || ent._drawingLocked || ent.meta?.verletRope) continue;
         if (!ent.physics.enabled) continue;
 
@@ -3372,12 +2271,8 @@
             body.updateMassProperties();
             body.collisionResponse = true;
             body.wakeUp();
-            if (ent.physics.vel) {
-              body.velocity.set(ent.physics.vel.x, ent.physics.vel.y, ent.physics.vel.z);
-            }
-            if (ent.physics.angVel) {
-              body.angularVelocity.set(ent.physics.angVel.x, ent.physics.angVel.y, ent.physics.angVel.z);
-            }
+            if (ent.physics.vel) body.velocity.set(ent.physics.vel.x, ent.physics.vel.y, ent.physics.vel.z);
+            if (ent.physics.angVel) body.angularVelocity.set(ent.physics.angVel.x, ent.physics.angVel.y, ent.physics.angVel.z);
             syncGroupToCannonBody(ent, true);
             ent.physics._lastSyncedVel.copy(ent.physics.vel);
             continue;
@@ -3395,11 +2290,14 @@
 
         if (ent.meta?.isStatic) continue;
 
+        // While robot hand is actively wrapping onto this specific target, ignore only robot hands (group 4) while keeping body/legs (group 2) 100% solid!
+        const skipHandContact = !!(APP.ik?.isHandGraspingEntity?.(ent));
+        const wantMask = skipHandContact ? ~4 : -1;
+        if (body.collisionFilterMask !== wantMask) body.collisionFilterMask = wantMask;
+
         const posMoved = ent.group.position.distanceToSquared(ent.physics._lastSyncedPos) > 1e-6;
         const quatDot = Math.abs(ent.group.quaternion.dot(ent.physics._lastSyncedQuat));
-        if (posMoved || quatDot < 0.99995) {
-          syncGroupToCannonBody(ent, true);
-        }
+        if (posMoved || quatDot < 0.99995) syncGroupToCannonBody(ent, true);
 
         if (ent.physics.vel.distanceToSquared(ent.physics._lastSyncedVel) > 1e-4) {
           body.velocity.set(ent.physics.vel.x, ent.physics.vel.y, ent.physics.vel.z);
@@ -3407,32 +2305,20 @@
           ent.physics._lastSyncedVel.copy(ent.physics.vel);
         }
 
-        const rotSt = ent.group.userData?._handRotState;
-        if (rotSt && rotSt.angVel.lengthSq() > 0.02) {
-          body.angularVelocity.x += rotSt.angVel.x;
-          body.angularVelocity.y += rotSt.angVel.y;
-          body.angularVelocity.z += rotSt.angVel.z;
-          rotSt.angVel.set(0, 0, 0);
-          body.wakeUp();
-        }
-
         const isSmall = !!(ent.meta?.tubePointsLocal?.length || ent.meta?.halfHeight < 0.05);
         if (!ent.physics.gravity) {
-          body.linearDamping = 0.65;
-          body.angularDamping = 0.65;
-          if (body.sleepState !== CANNON.Body.SLEEPING) {
-            body.force.y += body.mass * 9.81;
-          }
+          body.linearDamping = 0.65; body.angularDamping = 0.65;
+          if (body.sleepState !== CANNON.Body.SLEEPING) body.force.y += body.mass * 9.81;
         } else {
           body.linearDamping = isSmall ? 0.16 : 0.06;
           body.angularDamping = isSmall ? 0.28 : 0.16;
         }
       }
 
-      // 3. Step real physics world (fixed 60Hz substeps for rock-solid stacking & compound collisions)
+      // 3. Step real physics world (robot's 15 kinematic colliders collide natively inside Cannon-es!)
       physicsWorld.step(1 / 60, Math.min(dt, 0.05), 5);
 
-      // 4. Sync Cannon -> Three.js & check robot torso/leg capsules
+      // 4. Sync Cannon -> Three.js cleanly (ZERO teleport-fighting!)
       for (let i = 0; i < APP.entities.length; i++) {
         const ent = APP.entities[i];
         if (ent.isHeld || ent.heldByBot || ent._drawingInProgress || ent._drawingLocked || ent.meta?.verletRope || ent.meta?.isStatic) continue;
@@ -3443,10 +2329,6 @@
         if (b.angularVelocity.lengthSquared() > 400) b.angularVelocity.scale(20 / b.angularVelocity.length(), b.angularVelocity);
 
         syncCannonBodyToGroup(ent);
-
-        if (robotCaps && (!ent._robReleaseMs || nowMs - ent._robReleaseMs > 750)) {
-          pushDynamicEntityOutsideRobotCapsules(ent, robotCaps);
-        }
       }
     }
 
@@ -3458,20 +2340,13 @@
     const _visCam = new THREE.PerspectiveCamera(86, VIS_W / VIS_H, 0.04, 80);
     const _visPixels = new Uint8Array(VIS_W * VIS_H * 4);
     const _visCanvas = document.createElement('canvas'); _visCanvas.width = VIS_W; _visCanvas.height = VIS_H;
-    const _visCtx = _visCanvas.getContext('2d');
-    const _visImgData = _visCtx.createImageData(VIS_W, VIS_H);
-    const _visFallbackBg = new THREE.Color(0x334155);
-    const _visClearColor = new THREE.Color(), _visViewport = new THREE.Vector4(), _visScissor = new THREE.Vector4();
-    const _visFillHemi = new THREE.HemisphereLight(0xe2e8f0, 0x475569, 1.35);
-    const _visFillDir = new THREE.DirectionalLight(0xffffff, 1.05);
+    const _visCtx = _visCanvas.getContext('2d'), _visImgData = _visCtx.createImageData(VIS_W, VIS_H);
+    const _visFallbackBg = new THREE.Color(0x334155), _visClearColor = new THREE.Color(), _visViewport = new THREE.Vector4(), _visScissor = new THREE.Vector4();
+    const _visFillHemi = new THREE.HemisphereLight(0xe2e8f0, 0x475569, 1.35), _visFillDir = new THREE.DirectionalLight(0xffffff, 1.05);
     _visFillDir.position.set(1.5, 3.5, 2.5);
-    const _visLookTmp = new THREE.Vector3();
-    const _visFwdTmp = new THREE.Vector3();
+    const _visLookTmp = new THREE.Vector3(), _visFwdTmp = new THREE.Vector3();
     const _SRGB_LUT = new Uint8Array(256);
-    for (let i = 0; i < 256; i++) {
-      const lin = i / 255;
-      _SRGB_LUT[i] = Math.max(0, Math.min(255, Math.round((lin <= 0.0031308 ? lin * 12.92 : 1.055 * Math.pow(lin, 1 / 2.4) - 0.055) * 255)));
-    }
+    for (let i = 0; i < 256; i++) { const lin = i / 255; _SRGB_LUT[i] = Math.max(0, Math.min(255, Math.round((lin <= 0.0031308 ? lin * 12.92 : 1.055 * Math.pow(lin, 1 / 2.4) - 0.055) * 255))); }
     let _lastVisionRenderMs = 0;
 
     function _renderVisionPass(fromRobotEye = false) {
@@ -3479,80 +2354,38 @@
       if (fromRobotEye && APP.ik?.getEyeTransform) {
         if (APP.ik.getEyeTransform(_visCam.position, _visLookTmp)) {
           _visFwdTmp.subVectors(_visLookTmp, _visCam.position);
-          if (_visFwdTmp.lengthSq() > 1e-5) {
-            _visFwdTmp.normalize();
-            _visCam.position.addScaledVector(_visFwdTmp, 0.07);
-          }
-          _visCam.lookAt(_visLookTmp);
-          usedEye = true;
+          if (_visFwdTmp.lengthSq() > 1e-5) { _visFwdTmp.normalize(); _visCam.position.addScaledVector(_visFwdTmp, 0.07); }
+          _visCam.lookAt(_visLookTmp); usedEye = true;
         }
       }
-      if (!usedEye) {
-        APP.updateHeadPose();
-        _visCam.position.copy(APP.headPos);
-        _visCam.quaternion.copy(APP.headQuat);
-      }
-      _visCam.fov = usedEye ? 88 : Math.max(76, camera.fov || 76);
-      _visCam.aspect = VIS_W / VIS_H;
-      _visCam.updateProjectionMatrix();
+      if (!usedEye) { APP.updateHeadPose(); _visCam.position.copy(APP.headPos); _visCam.quaternion.copy(APP.headQuat); }
+      _visCam.fov = usedEye ? 88 : Math.max(76, camera.fov || 76); _visCam.aspect = VIS_W / VIS_H; _visCam.updateProjectionMatrix();
 
-      const prevXR = renderer.xr.enabled;
-      const prevDPR = renderer.getPixelRatio();
-      const prevTarget = renderer.getRenderTarget();
-      const prevShadow = renderer.shadowMap.enabled;
-      const prevTone = renderer.toneMapping;
-      const prevBg = scene.background;
-      const prevAlpha = renderer.getClearAlpha();
-      const prevScissorTest = renderer.getScissorTest();
-      renderer.getClearColor(_visClearColor);
-      renderer.getViewport(_visViewport);
-      renderer.getScissor(_visScissor);
+      const prevXR = renderer.xr.enabled, prevDPR = renderer.getPixelRatio(), prevTarget = renderer.getRenderTarget(), prevShadow = renderer.shadowMap.enabled, prevTone = renderer.toneMapping, prevBg = scene.background, prevAlpha = renderer.getClearAlpha(), prevScissorTest = renderer.getScissorTest();
+      renderer.getClearColor(_visClearColor); renderer.getViewport(_visViewport); renderer.getScissor(_visScissor);
 
       let addedHemi = false, addedDir = false;
       try {
-        renderer.xr.enabled = false;
-        renderer.shadowMap.enabled = false;
-        renderer.toneMapping = THREE.NoToneMapping;
-        if (!scene.background) scene.background = _visFallbackBg;
-        renderer.setClearColor(scene.background || _visFallbackBg, 1);
+        renderer.xr.enabled = false; renderer.shadowMap.enabled = false; renderer.toneMapping = THREE.NoToneMapping;
+        if (!scene.background) scene.background = _visFallbackBg; renderer.setClearColor(scene.background || _visFallbackBg, 1);
         if (!_visFillHemi.parent) { scene.add(_visFillHemi); addedHemi = true; }
         if (!_visFillDir.parent) { scene.add(_visFillDir); addedDir = true; }
-
-        renderer.setPixelRatio(1);
-        renderer.setRenderTarget(_visRT);
-        renderer.setScissorTest(false);
-        renderer.clear(true, true, true);
-        renderer.render(scene, _visCam);
-        renderer.readRenderTargetPixels(_visRT, 0, 0, VIS_W, VIS_H, _visPixels);
-      } catch (_) {
-        return APP.latestVisionB64 || null;
-      } finally {
-        if (addedHemi) scene.remove(_visFillHemi);
-        if (addedDir) scene.remove(_visFillDir);
-        renderer.setPixelRatio(prevDPR);
-        renderer.setRenderTarget(prevTarget);
-        renderer.setViewport(_visViewport);
-        renderer.setScissor(_visScissor);
-        renderer.setScissorTest(prevScissorTest);
-        renderer.xr.enabled = prevXR;
-        renderer.shadowMap.enabled = prevShadow;
-        renderer.toneMapping = prevTone;
-        scene.background = prevBg;
-        renderer.setClearColor(_visClearColor, prevAlpha);
+        renderer.setPixelRatio(1); renderer.setRenderTarget(_visRT); renderer.setScissorTest(false); renderer.clear(true, true, true);
+        renderer.render(scene, _visCam); renderer.readRenderTargetPixels(_visRT, 0, 0, VIS_W, VIS_H, _visPixels);
+      } catch (_) { return APP.latestVisionB64 || null; }
+      finally {
+        if (addedHemi) scene.remove(_visFillHemi); if (addedDir) scene.remove(_visFillDir);
+        renderer.setPixelRatio(prevDPR); renderer.setRenderTarget(prevTarget); renderer.setViewport(_visViewport); renderer.setScissor(_visScissor);
+        renderer.setScissorTest(prevScissorTest); renderer.xr.enabled = prevXR; renderer.shadowMap.enabled = prevShadow; renderer.toneMapping = prevTone;
+        scene.background = prevBg; renderer.setClearColor(_visClearColor, prevAlpha);
       }
 
-      let lumaSum = 0;
-      const totalPx = VIS_W * VIS_H;
-      for (let i = 0; i < totalPx * 4; i += 16) {
-        lumaSum += _SRGB_LUT[_visPixels[i]] * 0.299 + _SRGB_LUT[_visPixels[i + 1]] * 0.587 + _SRGB_LUT[_visPixels[i + 2]] * 0.114;
-      }
-      const meanLuma = lumaSum / (totalPx / 4);
-      const boost = meanLuma > 2 && meanLuma < 62 ? THREE.MathUtils.clamp(76 / meanLuma, 1.0, 2.6) : 1.0;
-
+      let lumaSum = 0; const totalPx = VIS_W * VIS_H;
+      for (let i = 0; i < totalPx * 4; i += 16) lumaSum += _SRGB_LUT[_visPixels[i]] * 0.299 + _SRGB_LUT[_visPixels[i + 1]] * 0.587 + _SRGB_LUT[_visPixels[i + 2]] * 0.114;
+      const meanLuma = lumaSum / (totalPx / 4), boost = meanLuma > 2 && meanLuma < 62 ? THREE.MathUtils.clamp(76 / meanLuma, 1.0, 2.6) : 1.0;
       const dst = _visImgData.data;
       for (let y = 0; y < VIS_H; y++) {
-        const s = (VIS_H - 1 - y) * VIS_W * 4;
-        const d = y * VIS_W * 4;
+        const s = (VIS_H - 1 - y) * VIS_W * 4, d = y * VIS_W * 4;
         for (let x = 0; x < VIS_W * 4; x += 4) {
           dst[d + x] = Math.min(255, Math.round(_SRGB_LUT[_visPixels[s + x]] * boost));
           dst[d + x + 1] = Math.min(255, Math.round(_SRGB_LUT[_visPixels[s + x + 1]] * boost));
@@ -3562,38 +2395,24 @@
       }
       _visCtx.putImageData(_visImgData, 0, 0);
       const b64 = _visCanvas.toDataURL('image/jpeg', 0.72).split(',')[1];
-      APP.latestVisionB64 = b64;
-      _lastVisionRenderMs = performance.now();
+      APP.latestVisionB64 = b64; _lastVisionRenderMs = performance.now();
       return b64;
     }
 
     APP.captureVisionFrame = function captureVisionFrame(force = false, fromRobotEye = false) {
-      const now = performance.now();
-      const minCacheMs = force ? 220 : 800;
-      if (APP.latestVisionB64 && now - _lastVisionRenderMs < minCacheMs) {
-        return APP.latestVisionB64;
-      }
-      if (renderer.xr.isPresenting) {
-        APP._visionCaptureWanted = true;
-        APP._visionFromRobotEye = !!fromRobotEye;
-        return APP.latestVisionB64 || null;
-      }
+      const now = performance.now(), minCacheMs = force ? 220 : 800;
+      if (APP.latestVisionB64 && now - _lastVisionRenderMs < minCacheMs) return APP.latestVisionB64;
+      if (renderer.xr.isPresenting) { APP._visionCaptureWanted = true; APP._visionFromRobotEye = !!fromRobotEye; return APP.latestVisionB64 || null; }
       return _renderVisionPass(!!fromRobotEye);
     };
     APP.captureVisionFrame._isCoreWebXRSafe = true;
 
     APP.captureVisionFrameAsync = function captureVisionFrameAsync(force = true, fromRobotEye = false) {
       const now = performance.now();
-      if (!force && APP.latestVisionB64 && now - _lastVisionRenderMs < 550) {
-        return Promise.resolve(APP.latestVisionB64);
-      }
-      if (!renderer.xr.isPresenting) {
-        return Promise.resolve(_renderVisionPass(!!fromRobotEye));
-      }
+      if (!force && APP.latestVisionB64 && now - _lastVisionRenderMs < 550) return Promise.resolve(APP.latestVisionB64);
+      if (!renderer.xr.isPresenting) return Promise.resolve(_renderVisionPass(!!fromRobotEye));
       return new Promise((resolve) => {
-        APP._visionCaptureWanted = true;
-        APP._visionFromRobotEye = !!fromRobotEye;
-        APP._visionWaiters.push(resolve);
+        APP._visionCaptureWanted = true; APP._visionFromRobotEye = !!fromRobotEye; APP._visionWaiters.push(resolve);
         setTimeout(() => resolve(APP.latestVisionB64 || null), 90);
       });
     };
@@ -3628,15 +2447,11 @@
       }
 
       renderer.render(scene, camera);
-
-      APP.hands.dhand.justPinched = false;
-      APP.hands.dhand.justTriggered = false;
-      APP.hands.dhand.justGripped = false;
+      APP.hands.dhand.justPinched = false; APP.hands.dhand.justTriggered = false; APP.hands.dhand.justGripped = false;
     });
 
     window.addEventListener('resize', () => {
-      camera.aspect = window.innerWidth / window.innerHeight;
-      camera.updateProjectionMatrix();
+      camera.aspect = window.innerWidth / window.innerHeight; camera.updateProjectionMatrix();
       renderer.setSize(window.innerWidth, window.innerHeight);
     });
 
@@ -3645,3 +2460,4 @@
   </script>
 </body>
 </html>
+
