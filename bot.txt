@@ -1,12 +1,11 @@
 
-
 # ======================================================================
-# bot.txt — Embodied Mixed Reality Being (Core Hub, BVH & Lifecycle v2.3)
+# bot.txt — Embodied Mixed Reality Being (Core Hub, BVH & Lifecycle v2.4)
 # ======================================================================
 
 @ability: robot_companion_sphere
 @autorun
-@desc: Core hub for Embodied Mixed Reality virtual being (zero-alloc somatic self-model, xCOM balance & momentum tracking, 7-stage behavioral cycle store, fast BVH geometry & shape/container solver, smart object resolver, live room & user-hand radar, adaptive learner store, universal GLB avatar loader, precision stacking helper, unified frame loop, and public APIs).
+@desc: Core hub for Embodied Mixed Reality virtual being (zero-alloc somatic self-model, xCOM balance & momentum tracking, 7-stage behavioral cycle store, fast BVH geometry & interior-aware shape/container solver, Cannon-es body sync, smart object resolver, live room & user-hand radar, adaptive learner store, universal GLB/GLTF/VRM avatar loader, precision stacking helper, unified frame loop, and public APIs).
 @match: robot | xbot | change robot | choose robot | load robot | walk | turn around | turn left | turn right | come here | come close | follow | stop following | handshake | shake hands | lean | sit | crouch | kneel | lay down | stand up | point | show me | wave | dance | grab | pick up | take | put down | hand me | give me | toss | throw | kick | release | drop | relax | reset robot | ik handles | copy me | hang | mount | rotate | wheel | swap | inspect | الروبوت | امش | امشي | تعال | اتبعني | صافحني | استدر | اجلس | استلق | أشر | لوح | امسك | خذ | اعطني | اترك | اركل | غير الروبوت
 @code:
 (function () {
@@ -34,7 +33,7 @@
   const personality = { raw: '', name: 'Atlas', liveVoice: 'Aoede', ttsPitch: 1.0, ttsRate: 1.06 };
 
   const embodiedSelf = {
-    version: 'embodied-being-v12.0',
+    version: 'embodied-being-v12.1',
     initialized: false,
     lastUpdateMs: 0,
     body: {
@@ -568,7 +567,6 @@
     };
   }
 
-  // Wait accurately until physical task settles (no arbitrary 240ms cutoff!)
   function awaitActionOutcome(epoch, maxWaitMs = 9000, waitForSettle = true) {
     return new Promise((resolve) => {
       const start = performance.now();
@@ -589,14 +587,18 @@
         );
         const doneWaiting = !waitForSettle || !stillMyEpoch || !busy || (now - start) >= maxWaitMs;
         if (doneWaiting) {
+          const validHeld = (slot) => (slot?.obj && getEntRoot(slot.obj)?.parent && slot.obj.heldByBot) ? (slot.obj.name || slot.obj.id) : null;
+          const validShared = (robot.held.left.sharedObj && getEntRoot(robot.held.left.sharedObj)?.parent && robot.held.left.sharedObj.heldByBot)
+            ? (robot.held.left.sharedObj.name || robot.held.left.sharedObj.id)
+            : null;
           resolve({
             settled: !busy || !stillMyEpoch,
             superseded: !stillMyEpoch,
             in_progress: busy && stillMyEpoch,
             timed_out: (now - start) >= maxWaitMs && busy && stillMyEpoch,
-            robot_holding_left: robot.held.left.obj ? (robot.held.left.obj.name || robot.held.left.obj.id) : null,
-            robot_holding_right: robot.held.right.obj ? (robot.held.right.obj.name || robot.held.right.obj.id) : null,
-            robot_holding_2h: robot.held.left.sharedObj ? (robot.held.left.sharedObj.name || robot.held.left.sharedObj.id) : null,
+            robot_holding_left: validHeld(robot.held.left),
+            robot_holding_right: validHeld(robot.held.right),
+            robot_holding_2h: validShared,
             posture: embodiedDeterminePosture(),
             mode: robot.mode,
             robot_pos: [Number(robot.worldPos.x.toFixed(2)), 0, Number(robot.worldPos.z.toFixed(2))],
@@ -717,8 +719,21 @@
     return ent;
   }
 
+  function syncEntityPhysicsBody(ent, zeroVelocities = false) {
+    const body = ent?.physics?.body, root = getEntRoot(ent);
+    if (!body || !root) return;
+    body.position.set(root.position.x, root.position.y, root.position.z);
+    body.quaternion.set(root.quaternion.x, root.quaternion.y, root.quaternion.z, root.quaternion.w);
+    if (zeroVelocities) {
+      body.velocity.set(0, 0, 0);
+      body.angularVelocity.set(0, 0, 0);
+      ent.physics.vel?.set?.(0, 0, 0);
+      ent.physics.angVel?.set?.(0, 0, 0);
+    }
+    body.wakeUp?.();
+  }
+
   let bvhFrameGen = 0, _frameRigidsGen = -1, _frameRigidsList = [], _frameInterGen = -1, _frameInterList = [];
-  // True for any object that is part of the robot's own body, so the robot never picks up or targets itself.
   function isRobotOwnedGroup(g) {
     const rm = APP.robotModel;
     if (!rm || !g) return false;
@@ -748,31 +763,36 @@
   function isEntityHeldByRobot(ent) {
     if (!ent) return false;
     if (APP.hands?.left?.heldEntity === ent || APP.hands?.right?.heldEntity === ent || APP.hands?.dhand?.heldEntity === ent) return false;
-    const hb = ent.heldBy;
-    if (hb === 'robot' || hb === 'robot_left' || hb === 'robot_right') return true;
-    if (hb && hb !== 'robot' && hb !== 'robot_left' && hb !== 'robot_right') return false;
-    return !!(ent.heldByBot && (robot.held.left.obj === ent || robot.held.right.obj === ent || robot.held.left.sharedObj === ent || robot.held.right.sharedObj === ent));
+    if (!ent.group?.parent) return false;
+    const inSlot = (robot.held.left.obj === ent || robot.held.right.obj === ent || robot.held.left.sharedObj === ent || robot.held.right.sharedObj === ent);
+    if (inSlot) return true;
+    // Clean up any stale robot-held marker so robot never claims it is holding an object when its hand slot is empty
+    if (ent.heldBy === 'robot' || ent.heldBy === 'robot_left' || ent.heldBy === 'robot_right') {
+      ent.heldBy = null;
+      ent.heldByBot = false;
+      ent.isHeld = false;
+    } else if (ent.heldByBot) {
+      ent.heldByBot = false;
+    }
+    return false;
   }
   APP.isHeldByRobot = isEntityHeldByRobot;
 
+  // True ONLY when the entity is currently held, mounted, or actively inside the hand's final close/wrap grasp.
+  // NEVER true just because the robot is walking toward it, so body capsules/Cannon-es still collide cleanly!
   function isRobotTargetEntity(ent) {
     if (!ent) return false;
     if (isEntityHeldByRobot(ent)) return true;
-    if (robot.handTasks?.left?.targetObj === ent || robot.handTasks?.right?.targetObj === ent) return true;
-    if (robot.handTasks?.left?.placeTargetObj === ent || robot.handTasks?.right?.placeTargetObj === ent) return true;
-    if (robot.bimanual?.active && (robot.bimanual.obj === ent || robot.bimanual.placeTargetObj === ent)) return true;
-    if (robot.walkTarget?.active && robot.walkTarget.targetObj === ent) return true;
-    if (robot.pendingUseTask?.obj === ent || robot.pendingPullTask?.obj === ent || robot.mountTask?.obj === ent) return true;
-    if (robot.droppedTrack?.obj === ent) return true;
-    if (robot.activeGoal?.targetId && robot.activeGoal.targetId === ent.id) {
-      const gt = String(robot.activeGoal.type || '').toLowerCase();
-      if (/pick|grab|take|get|fetch|lift|hold|touch|place|put|stack|hand|give|use|move/.test(gt)) return true;
-    }
+    if (robot.mountTask?.ent === ent || robot.mountTask?.obj === ent) return true;
+    const tL = robot.handTasks?.left, tR = robot.handTasks?.right;
+    if (tL?.targetObj === ent && (tL.phase === 'close' || tL.phase === 'wrap' || tL.phase === 'await_release')) return true;
+    if (tR?.targetObj === ent && (tR.phase === 'close' || tR.phase === 'wrap' || tR.phase === 'await_release')) return true;
+    if (robot.bimanual?.active && robot.bimanual.obj === ent && (robot.bimanual.phase === 'close' || robot.bimanual.phase === 'wrap' || robot.bimanual.phase === 'await_release')) return true;
     return false;
   }
 
   // ====================================================================
-  // 1. FAST BVH COLLIDER, SHAPE SOLVER & PRECISION PLACEMENT
+  // 1. FAST BVH COLLIDER, INTERIOR CHECK, SHAPE SOLVER & PLACEMENT
   // ====================================================================
   const BVH_MAX_TRIS = 3200, BVH_LEAF_SIZE = 8, spinningEnts = new Set();
   function buildGeometryBVH(geo) {
@@ -837,6 +857,48 @@
     if (va <= 0 && (d4 - d3) >= 0 && (d5 - d6) >= 0) { const w = (d4 - d3) / ((d4 - d3) + (d5 - d6)); out.set(b.x + w * (c.x - b.x), b.y + w * (c.y - b.y), b.z + w * (c.z - b.z)); return 0; }
     const denom = 1.0 / (va + vb + vc), v = vb * denom, w = vc * denom;
     out.set(a.x + abx * v + acx * w, a.y + aby * v + acy * w, a.z + abz * v + acz * w); return 1;
+  }
+
+  // Zero-allocation local +X ray-parity test on BVH to detect deep interior penetration
+  function isLocalPointInsideBVH(bvh, px, py, pz) {
+    const { nMinX, nMinY, nMinZ, nMaxX, nMaxY, nMaxZ, nLeft, nRight, verts, order } = bvh;
+    if (px < nMinX[0] || px > nMaxX[0] || py < nMinY[0] || py > nMaxY[0] || pz < nMinZ[0] || pz > nMaxZ[0]) return false;
+    let hits = 0, sp = 0;
+    cStack[sp++] = 0;
+    while (sp > 0) {
+      const ni = cStack[--sp];
+      if (nMaxX[ni] < px || py < nMinY[ni] || py > nMaxY[ni] || pz < nMinZ[ni] || pz > nMaxZ[ni]) continue;
+      if (nRight[ni] < 0) {
+        const start = nLeft[ni], cnt = -nRight[ni];
+        for (let k = 0; k < cnt; k++) {
+          const vOff = order[start + k] * 9;
+          const ax = verts[vOff], ay = verts[vOff + 1], az = verts[vOff + 2];
+          const bx = verts[vOff + 3], by = verts[vOff + 4], bz = verts[vOff + 5];
+          const cx = verts[vOff + 6], cy = verts[vOff + 7], cz = verts[vOff + 8];
+          // Möller–Trumbore specialized for D = (1, 0, 0): P = D x E2 = (0, -e2z, e2y)
+          const e1x = bx - ax, e1y = by - ay, e1z = bz - az;
+          const e2x = cx - ax, e2y = cy - ay, e2z = cz - az;
+          const det = e1z * e2y - e1y * e2z;
+          if (det > -1e-9 && det < 1e-9) continue;
+          const invDet = 1.0 / det;
+          const tx = px - ax, ty = py - ay, tz = pz - az;
+          const u = (tz * e2y - ty * e2z) * invDet;
+          if (u < 0 || u > 1) continue;
+          // Q = T x E1
+          const qx = ty * e1z - tz * e1y;
+          const qy = tz * e1x - tx * e1z;
+          const qz = tx * e1y - ty * e1x;
+          const v = qx * invDet;
+          if (v < 0 || u + v > 1) continue;
+          const tHit = (e2x * qx + e2y * qy + e2z * qz) * invDet;
+          if (tHit > 1e-5) hits++;
+        }
+      } else if (sp < 252) {
+        cStack[sp++] = nLeft[ni];
+        cStack[sp++] = nRight[ni];
+      }
+    }
+    return (hits & 1) === 1;
   }
 
   const cInvM = new THREE.Matrix4(), cWorldM = new THREE.Matrix4(), cInstM = new THREE.Matrix4();
@@ -1052,7 +1114,6 @@
     const isWheel = local.shape === 'wheel_ring' && maxDim > 0.16;
     const isTray = local.shape === 'flat_board_or_tray' && maxDim > 0.22;
     const isPole = local.shape === 'tall_pole_or_rod' && maxDim > 0.38;
-    // Trigger two-handed grasp cleanly whenever object exceeds single-hand palm span (~0.145m)
     const isBigOrHeavy = isWheel || isTray || isPole || (minHoriz > 0.145 && sy > 0.08) || maxDim > 0.24 || local.mass >= 1.6;
 
     let style = 'one_hand', fingerPreset = 'grip';
@@ -1076,7 +1137,6 @@
     };
   }
 
-  // Exact physics-aligned placement solver for stacking cubes/objects neatly without dropping clumsily
   function computePrecisionPlaceTransform(heldEnt, destEntOrPos) {
     if (!heldEnt?.group) return null;
     const hb = getEntityBoundsWorld(heldEnt);
@@ -1111,7 +1171,6 @@
       }
     }
 
-    // Snap upright rotation onto nearest flat Y-yaw so stacked cubes sit flat and don't tip over on placement!
     const fwd = new THREE.Vector3(0, 0, 1).applyQuaternion(heldEnt.group.quaternion);
     fwd.y = 0;
     const flatYaw = fwd.lengthSq() > 1e-4 ? Math.atan2(fwd.x, fwd.z) : robot.bodyYaw;
@@ -1148,7 +1207,6 @@
         qPt = objCenter.clone().addScaledVector(upW, sy * 0.22).addScaledVector(bodyRightW, sSign * (sx * 0.5 + 0.11)).addScaledVector(bodyFwdW, -0.05);
         prefFwdW = bodyFwdW.clone().multiplyScalar(0.88).addScaledVector(upW, -0.35).normalize();
       } else {
-        // Side-rim grasp works reliably on cubes/blocks both on the floor and on tables
         qPt = objCenter.clone().addScaledVector(bodyRightW, sSign * (sx * 0.5 + 0.11)).addScaledVector(upW, sy * 0.15).addScaledVector(bodyFwdW, -0.04);
       }
 
@@ -1217,62 +1275,11 @@
     };
   }
 
-  // Point-inside-closed-mesh test (ray parity) on a part's local-space BVH.
-  // Without it, a probe that has sunk fully inside a solid is never reported
-  // as penetrating, which is why limbs ghosted through objects.
-  const _insideK = 0.5773502691896258;
-  const _insideStack = new Int32Array(256);
-  const _insideEscapeN = new THREE.Vector3(0, 1, 0);
-  function rayCrossesTriangleLocal(ox, oy, oz, dx, dy, dz, ax, ay, az, bx, by, bz, cx, cy, cz) {
-    const e1x = bx - ax, e1y = by - ay, e1z = bz - az;
-    const e2x = cx - ax, e2y = cy - ay, e2z = cz - az;
-    const px = dy * e2z - dz * e2y, py = dz * e2x - dx * e2z, pz = dx * e2y - dy * e2x;
-    const det = e1x * px + e1y * py + e1z * pz;
-    if (Math.abs(det) < 1e-14) return false;
-    const inv = 1 / det;
-    const tx = ox - ax, ty = oy - ay, tz = oz - az;
-    const u = (tx * px + ty * py + tz * pz) * inv;
-    if (u < 0 || u > 1) return false;
-    const qx = ty * e1z - tz * e1y, qy = tz * e1x - tx * e1z, qz = tx * e1y - ty * e1x;
-    const v = (dx * qx + dy * qy + dz * qz) * inv;
-    if (v < 0 || u + v > 1) return false;
-    return (e2x * qx + e2y * qy + e2z * qz) * inv > 1e-9;
-  }
-  function isPointInsideBVHLocal(bvh, px, py, pz) {
-    const { nMinX, nMinY, nMinZ, nMaxX, nMaxY, nMaxZ, nLeft, nRight, verts, order } = bvh;
-    if (px < nMinX[0] || px > nMaxX[0] || py < nMinY[0] || py > nMaxY[0] || pz < nMinZ[0] || pz > nMaxZ[0]) return false;
-    const K = _insideK;
-    let crossings = 0, sp = 0;
-    _insideStack[sp++] = 0;
-    while (sp > 0) {
-      const ni = _insideStack[--sp];
-      // Slab test along the (K,K,K) ray; the common factor K does not change the ordering.
-      const tMin = Math.max(nMinX[ni] - px, nMinY[ni] - py, nMinZ[ni] - pz);
-      const tMax = Math.min(nMaxX[ni] - px, nMaxY[ni] - py, nMaxZ[ni] - pz);
-      if (tMax < 0 || tMin > tMax) continue;
-      if (nRight[ni] < 0) {
-        const start = nLeft[ni], cnt = -nRight[ni];
-        for (let k = 0; k < cnt; k++) {
-          const vOff = order[start + k] * 9;
-          if (rayCrossesTriangleLocal(px, py, pz, K, K, K,
-            verts[vOff], verts[vOff + 1], verts[vOff + 2],
-            verts[vOff + 3], verts[vOff + 4], verts[vOff + 5],
-            verts[vOff + 6], verts[vOff + 7], verts[vOff + 8])) crossings++;
-        }
-      } else if (sp < 254) { _insideStack[sp++] = nLeft[ni]; _insideStack[sp++] = nRight[ni]; }
-    }
-    return (crossings & 1) === 1;
-  }
-
-  function queryPartBVH(part, probeW, radius, checkInside, prevProbeW) {
-    const { mesh, instanceIndex, bvh } = part;
-    if (instanceIndex >= 0) { mesh.getMatrixAt(instanceIndex, cInstM); cWorldM.multiplyMatrices(mesh.matrixWorld, cInstM); } else cWorldM.copy(mesh.matrixWorld);
-    if (Math.abs(cWorldM.determinant()) < 1e-12) return null;
-    cInvM.copy(cWorldM).invert(); cLocalPt.copy(probeW).applyMatrix4(cInvM);
-    const ie = cInvM.elements, rx = radius * Math.hypot(ie[0], ie[4], ie[8]), ry = radius * Math.hypot(ie[1], ie[5], ie[9]), rz = radius * Math.hypot(ie[2], ie[6], ie[10]);
+  function searchClosestTriangleInBVH(bvh, probeW, searchRadius, prevProbeW, forceOutwardDir) {
+    const ie = cInvM.elements, rx = searchRadius * Math.hypot(ie[0], ie[4], ie[8]), ry = searchRadius * Math.hypot(ie[1], ie[5], ie[9]), rz = searchRadius * Math.hypot(ie[2], ie[6], ie[10]);
     const { nMinX, nMinY, nMinZ, nMaxX, nMaxY, nMaxZ, nLeft, nRight, verts, order } = bvh;
     const qMinX = cLocalPt.x - rx, qMaxX = cLocalPt.x + rx, qMinY = cLocalPt.y - ry, qMaxY = cLocalPt.y + ry, qMinZ = cLocalPt.z - rz, qMaxZ = cLocalPt.z + rz;
-    let bestDistSq = radius * radius, found = false, bestCrossed = false;
+    let bestDistSq = searchRadius * searchRadius, found = false, bestCrossed = false;
     if (qMaxX >= nMinX[0] && qMinX <= nMaxX[0] && qMaxY >= nMinY[0] && qMinY <= nMaxY[0] && qMaxZ >= nMinZ[0] && qMinZ <= nMaxZ[0]) {
       let sp = 0; cStack[sp++] = 0;
       while (sp > 0) {
@@ -1290,25 +1297,55 @@
             bestDistSq = dSq; found = true; bestCrossed = false; cBestPt.copy(cClosest);
             cEdge1.subVectors(cTriB, cTriA); cEdge2.subVectors(cTriC, cTriA); cTriN.crossVectors(cEdge1, cEdge2);
             const hasTriN = cTriN.lengthSq() > 1e-12; if (hasTriN) cTriN.normalize();
-            if (prevProbeW && isInt === 1 && hasTriN) {
+            if (prevProbeW && isInt === 1 && hasTriN && !forceOutwardDir) {
               const sPrev = (prevProbeW.x - cTriA.x) * cTriN.x + (prevProbeW.y - cTriA.y) * cTriN.y + (prevProbeW.z - cTriA.z) * cTriN.z;
               const sCurr = (probeW.x - cTriA.x) * cTriN.x + (probeW.y - cTriA.y) * cTriN.y + (probeW.z - cTriA.z) * cTriN.z;
               if ((sPrev > 1e-6 && sCurr < -1e-6) || (sPrev < -1e-6 && sCurr > 1e-6)) { bestCrossed = true; cBestN.copy(cTriN); if (sPrev < 0) cBestN.negate(); }
             }
-            if (!bestCrossed) { cDiff.subVectors(probeW, cClosest); if (dSq > 1e-10) cBestN.copy(cDiff).divideScalar(Math.sqrt(dSq)); else if (hasTriN) cBestN.copy(cTriN); else cBestN.set(0, 1, 0); }
+            if (!bestCrossed) {
+              if (forceOutwardDir) {
+                // Inside mesh: push OUT toward closest exit point on surface
+                cDiff.subVectors(cClosest, probeW);
+                if (dSq > 1e-10) cBestN.copy(cDiff).divideScalar(Math.sqrt(dSq));
+                else if (hasTriN) cBestN.copy(cTriN);
+                else cBestN.set(0, 1, 0);
+              } else {
+                cDiff.subVectors(probeW, cClosest);
+                if (dSq > 1e-10) cBestN.copy(cDiff).divideScalar(Math.sqrt(dSq));
+                else if (hasTriN) cBestN.copy(cTriN);
+                else cBestN.set(0, 1, 0);
+              }
+            }
           }
         } else if (sp < 252) { cStack[sp++] = nLeft[ni]; cStack[sp++] = nRight[ni]; }
       }
     }
-    if (checkInside && isPointInsideBVHLocal(bvh, cLocalPt.x, cLocalPt.y, cLocalPt.z)) {
-      // Probe is inside the solid: push it toward the nearest surface, outward.
-      if (!found) return { pen: radius * 2, dist: radius, pt: probeW, n: _insideEscapeN };
-      const depth = Math.sqrt(bestDistSq);
-      cDiff.subVectors(cBestPt, probeW);
-      if (cDiff.lengthSq() > 1e-10) cBestN.copy(cDiff).normalize(); else cBestN.set(0, 1, 0);
-      return { pen: radius + depth, dist: depth, pt: cBestPt, n: cBestN };
+    return found ? { distSq: bestDistSq, crossed: bestCrossed } : null;
+  }
+
+  function queryPartBVH(part, probeW, radius, checkInside, prevProbeW) {
+    const { mesh, instanceIndex, bvh, isHugeShell } = part;
+    if (instanceIndex >= 0) { mesh.getMatrixAt(instanceIndex, cInstM); cWorldM.multiplyMatrices(mesh.matrixWorld, cInstM); } else cWorldM.copy(mesh.matrixWorld);
+    if (Math.abs(cWorldM.determinant()) < 1e-12) return null;
+    cInvM.copy(cWorldM).invert(); cLocalPt.copy(probeW).applyMatrix4(cInvM);
+
+    const inside = (checkInside && !isHugeShell) ? isLocalPointInsideBVH(bvh, cLocalPt.x, cLocalPt.y, cLocalPt.z) : false;
+    if (inside) {
+      const e = cWorldM.elements;
+      const sx = Math.hypot(e[0], e[1], e[2]), sy = Math.hypot(e[4], e[5], e[6]), sz = Math.hypot(e[8], e[9], e[10]);
+      const maxSpan = Math.max(radius * 2, Math.hypot(bvh.hx * sx, bvh.hy * sy, bvh.hz * sz) * 2.15 + radius);
+      const hitIn = searchClosestTriangleInBVH(bvh, probeW, maxSpan, null, true);
+      if (hitIn) {
+        const dist = Math.sqrt(hitIn.distSq);
+        return { pen: radius + dist, dist, pt: cBestPt, n: cBestN, inside: true };
+      }
     }
-    if (found) { const dist = Math.sqrt(bestDistSq); return { pen: bestCrossed ? radius + dist : radius - dist, dist, pt: cBestPt, n: cBestN }; }
+
+    const hit = searchClosestTriangleInBVH(bvh, probeW, radius, prevProbeW, false);
+    if (hit) {
+      const dist = Math.sqrt(hit.distSq);
+      return { pen: hit.crossed ? radius + dist : radius - dist, dist, pt: cBestPt, n: cBestN, inside: false };
+    }
     return null;
   }
 
@@ -1353,9 +1390,16 @@
     const col = getEntityCollider(ent), R = THREE.MathUtils.clamp(col.broadR * 0.72, 0.04, 0.65);
     getEntityWorldCenter(ent, tmpCenter); const r = tmpAxis.subVectors(contactPtW, tmpCenter); if (r.lengthSq() < (R * 0.20) ** 2) return;
     tmpTorque.crossVectors(r, deltaVel).multiplyScalar(1.0 / (0.72 * R * R)); if (tmpTorque.lengthSq() < 0.025) return;
+    if (ent.physics?.body) {
+      ent.physics.body.angularVelocity.x = THREE.MathUtils.clamp(ent.physics.body.angularVelocity.x + tmpTorque.x * scale, -6, 6);
+      ent.physics.body.angularVelocity.y = THREE.MathUtils.clamp(ent.physics.body.angularVelocity.y + tmpTorque.y * scale, -6, 6);
+      ent.physics.body.angularVelocity.z = THREE.MathUtils.clamp(ent.physics.body.angularVelocity.z + tmpTorque.z * scale, -6, 6);
+      ent.physics.body.wakeUp?.();
+      return;
+    }
     const ud = ent.group.userData || (ent.group.userData = {}); if (!ud._handRotState) ud._handRotState = { angVel: new THREE.Vector3() };
     ud._handRotState.angVel.addScaledVector(tmpTorque, scale); if (ud._handRotState.angVel.length() > 6.0) ud._handRotState.angVel.setLength(6.0);
-    if (!ent.physics?.body) spinningEnts.add(ent);
+    spinningEnts.add(ent);
   }
   function stepEntityRotations(dt) {
     for (const ent of Array.from(spinningEnts)) {
@@ -1379,11 +1423,13 @@
   }
   function resolveEntityWorldCollisions(ent, allEntities, depth = 0) {
     const totalPush = depth === 0 ? _colTotalPush.set(0, 0, 0) : new THREE.Vector3(); if (!ent?.group) return totalPush;
-    // Cannon-es handles real rigidbody collisions/stacking/floor when ent.physics.body is active
+    // Cannon-es handles dynamic rigidbody collisions/stacking/floor when ent.physics.body is active
     if (ent.physics?.body && APP.CANNON) {
-      let minY = getEntityMinY(ent);
-      if (minY < -0.002) {
+      const minY = getEntityMinY(ent);
+      if (minY < -0.004) {
         const lift = -minY; ent.group.position.y += lift; totalPush.y += lift; ent.group.updateMatrixWorld(true);
+        ent.physics.body.position.y += lift;
+        if (ent.physics.body.velocity.y < 0) ent.physics.body.velocity.y = 0;
         if (ent.physics?.vel && ent.physics.vel.y < 0) ent.physics.vel.y = 0;
       }
       return totalPush;
@@ -1437,12 +1483,19 @@
   }
 
   const _intoObjTmp = new THREE.Vector3(), _tanHandTmp = new THREE.Vector3(), _tanObjTmp = new THREE.Vector3(), _tanDeltaTmp = new THREE.Vector3(), _surfPushTmp = new THREE.Vector3();
-  function applyContactPhysics(ent, hit, vHand, handDelta, compliance, allEntities, dt, gentleGrab = false, applyImpulse = true, bodyContact = false) {
-    if (isEntityHeldByRobot(ent) || (!bodyContact && isRobotTargetEntity(ent))) return 0;
+  function applyContactPhysics(ent, hit, vHand, handDelta, compliance, allEntities, dt, gentleGrab = false, applyImpulse = true) {
+    if (isRobotTargetEntity(ent)) return 0;
     const nowMs = performance.now(), recentlyPlaced = !!(ent._robReleaseMs && nowMs - ent._robReleaseMs < 1100);
     if (recentlyPlaced) return 0;
-    const intoObj = _intoObjTmp.copy(hit.normal).negate(), handSpd = vHand.length(), isPrecisionPoke = handSpd < 0.34 || gentleGrab;
 
+    // When Cannon-es kinematic robot colliders are active, let Cannon-es resolve dynamic bodies cleanly without fighting group.position!
+    const hasCannonBody = !!(ent.physics?.body && APP.CANNON);
+    if (hasCannonBody && APP.robotPhysicsBodiesActive) {
+      if (applyImpulse) ent.physics.body.wakeUp?.();
+      return Math.min(0.008, hit.pen * 0.15);
+    }
+
+    const intoObj = _intoObjTmp.copy(hit.normal).negate(), handSpd = vHand.length(), isPrecisionPoke = handSpd < 0.34 || gentleGrab;
     _surfPushTmp.copy(intoObj);
     const minY = getEntityMinY(ent), T = getSupportTable();
     const onFloor = minY <= 0.025;
@@ -1459,29 +1512,39 @@
 
     const posComp = isPrecisionPoke ? Math.min(0.85, compliance) : Math.max(compliance, 0.72);
     const dispMag = Math.min(0.024, hit.pen) * posComp;
-    ent.group.position.addScaledVector(_surfPushTmp, dispMag);
+    if (!hasCannonBody) {
+      ent.group.position.addScaledVector(_surfPushTmp, dispMag);
+    }
     if (ent.physics) ent.physics.sleeping = false;
-    const envPushBack = resolveEntityWorldCollisions(ent, allEntities, 0);
+    const envPushBack = hasCannonBody ? _zeroVecTmp : resolveEntityWorldCollisions(ent, allEntities, 0);
     const backToHand = hit.pen * (isPrecisionPoke ? 0.15 : (1.0 - posComp)) + Math.max(0, envPushBack.dot(hit.normal));
 
     if (applyImpulse && ent.physics?.enabled && ent.physics.vel) {
-      const vHandInto = vHand.dot(_surfPushTmp), vObjInto = ent.physics.vel.dot(_surfPushTmp); let normalImp = 0;
+      const targetVel = hasCannonBody ? ent.physics.body.velocity : ent.physics.vel;
+      const vHandInto = vHand.dot(_surfPushTmp), vObjInto = targetVel.x * _surfPushTmp.x + targetVel.y * _surfPushTmp.y + targetVel.z * _surfPushTmp.z;
+      let normalImp = 0;
       if (vHandInto > vObjInto) {
         const dv = Math.min(2.6, (vHandInto - vObjInto) * Math.min(0.85, compliance * 0.78));
         if (dv > 0.04) {
-          ent.physics.vel.addScaledVector(_surfPushTmp, dv);
+          targetVel.x += _surfPushTmp.x * dv; targetVel.y += _surfPushTmp.y * dv; targetVel.z += _surfPushTmp.z * dv;
           if (!isPrecisionPoke && dv > 0.25) addEntitySpin(ent, hit.point, _surfPushTmp.clone().multiplyScalar(dv), 0.28);
           normalImp = dv;
         }
       }
-      _tanHandTmp.copy(vHand).addScaledVector(_surfPushTmp, -vHand.dot(_surfPushTmp)); _tanObjTmp.copy(ent.physics.vel).addScaledVector(_surfPushTmp, -ent.physics.vel.dot(_surfPushTmp));
+      _tanHandTmp.copy(vHand).addScaledVector(_surfPushTmp, -vHand.dot(_surfPushTmp));
+      _tanObjTmp.set(targetVel.x, targetVel.y, targetVel.z).addScaledVector(_surfPushTmp, -vObjInto);
       const relTan = _tanHandTmp.sub(_tanObjTmp), relTanLen = relTan.length();
       if (relTanLen > 0.08) {
-        const tanVec = relTan.multiplyScalar(Math.min(relTanLen * posComp * 0.24, Math.max(normalImp * 0.35, 0.12 * posComp * Math.min(1.0, dt * 15))) / relTanLen);
-        ent.physics.vel.add(tanVec);
+        const tanMag = Math.min(relTanLen * posComp * 0.24, Math.max(normalImp * 0.35, 0.12 * posComp * Math.min(1.0, dt * 15))) / relTanLen;
+        targetVel.x += relTan.x * tanMag; targetVel.y += relTan.y * tanMag; targetVel.z += relTan.z * tanMag;
       }
-      if (ent.physics.vel.lengthSq() > 25) ent.physics.vel.setLength(5);
-    } else if (_surfPushTmp.y > 0.35) {
+      const spdSq = targetVel.x * targetVel.x + targetVel.y * targetVel.y + targetVel.z * targetVel.z;
+      if (spdSq > 25) { const s = 5 / Math.sqrt(spdSq); targetVel.x *= s; targetVel.y *= s; targetVel.z *= s; }
+      if (hasCannonBody) {
+        ent.physics.vel.set(targetVel.x, targetVel.y, targetVel.z);
+        ent.physics.body.wakeUp?.();
+      }
+    } else if (!hasCannonBody && _surfPushTmp.y > 0.35) {
       _tanDeltaTmp.copy(handDelta).addScaledVector(_surfPushTmp, -handDelta.dot(_surfPushTmp));
       if (_tanDeltaTmp.lengthSq() > 1e-8) { ent.group.position.addScaledVector(_tanDeltaTmp, THREE.MathUtils.clamp((_surfPushTmp.y - 0.30) * 1.4, 0, 1) * posComp); resolveEntityWorldCollisions(ent, allEntities, 0); }
     }
@@ -1510,7 +1573,7 @@
               if (impulseBudgetSet && shouldImpulse) impulseBudgetSet.add(ent);
               originW.addScaledVector(hitTmp.normal, Math.min(0.025, backToHand + 0.0001));
             } else {
-              originW.addScaledVector(hitTmp.normal, Math.min(0.055, hitTmp.pen + 0.001));
+              originW.addScaledVector(hitTmp.normal, Math.min(0.065, hitTmp.pen + 0.001));
             }
           }
         }
@@ -1544,6 +1607,8 @@
     computeGraspContactTargets, computePrecisionPlaceTransform, inspectEntityDetailed,
     testSegmentAgainstEntities, testRobotHandContact, getEntityCollider, getEntityWorldCenter, getEntityMinY,
     resolveEntityWorldCollisions, getInteractiveEntities, addEntitySpin, applyContactPhysics, resolveProbeSetAgainstEntities,
+    syncEntityBody: syncEntityPhysicsBody,
+    clearEntityCache: (ent) => { if (ent?.group?.userData) { delete ent.group.userData._handCol; delete ent.group.userData._geoLocal; delete ent.group.userData._boundsCache; } },
     clearCache: () => { spinningEnts.clear(); for (const ent of APP.entities || []) if (ent?.group?.userData) { delete ent.group.userData._handCol; delete ent.group.userData._geoLocal; delete ent.group.userData._boundsCache; } }
   };
 
@@ -1562,6 +1627,7 @@
     objLocalAnchor: new THREE.Vector3(), handLocalAnchor: new THREE.Vector3(),
     velSmooth: new THREE.Vector3(), angVelSmooth: new THREE.Vector3(),
     slipTimer: 0, slipCount: 0, gripStrength: 80, intentionalRelease: false,
+    userReleasedAfterHandover: true, handoverPrevUserPos: { left: null, right: null },
     mass: 0.5, prevGravity: true, prevPhysicsEnabled: true,
     fingerAngles: [[0.8,0.8,0.6],[0.9,0.9,0.7],[0.9,0.9,0.7],[0.9,0.9,0.7],[0.9,0.9,0.7]], history: []
   });
@@ -1771,9 +1837,51 @@
   function listAvailableTargetsSummary() { return getSceneRigidEntities().map((o) => `${o.name || o.id} (${o.id})`); }
 
   // ====================================================================
-  // 3. UNIVERSAL GLB AVATAR LOADER (Parallel Probing + Native Armatures)
+  // 3. UNIVERSAL GLB/GLTF/VRM AVATAR LOADER (Direct Parse + Draco + Rig Fix)
   // ====================================================================
   let activeBlobRobotUrl = null;
+  let fallbackGltfLoader = null;
+
+  async function getRobustGltfLoader() {
+    if (APP.gltfLoader) return APP.gltfLoader;
+    if (fallbackGltfLoader) return fallbackGltfLoader;
+    const mod = await import('three/addons/loaders/GLTFLoader.js');
+    const loader = new mod.GLTFLoader();
+    try {
+      const dMod = await import('three/addons/loaders/DRACOLoader.js');
+      const draco = new dMod.DRACOLoader();
+      draco.setDecoderPath('https://www.gstatic.com/draco/versioned/decoders/1.5.7/');
+      loader.setDRACOLoader(draco);
+    } catch (_) {}
+    fallbackGltfLoader = loader;
+    return loader;
+  }
+
+  function safeComputeModelBounds(rawModel) {
+    const box = new THREE.Box3(), tmpBox = new THREE.Box3(), pt = new THREE.Vector3();
+    rawModel.updateMatrixWorld(true);
+    rawModel.traverse((m) => {
+      if (!m.isMesh || !m.geometry?.attributes?.position) return;
+      try {
+        if (m.isSkinnedMesh && m.skeleton) m.skeleton.update();
+        if (typeof m.computeBoundingBox === 'function') m.computeBoundingBox();
+        const gBox = m.boundingBox || m.geometry.boundingBox;
+        if (gBox && !gBox.isEmpty() && Number.isFinite(gBox.min.x) && Number.isFinite(gBox.max.y)) {
+          tmpBox.copy(gBox).applyMatrix4(m.matrixWorld);
+          if (Number.isFinite(tmpBox.min.y) && Number.isFinite(tmpBox.max.y) && tmpBox.max.y - tmpBox.min.y < 100) {
+            box.union(tmpBox);
+            return;
+          }
+        }
+        const pos = m.geometry.attributes.position, step = Math.max(1, Math.floor(pos.count / 120));
+        for (let i = 0; i < pos.count; i += step) {
+          pt.fromBufferAttribute(pos, i).applyMatrix4(m.matrixWorld);
+          if (Number.isFinite(pt.x) && Number.isFinite(pt.y) && Number.isFinite(pt.z)) box.expandByPoint(pt);
+        }
+      } catch (_) {}
+    });
+    return box;
+  }
 
   function normalizeAvatarRootAndFacing(rawModel) {
     const normGroup = new THREE.Group();
@@ -1785,9 +1893,9 @@
     wrapper.add(normGroup);
     wrapper.updateMatrixWorld(true);
 
-    const boneMap = {};
-    const boneList = [];
+    const boneMap = {}, boneList = [];
     const registerB = (n) => {
+      if (!n) return;
       const k = String(n.name || '').toLowerCase()
         .replace(/^mixamorig\d*[:_]?/, '')
         .replace(/^cc_base_/, '')
@@ -1804,7 +1912,7 @@
       if (n.isBone || n.type === 'Bone') registerB(n);
       if (n.isSkinnedMesh && n.skeleton) {
         try { n.skeleton.update(); } catch (_) {}
-        n.skeleton.bones.forEach(registerB);
+        (n.skeleton.bones || []).forEach(registerB);
       }
     });
 
@@ -1818,27 +1926,25 @@
     const rSh = findB(['rightarm', 'rightupperarm', 'upperarmr', 'rupperarm', 'armr', 'rightshoulder']);
     const lHip = findB(['leftupleg', 'leftthigh', 'thighl', 'lthigh']);
     const rHip = findB(['rightupleg', 'rightthigh', 'thighr', 'rthigh']);
-    const lFoot = findB(['leftfoot', 'footl', 'lfoot']);
-    const rFoot = findB(['rightfoot', 'footr', 'rfoot']);
+    const lFoot = findB(['leftfoot', 'footl', 'lfoot', 'leftankle']);
+    const rFoot = findB(['rightfoot', 'footr', 'rfoot', 'rightankle']);
     const bHead = findB(['head', 'neck']);
 
     const pA = new THREE.Vector3(), pB = new THREE.Vector3();
-    let skelHeight = 0;
-    if (bHead && (lFoot || rFoot)) {
+    let skelHeight = 0, footMinY = Infinity;
+    if (lFoot) { lFoot.getWorldPosition(pB); if (Number.isFinite(pB.y)) footMinY = Math.min(footMinY, pB.y); }
+    if (rFoot) { rFoot.getWorldPosition(pB); if (Number.isFinite(pB.y)) footMinY = Math.min(footMinY, pB.y); }
+    if (bHead && Number.isFinite(footMinY)) {
       bHead.getWorldPosition(pA);
-      let fy = Infinity;
-      if (lFoot) { lFoot.getWorldPosition(pB); fy = Math.min(fy, pB.y); }
-      if (rFoot) { rFoot.getWorldPosition(pB); fy = Math.min(fy, pB.y); }
-      if (Number.isFinite(fy) && pA.y - fy > 0.1) skelHeight = (pA.y - fy) * 1.13;
+      if (Number.isFinite(pA.y) && pA.y - footMinY > 0.05) skelHeight = (pA.y - footMinY) * 1.13;
     }
 
-    const box = new THREE.Box3();
-    rawModel.traverse((m) => { if (m.isMesh && m.geometry) box.expandByObject(m); });
+    let box = safeComputeModelBounds(rawModel);
     const boxSize = new THREE.Vector3();
     if (!box.isEmpty()) box.getSize(boxSize);
 
-    const measuredH = skelHeight > 0.1 ? skelHeight : boxSize.y;
-    if (measuredH > 0.02 && (measuredH > 2.25 || measuredH < 0.85)) {
+    const measuredH = skelHeight > 0.05 ? skelHeight : boxSize.y;
+    if (measuredH > 0.005 && (measuredH > 2.25 || measuredH < 0.85)) {
       normGroup.scale.setScalar(1.68 / measuredH);
       wrapper.updateMatrixWorld(true);
     }
@@ -1858,38 +1964,69 @@
       }
     }
 
-    box.makeEmpty();
-    rawModel.traverse((m) => { if (m.isMesh && m.geometry) box.expandByObject(m); });
+    box = safeComputeModelBounds(rawModel);
     if (!box.isEmpty() && Number.isFinite(box.min.y)) {
       const c = new THREE.Vector3();
       box.getCenter(c);
       normGroup.position.set(-c.x, -box.min.y, -c.z);
+    } else if (Number.isFinite(footMinY)) {
+      let fy = Infinity;
+      if (lFoot) { lFoot.getWorldPosition(pB); fy = Math.min(fy, pB.y); }
+      if (rFoot) { rFoot.getWorldPosition(pB); fy = Math.min(fy, pB.y); }
+      if (Number.isFinite(fy)) normGroup.position.set(0, -(fy - 0.07), 0);
     }
     wrapper.updateMatrixWorld(true);
     return { wrapper, boneCount: boneList.length };
   }
 
   async function loadRobotModel(urlOrFile, label = '') {
-    let loadUrl = typeof urlOrFile === 'string' ? urlOrFile.trim() : '';
-    const isFile = (urlOrFile instanceof File);
-    let tempBlobUrl = null;
-    if (isFile) {
-      tempBlobUrl = URL.createObjectURL(urlOrFile);
-      loadUrl = tempBlobUrl;
-      label = urlOrFile.name;
+    let source = urlOrFile;
+    if (source && typeof source === 'object' && !(source instanceof Blob) && !(source instanceof ArrayBuffer)) {
+      label = label || source.name || '';
+      source = source.file || source.blob || source.url || '';
     }
-    if (!loadUrl) { const savedUrl = localStorage.getItem(ROBOT_URL_LS_KEY) || ''; if (savedUrl) loadUrl = savedUrl; }
-    if (!loadUrl) {
+    const isBlobOrFile = (typeof Blob !== 'undefined' && source instanceof Blob);
+    const isArrayBuf = (source instanceof ArrayBuffer);
+    let loadUrl = typeof source === 'string' ? source.trim() : '';
+    if (isBlobOrFile && !label && source.name) label = source.name;
+
+    if (!isBlobOrFile && !isArrayBuf && !loadUrl) {
+      const savedUrl = localStorage.getItem(ROBOT_URL_LS_KEY) || '';
+      if (savedUrl) loadUrl = savedUrl;
+    }
+    if (!isBlobOrFile && !isArrayBuf && !loadUrl) {
       const localCands = ['./assets/robot.glb', './assets/Xbot.glb', './Xbot.glb'];
       const results = await Promise.all(localCands.map(async (u) => {
         try { const h = await fetch(u, { method: 'HEAD' }); return h.ok ? u : null; } catch (_) { return null; }
       }));
       loadUrl = results.find(Boolean) || DEFAULT_XBOT_URL;
     }
+
     try {
-      const gltf = await new Promise((resolve, reject) => APP.gltfLoader.load(loadUrl, resolve, undefined, reject));
-      const rawModel = gltf.scene || gltf.scenes?.[0];
-      if (!rawModel) throw new Error('GLB contained no scene.');
+      const loader = await getRobustGltfLoader();
+      let gltf;
+      if (isBlobOrFile || isArrayBuf) {
+        const buf = isArrayBuf ? source : await source.arrayBuffer();
+        gltf = await new Promise((resolve, reject) => {
+          try { loader.parse(buf, '', resolve, reject); }
+          catch (e) { reject(e); }
+        });
+      } else {
+        try {
+          gltf = await new Promise((resolve, reject) => loader.load(loadUrl, resolve, undefined, reject));
+        } catch (firstErr) {
+          // Fallback: fetch as ArrayBuffer + parse (helps with some CORS/blob/Draco cases)
+          const fbLoader = await getRobustGltfLoader();
+          if (fbLoader !== loader) {
+            gltf = await new Promise((resolve, reject) => fbLoader.load(loadUrl, resolve, undefined, reject));
+          } else {
+            throw firstErr;
+          }
+        }
+      }
+
+      const rawModel = gltf?.scene || gltf?.scenes?.[0];
+      if (!rawModel) throw new Error('GLB contained no 3D scene.');
 
       const { wrapper, boneCount } = normalizeAvatarRootAndFacing(rawModel);
       if (boneCount < 6) {
@@ -1900,16 +2037,18 @@
         if (APP.robotModel.parent) APP.robotModel.parent.remove(APP.robotModel);
         APP.disposeObject3D?.(APP.robotModel);
       }
-      if (activeBlobRobotUrl && activeBlobRobotUrl !== tempBlobUrl) {
+      if (activeBlobRobotUrl) {
         try { URL.revokeObjectURL(activeBlobRobotUrl); } catch (_) {}
+        activeBlobRobotUrl = null;
       }
-      activeBlobRobotUrl = tempBlobUrl;
 
       APP.robotModel = wrapper;
       scene.add(wrapper);
-      const shortName = label || (loadUrl === DEFAULT_XBOT_URL ? 'Xbot (Default)' : loadUrl.split('/').pop().split('?')[0]);
+      const shortName = label || (loadUrl === DEFAULT_XBOT_URL ? 'Xbot (Default)' : (loadUrl.split('/').pop().split('?')[0] || 'Custom Robot'));
       robot.modelName = shortName;
-      if (!isFile && !loadUrl.startsWith('blob:') && loadUrl) localStorage.setItem(ROBOT_URL_LS_KEY, loadUrl);
+      if (!isBlobOrFile && !isArrayBuf && loadUrl && !loadUrl.startsWith('blob:') && !loadUrl.startsWith('data:')) {
+        localStorage.setItem(ROBOT_URL_LS_KEY, loadUrl);
+      }
 
       robot.root = null;
       robot.ready = false;
@@ -1925,14 +2064,14 @@
       if (missingCore.length) {
         APP.ui?.toast?.(`Equipped ${shortName} (missing bones: ${missingCore.join(', ')})`, 4800);
       } else {
-        APP.ui?.toast?.(`Robot equipped & rigged: ${shortName}`, 2200);
+        APP.ui?.toast?.(`Robot equipped & rigged: ${shortName}`, 2400);
       }
       return { ok: true, name: shortName, boneCount, missingCore };
     } catch (err) {
-      if (tempBlobUrl) { try { URL.revokeObjectURL(tempBlobUrl); } catch (_) {} }
-      APP.ui?.toast?.(`Robot load error: ${err.message}`, 5000);
-      if (loadUrl !== DEFAULT_XBOT_URL) localStorage.removeItem(ROBOT_URL_LS_KEY);
-      return { ok: false, error: err.message };
+      console.error('[loadRobotModel]', err);
+      APP.ui?.toast?.(`Robot load error: ${err?.message || err}`, 5500);
+      if (loadUrl && loadUrl !== DEFAULT_XBOT_URL && !isBlobOrFile) localStorage.removeItem(ROBOT_URL_LS_KEY);
+      return { ok: false, error: err?.message || String(err) };
     }
   }
 
@@ -1947,15 +2086,33 @@
     }
     const body = modal.querySelector('#robot-picker-body'), glbOptions = Array.from(APP.importedGLBs?.values?.() || []);
     const handlesVis = C.fn.areHandlesVisible ? C.fn.areHandlesVisible() : false;
-    body.innerHTML = `<div style="font-size:12px;color:var(--muted);">Current Model: <strong style="color:var(--accent);">${robot.modelName}</strong></div><div style="display:flex;gap:8px;flex-wrap:wrap;"><label class="btn active" style="cursor:pointer;">+ Choose Local .GLB/.GLTF<input id="rp-file-inp" type="file" accept=".glb,.gltf" style="display:none;"></label><button class="btn" id="rp-xbot-btn">Reset to Xbot (Default)</button><button class="btn" id="rp-ik-btn">IK Handles: ${handlesVis ? 'ON' : 'OFF'}</button><button class="btn" id="rp-copy-btn">Copy Me: ${robot.copyTeacherActive ? 'ON' : 'OFF'}</button></div><div style="display:flex;gap:6px;"><input id="rp-url-inp" type="text" placeholder="Paste humanoid .glb URL..." style="flex:1;"><button class="btn active" id="rp-url-btn">Load URL</button></div><div style="font-size:12px;color:var(--muted);">Repo / Imported .GLB Models (click to equip as robot):</div><div id="rp-glb-list" style="display:grid;grid-template-columns:repeat(auto-fill,minmax(140px,1fr));gap:8px;"></div>`;
-    body.querySelector('#rp-file-inp').onchange = async (e) => { const f = e.target.files?.[0]; if (f) { await loadRobotModel(f, f.name); modal.classList.remove('open'); } };
+    body.innerHTML = `<div style="font-size:12px;color:var(--muted);">Current Model: <strong style="color:var(--accent);">${robot.modelName}</strong></div><div style="display:flex;gap:8px;flex-wrap:wrap;"><label class="btn active" style="cursor:pointer;">+ Choose Local .GLB/.GLTF<input id="rp-file-inp" type="file" accept=".glb,.gltf,.vrm" style="display:none;"></label><button class="btn" id="rp-xbot-btn">Reset to Xbot (Default)</button><button class="btn" id="rp-ik-btn">IK Handles: ${handlesVis ? 'ON' : 'OFF'}</button><button class="btn" id="rp-copy-btn">Copy Me: ${robot.copyTeacherActive ? 'ON' : 'OFF'}</button></div><div style="display:flex;gap:6px;"><input id="rp-url-inp" type="text" placeholder="Paste humanoid .glb URL..." style="flex:1;"><button class="btn active" id="rp-url-btn">Load URL</button></div><div style="font-size:12px;color:var(--muted);">Repo / Imported .GLB Models (click to equip as robot):</div><div id="rp-glb-list" style="display:grid;grid-template-columns:repeat(auto-fill,minmax(140px,1fr));gap:8px;"></div>`;
+    const fileInp = body.querySelector('#rp-file-inp');
+    fileInp.onclick = () => { fileInp.value = ''; };
+    fileInp.onchange = async (e) => {
+      const f = e.target.files?.[0];
+      if (f) {
+        APP.ui?.toast?.(`Loading ${f.name}...`, 2000);
+        const res = await loadRobotModel(f, f.name);
+        if (res?.ok) modal.classList.remove('open');
+      }
+    };
     body.querySelector('#rp-xbot-btn').onclick = async () => { localStorage.removeItem(ROBOT_URL_LS_KEY); await loadRobotModel(DEFAULT_XBOT_URL, 'Xbot (Default)'); modal.classList.remove('open'); };
-    body.querySelector('#rp-url-btn').onclick = async () => { const u = body.querySelector('#rp-url-inp').value.trim(); if (u) { await loadRobotModel(u); modal.classList.remove('open'); } };
+    body.querySelector('#rp-url-btn').onclick = async () => { const u = body.querySelector('#rp-url-inp').value.trim(); if (u) { const res = await loadRobotModel(u); if (res?.ok) modal.classList.remove('open'); } };
     body.querySelector('#rp-ik-btn').onclick = () => { const v = C.fn.toggleHandles?.() || false; body.querySelector('#rp-ik-btn').textContent = `IK Handles: ${v ? 'ON' : 'OFF'}`; };
     body.querySelector('#rp-copy-btn').onclick = () => { const v = APP.ik.setCopyTeacher(!robot.copyTeacherActive); body.querySelector('#rp-copy-btn').textContent = `Copy Me: ${v ? 'ON' : 'OFF'}`; };
     const listEl = body.querySelector('#rp-glb-list');
     if (!glbOptions.length) listEl.innerHTML = `<div style="font-size:12px;color:var(--muted);">No .glb files in /assets/ yet. Use local picker or URL above.</div>`;
-    else for (const g of glbOptions) { const b = document.createElement('button'); b.className = 'btn'; b.textContent = g.name; b.onclick = async () => { await loadRobotModel(g.url, g.name); modal.classList.remove('open'); }; listEl.appendChild(b); }
+    else for (const g of glbOptions) {
+      const b = document.createElement('button');
+      b.className = 'btn';
+      b.textContent = g.name || 'GLB';
+      b.onclick = async () => {
+        const res = await loadRobotModel(g.file || g.url || g, g.name || '');
+        if (res?.ok) modal.classList.remove('open');
+      };
+      listEl.appendChild(b);
+    }
     APP.ui?.closeModals?.(); modal.classList.add('open');
   }
 
@@ -1977,7 +2134,7 @@
       if (typeof prev === 'function') { try { prev(); } catch (_) {} }
       partCleanups.set(part, fn);
     },
-    getEntRoot, ensureEntityProps, getSceneRigidEntities, getInteractiveEntities, isEntityHeldByRobot, isRobotTargetEntity,
+    getEntRoot, ensureEntityProps, syncEntityPhysicsBody, getSceneRigidEntities, getInteractiveEntities, isEntityHeldByRobot, isRobotTargetEntity,
     getEntityCollider, getEntityBoundsWorld, getEntityWorldCenter, getEntityMinY,
     resolveEntityWorldCollisions, addEntitySpin, applyContactPhysics, resolveProbeSetAgainstEntities,
     computePrecisionPlaceTransform,
@@ -1990,9 +2147,6 @@
   };
   APP._botCore = C;
 
-  // Hook motion.txt/ik.txt enhancements once modules finish loading:
-  // 1) Remove 1-second walk distance limits when user just says "walk" / "امشي"
-  // 2) Give precision physics stacking for place_on_object / place_on_table
   function applySubmodulePrecisionWrappers() {
     if (C.fn.walkRelative && !C.fn.walkRelative._wrappedNoLimit) {
       const origWalkRel = C.fn.walkRelative;
@@ -2007,15 +2161,6 @@
       const origInteract = C.fn.interactPhysics;
       C.fn.interactPhysics = function (action, objectId, target, speed, hand, targetPos) {
         const lowAct = String(action || '').toLowerCase();
-        // Track target entity immediately so capsules never punt it away while approaching!
-        if (objectId && /pick|grab|take|get|fetch|lift|touch|poke|hold/.test(lowAct)) {
-          const hit = resolveSceneTarget(objectId, { grabbableOnly: true, preferCloser: true });
-          if (hit?.obj) {
-            robot.walkTarget.targetObj = hit.obj;
-            robot.activeGoal = Object.assign(robot.activeGoal || {}, { type: 'pick_up', targetId: hit.obj.id });
-          }
-        }
-        // Precision stacking: compute exact bounding-box top center when placing onto another object or table
         if (/place_on_object|stack|place_on_table|place_at_pos/.test(lowAct) && !targetPos) {
           const heldEnt = robot.held.left.sharedObj || robot.held.left.obj || robot.held.right.obj;
           if (heldEnt) {
@@ -2028,7 +2173,6 @@
                 if (robot.bimanual) robot.bimanual.placeTargetObj = destHit.obj;
               }
               const res = origInteract(action, objectId, target, speed, hand, [prec.centerPos.x, prec.centerPos.y, prec.centerPos.z]);
-              // Gently align held object flat & zero velocity upon release so cubes stack cleanly
               const epochAtCall = robot.actionEpoch;
               setTimeout(() => {
                 const checkSettle = () => {
@@ -2041,19 +2185,12 @@
                     const dbNow = getEntityBoundsWorld(destHit.obj);
                     if (dbNow && Math.hypot(bNow.center[0] - dbNow.center[0], bNow.center[2] - dbNow.center[2]) < 0.25) {
                       heldEnt.group.position.x += (dbNow.center[0] - bNow.center[0]);
-                      heldEnt.group.position.z += (dbNow.center[2] - bNow.center[2]);
+                      heldEnt.group.position.z += (dbNow.center[2] - dbNow.center[2]);
                       heldEnt.group.position.y += (dbNow.maxY + 0.002 - bNow.minY);
                       heldEnt.group.updateMatrixWorld(true);
                     }
                   }
-                  if (heldEnt.physics) {
-                    heldEnt.physics.vel?.set(0, 0, 0);
-                    heldEnt.physics.angVel?.set(0, 0, 0);
-                    if (heldEnt.physics.body) {
-                      heldEnt.physics.body.velocity.set(0, 0, 0);
-                      heldEnt.physics.body.angularVelocity.set(0, 0, 0);
-                    }
-                  }
+                  syncEntityPhysicsBody(heldEnt, true);
                 };
                 setTimeout(checkSettle, 120);
               }, 80);
@@ -2078,7 +2215,6 @@
       if (!robot.ready || !robot.bones.head) return false;
       robot.bones.head.getWorldPosition(_v1);
       robot.bones.head.getWorldQuaternion(_eyeQuatTmp);
-      // Use actual head forward direction + offset clear of face mesh so visor never obscures robot eye camera
       _eyeFwdTmp.set(0, 0, 1).applyQuaternion(_eyeQuatTmp).normalize();
       outPos.copy(_v1).addScaledVector(_eyeFwdTmp, 0.14);
       outPos.y += 0.05;
@@ -2138,6 +2274,7 @@
     getSpatialMemory: () => ({ tracked_entities: spatialMemory.entities.size, recent_moved: spatialMemory.movedEvents.slice(-5) }),
     getStatus: () => {
       const tDx = APP.headPos.x - robot.worldPos.x, tDz = APP.headPos.z - robot.worldPos.z, dist = Number(Math.hypot(tDx, tDz).toFixed(2)), angOff = Math.round(THREE.MathUtils.radToDeg(normalizeAngle(Math.atan2(tDx, tDz) - robot.bodyYaw)));
+      const heldName = (ent) => (ent && isEntityHeldByRobot(ent)) ? (ent.name || ent.id) : null;
       return {
         ready: robot.ready, model_name: robot.modelName, world_pos: [Number(robot.worldPos.x.toFixed(2)), 0, Number(robot.worldPos.z.toFixed(2))],
         body_yaw_deg: Math.round(THREE.MathUtils.radToDeg(robot.bodyYaw)), dist_to_user_m: dist, facing_user: Math.abs(angOff) <= 68,
@@ -2147,8 +2284,8 @@
         grabbed_by_user: robot.bodyGrabs.left?.part || robot.bodyGrabs.right?.part || null,
         crouch_m: Number(robot.curHipCrouch.toFixed(2)), mode: robot.mode,
         left_fingers: C.fn.describeFingerShape?.('left') || 'relaxed', right_fingers: C.fn.describeFingerShape?.('right') || 'relaxed',
-        holding_left: robot.held.left.obj?.name || robot.held.left.obj?.id || null, holding_right: robot.held.right.obj?.name || robot.held.right.obj?.id || null,
-        holding_2h: robot.held.left.sharedObj?.name || robot.held.right.sharedObj?.name || null,
+        holding_left: heldName(robot.held.left.obj), holding_right: heldName(robot.held.right.obj),
+        holding_2h: heldName(robot.held.left.sharedObj || robot.held.right.sharedObj),
         looking_at: robot.lookTargetName, copy_me_active: robot.copyTeacherActive, handles_visible: C.fn.areHandlesVisible?.() ?? false,
         tactile_memory: { last_object_touched: (performance.now() - robot.tactile.lastTouchMs < 15000) ? robot.tactile.lastObjectTouched : null, last_body_touch_from_user: (performance.now() - robot.tactile.lastBodyTouchMs < 15000) ? robot.tactile.lastBodyPartTouched : null, touch_kind: robot.tactile.lastBodyTouchKind || null },
         embodied_self: getEmbodiedSelfSnapshot(),
@@ -2173,7 +2310,14 @@
   function setEnabled(val) {
     botEnabled = !!val;
     if (APP.robotModel) APP.robotModel.visible = botEnabled;
-    if (!botEnabled) { C.fn.setHandlesVisible?.(false); C.fn.hideMagicAura?.(); C.fn.disconnectLive?.(); }
+    if (!botEnabled) {
+      C.fn.setHandlesVisible?.(false);
+      C.fn.hideMagicAura?.();
+      C.fn.disconnectLive?.();
+      APP.setRobotPhysicsBodiesEnabled?.(false);
+    } else if (robot.ready) {
+      APP.setRobotPhysicsBodiesEnabled?.(true);
+    }
     APP.emit?.('bot:state_changed', botEnabled); APP.toolbar?.syncState?.(); return botEnabled;
   }
 
@@ -2190,6 +2334,9 @@
       C.fn.stepPhysicalInitiative?.(nowMs);
     }
     C.fn.updateIKFrame?.(safeDt, nowMs);
+    if (robot.ready && botEnabled) {
+      APP.syncRobotPhysicsBodies?.(safeDt);
+    }
     for (let i = 0; i < fbxState.spawned.length; i++) if (fbxState.spawned[i].mixer) fbxState.spawned[i].mixer.update(safeDt);
   });
 
@@ -2209,6 +2356,7 @@
 
   APP._botCleanup = function () {
     saveLearnerState();
+    APP.setRobotPhysicsBodiesEnabled?.(false);
     if (typeof unsubUpdate === 'function') unsubUpdate();
     if (typeof unsubModulesLoaded === 'function') unsubModulesLoaded();
     if (typeof unsubEntityRegistered === 'function') unsubEntityRegistered();
@@ -2235,7 +2383,10 @@
   APP.bot = {
     get name() { return personality.name; },
     get root() { return APP.robotModel; },
-    get heldEntity() { return robot.held.left.obj || robot.held.right.obj || null; },
+    get heldEntity() {
+      const e = robot.held.left.obj || robot.held.right.obj || robot.held.left.sharedObj || null;
+      return (e && isEntityHeldByRobot(e)) ? e : null;
+    },
     set heldEntity(v) { if (!v) { C.fn.releaseSide?.('left', false, false); C.fn.releaseSide?.('right', false, false); } },
     loadRobotModel, openModelPicker: openRobotPickerModal,
     getSpatialAwareness: (...a) => C.fn.buildWorldPerceptionSnapshot?.(...a) || {},
@@ -2398,4 +2549,3 @@
   return { ok: true, copy_me_active: next };
 })();
 @end
-
