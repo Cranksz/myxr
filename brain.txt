@@ -1,11 +1,12 @@
 
+
 # ======================================================================
-# brain.txt — Social Perception, training_memory.txt & Fast AI Mind (v2.3)
+# brain.txt — Social Perception, training_memory.txt & Fast AI Mind (v2.4)
 # ======================================================================
 
 @ability: robot_brain_subsystem
 @autorun
-@desc: World-space user hand/gesture/clap/demonstration/offering perception, training_memory.txt integration, crystal-clear robot-vs-user identity, live spawn vision sync, fast compact prompts, zero-chatter autonomous sequence execution, and Gemini Live WebSocket.
+@desc: World-space user hand/gesture/clap/demonstration/offering perception, training_memory.txt integration, echo-gated Gemini Live WebSocket (no speech loops), action-enforced tool execution (no standing idle), and crystal-clear robot-vs-user identity.
 @match: brain subsystem
 @code:
 (function () {
@@ -514,7 +515,7 @@
       if (!raw) return;
       ensureFacingUserForSpeech();
       const norm = low.replace(/[^a-z0-9\u0600-\u06FF]+/g, ' ').trim();
-      if (norm && norm === speechState.lastNotifiedNorm && now - speechState.lastNotifiedMs < 2200) return;
+      if (norm && norm === speechState.lastNotifiedNorm && now - speechState.lastNotifiedMs < 4000) return;
       speechState.lastNotifiedNorm = norm; speechState.lastNotifiedMs = now;
       speechState.startedAt = now; speechState.until = now + Math.max(1400, Math.min(7000, raw.length * 55));
 
@@ -540,12 +541,13 @@
 
     function speakWithExpression(text) {
       const clean = String(text || '').trim(); if (!clean) return;
+      if (liveConnected) return;
       const now = performance.now(), norm = clean.toLowerCase().replace(/[^a-z0-9\u0600-\u06FF]+/g, ' ').trim();
-      if (norm && norm === speechState.lastSpokenNorm && now - speechState.lastSpokenMs < 4500) return;
+      if (norm && norm === speechState.lastSpokenNorm && now - speechState.lastSpokenMs < 6000) return;
       speechState.lastSpokenNorm = norm; speechState.lastSpokenMs = now;
       notifySpeech(clean);
-      if (liveConnected && APP.botSpeaking) return;
       try { window.speechSynthesis?.cancel?.(); } catch (_) {}
+      try { APP.stopTTS?.(); } catch (_) {}
       if (typeof APP.speakTTS === 'function') { try { APP.speakTTS(clean, { pitch: personality.ttsPitch, rate: personality.ttsRate }); } catch (_) { APP.speakTTS(clean); } }
     }
 
@@ -567,10 +569,11 @@
         const b = APP.bvh?.getEntityBoundsWorld?.(o);
         const p = b ? new THREE.Vector3(b.center[0], b.center[1], b.center[2]) : C.getEntRoot(o).position, rel = relDescribe(p);
         let heldBy = 'none';
-        if (o.heldBy === 'robot_left' || robot.held.left.obj === o) heldBy = 'me_left';
-        else if (o.heldBy === 'robot_right' || robot.held.right.obj === o) heldBy = 'me_right';
-        else if (isEntityHeldByRobot(o)) heldBy = 'me_2h';
-        else if (o.isHeld) heldBy = 'user';
+        if (isEntityHeldByRobot(o)) {
+          if (robot.held.left.obj === o) heldBy = 'me_left';
+          else if (robot.held.right.obj === o) heldBy = 'me_right';
+          else heldBy = 'me_2h';
+        } else if (o.isHeld) heldBy = 'user';
 
         const maxDim = b ? Math.max(b.size[0], b.size[1], b.size[2]) : 0.12;
         const isNew = !!(o._spawnedMs && (nowMs - o._spawnedMs) < 15000);
@@ -621,7 +624,7 @@
     }
 
     // ==================================================================
-    // 5. UNIFIED AI TOOLS (Sequence Settlement + Zero Chatter)
+    // 5. UNIFIED AI TOOLS (Sequence Settlement + Exact Verification)
     // ==================================================================
     const txtSnapshots = new Map();
     function modifyExistingEntity(entityId, action, jsCode, summaryNote) {
@@ -756,6 +759,7 @@
       } finally { stopMagicGenerationPose(); }
     }
 
+    const _reportedFailEpochs = new Set();
     function watchAsyncGoalForLive(epoch, kind, label) {
       if (!liveConnected || !liveWS || liveWS.readyState !== 1) return;
       const start = performance.now();
@@ -763,16 +767,25 @@
         if (!liveConnected || !liveWS || liveWS.readyState !== 1 || robot.actionEpoch !== epoch) return;
         const busy = !!(C.fn.isActionBusy?.() || robot.walkTarget.active || (robot.actionQueue?.length > 0));
         if (busy && (performance.now() - start) < 18000) { setTimeout(check, 240); return; }
+        if (_reportedFailEpochs.has(epoch)) return;
         const res = robot.lastActionResult;
-        const heldNow = !!(robot.held.left.obj || robot.held.right.obj || robot.held.left.sharedObj);
+        const heldNow = !!(
+          (robot.held.left.obj && isEntityHeldByRobot(robot.held.left.obj)) ||
+          (robot.held.right.obj && isEntityHeldByRobot(robot.held.right.obj)) ||
+          (robot.held.left.sharedObj && isEntityHeldByRobot(robot.held.left.sharedObj))
+        );
         if (kind === 'pick_up' && !heldNow) {
+          _reportedFailEpochs.add(epoch);
           const reason = robot.tactile.lastFailNote || res?.reason || 'Could not grasp the object.';
-          if (!APP.botSpeaking) sendLiveText(`[PHYSICAL UPDATE: Grab "${label}" failed: ${reason}. Retry closer silently without claiming you hold it.]`).catch(() => {});
-        } else if (res && res.success === false && !APP.botSpeaking) {
-          sendLiveText(`[PHYSICAL UPDATE: Action "${kind}" incomplete: ${res.reason || 'blocked'}.]`).catch(() => {});
+          if (!APP.botSpeaking && (performance.now() - lastBotAudioEndMs > 500)) {
+            sendLiveText(`[PHYSICAL UPDATE: Grab "${label}" failed (${reason}). Do not claim you hold it.]`, false).catch(() => {});
+          }
+        } else if (res && res.success === false && !APP.botSpeaking && (performance.now() - lastBotAudioEndMs > 500)) {
+          _reportedFailEpochs.add(epoch);
+          sendLiveText(`[PHYSICAL UPDATE: Action "${kind}" incomplete (${res.reason || 'blocked'}).]`, false).catch(() => {});
         }
       };
-      setTimeout(check, 450);
+      setTimeout(check, 480);
     }
 
     async function awaitPhysicalAndVerify(startRes, kind, args, waitMs = 9000) {
@@ -781,33 +794,43 @@
       const epoch = robot.actionEpoch;
 
       const isFreeWalk = (kind === 'walk' && (!args?.target || /^(forward|back|left|right)$/i.test(String(args?.direction || ''))) && (!args?.distance_m || Number(args.distance_m) > 2.5));
-      const effectiveWait = isFreeWalk ? 850 : (kind === 'sequence' ? 22000 : waitMs);
+      const baseWait = liveConnected ? Math.min(waitMs, 4800) : waitMs;
+      const effectiveWait = isFreeWalk ? 850 : (kind === 'sequence' ? (liveConnected ? 5200 : 22000) : baseWait);
       const out = await awaitActionOutcome(epoch, effectiveWait, !isFreeWalk);
 
       if (kind === 'pick_up') {
-        const heldNow = !!(out.robot_holding_left || out.robot_holding_right || out.robot_holding_2h);
-        if (heldNow) return { ok: true, grabbed: true, holding_left: out.robot_holding_left, holding_right: out.robot_holding_right, holding_2h: out.robot_holding_2h, outcome: out };
+        const reqLabel = String(startRes.object || args?.object_id || '').toLowerCase();
+        const checkTargetHeld = (slotObj) => {
+          if (!slotObj || !isEntityHeldByRobot(slotObj)) return false;
+          if (!reqLabel || reqLabel === 'latest' || reqLabel === 'it' || reqLabel === 'that' || reqLabel === 'this') return true;
+          return scoreNameMatch(reqLabel, slotObj.id, [slotObj.name]) >= 25 || scoreNameMatch(reqLabel, slotObj.name || '', [slotObj.id]) >= 25;
+        };
+        const targetHeld = checkTargetHeld(robot.held.left.obj) || checkTargetHeld(robot.held.right.obj) || checkTargetHeld(robot.held.left.sharedObj);
+        if (targetHeld) {
+          return { ok: true, grabbed: true, holding_left: out.robot_holding_left, holding_right: out.robot_holding_right, holding_2h: out.robot_holding_2h, outcome: out };
+        }
         if (out.in_progress && !out.superseded) {
           watchAsyncGoalForLive(epoch, 'pick_up', startRes.object || args?.object_id || 'object');
-          return { ok: false, status: 'still_trying', grabbed: false, note: 'Still moving to grasp; NOT grabbed yet.', outcome: out };
+          return { ok: true, status: 'walking_to_grab', grabbed: false, note: 'Moving to grasp target now. Wait before claiming you hold it.', outcome: out };
         }
-        return { ok: false, grabbed: false, error: out.fail_note || out.last_action_result?.reason || 'Failed to grasp the object.', outcome: out };
+        return { ok: false, grabbed: false, error: out.fail_note || out.last_action_result?.reason || 'Failed to grasp the requested object.', outcome: out };
       }
       if (kind === 'place') {
         const stillHolding = !!(out.robot_holding_left || out.robot_holding_right || out.robot_holding_2h);
         if (!stillHolding) return { ok: true, placed: true, outcome: out };
         if (out.in_progress) {
           watchAsyncGoalForLive(epoch, 'place', args?.target || 'surface');
-          return { ok: false, status: 'still_moving_to_place', placed: false, note: 'Still moving to place it; NOT placed yet.', outcome: out };
+          return { ok: true, status: 'moving_to_place', placed: false, note: 'Walking to place it now; NOT placed yet.', outcome: out };
         }
         return { ok: false, placed: false, error: out.fail_note || 'Could not place object.', outcome: out };
       }
       if (out.last_action_result && out.last_action_result.success === false && !out.superseded) {
         return { ok: false, error: out.last_action_result.reason || out.fail_note || 'Action did not complete.', outcome: out };
       }
-      if (out.in_progress && kind === 'walk') {
+      if (out.in_progress && (kind === 'walk' || kind === 'sequence')) {
         if (isFreeWalk) return { ok: true, status: 'walking', note: 'Walking continuously now.', outcome: out };
         watchAsyncGoalForLive(epoch, kind, args?.target || 'destination');
+        return { ok: true, status: 'in_progress', note: 'Physically executing the steps now.', outcome: out };
       }
       return Object.assign({ ok: true }, startRes, { outcome: out });
     }
@@ -818,8 +841,8 @@
         const m = String(a.model || '').trim(), low = m.toLowerCase();
         if (!m || low === 'picker' || low === 'choose' || low === 'browse') { openRobotPickerModal(); return { ok: true, message: 'Opened Robot .GLB picker.' }; }
         if (low === 'default' || low === 'xbot') { localStorage.removeItem(ROBOT_URL_LS_KEY); return await loadRobotModel(DEFAULT_XBOT_URL, 'Xbot (Default)'); }
-        const matchGlb = Array.from(APP.importedGLBs?.values?.() || []).find((g) => g.cleanName === low.replace(/\.glb$/, '') || g.name.toLowerCase().includes(low));
-        return await loadRobotModel(matchGlb ? matchGlb.url : m, matchGlb?.name || '');
+        const matchGlb = Array.from(APP.importedGLBs?.values?.() || []).find((g) => g.cleanName === low.replace(/\.glb$/, '') || (g.name || '').toLowerCase().includes(low));
+        return await loadRobotModel(matchGlb || m, matchGlb?.name || '');
       }
       if (name === 'perceive_world' || name === 'get_spatial_awareness') return { ok: true, awareness: buildWorldPerceptionSnapshot(a.target || a.query || '', String(a.detail || '').toLowerCase() === 'full') };
       if (name === 'inspect_object') { const h = resolveSceneTarget(a.target || 'latest'); return h?.obj ? { ok: true, geometry: APP.bvh.inspectEntityDetailed(h.obj) } : { ok: false, error: 'Object not found.' }; }
@@ -947,10 +970,11 @@
       const lines = [
         `You are ${personality.name}, an autonomous embodied robot (${robot.modelName}) in Mixed Reality.`,
         'STRICT RULES:',
-        '1. SILENT FULL EXECUTION: NEVER speak before or between tool calls. NEVER pause after 1 step or ask "what next?". Chain ALL steps of a task inside `perform_sequence` or consecutive silent tool calls until 100% done, then reply with ONE short sentence.',
-        '2. FULL MOTION: When asked to walk freely, use `distance_m: 6` or more. Use `interact_physics(action="place_on_object", target=...)` to stack cleanly.',
-        '3. YOUR BODY IDENTITY: `MY_ROBOT_BODY` (the Xbot/GLB 3D humanoid) IS YOUR OWN BODY. `HUMAN_USER` is the separate human user. Camera frames are from YOUR OWN ROBOT EYES looking into the room (and if you ever see the humanoid avatar in an external frame, that is YOU).',
-        '4. HONESTY: Never claim you grabbed or placed an object unless the tool returned `grabbed: true` or `placed: true`. If it failed, walk closer and retry silently.',
+        '1. ALWAYS ACT WITH TOOLS FIRST: Whenever the user asks you to move, walk, turn, grab, pick up, place, stack, give, toss, touch, kick, sit, crouch, point, dance, wave, look, mount, or perform ANY physical task, IMMEDIATELY invoke the matching tool(s) (`perform_sequence`, `interact_physics`, `walk_to`, `set_posture`, `improvise_motion`, `point_at`, etc.). NEVER stand idle replying with text like "Sure, I will do that" without calling a tool!',
+        '2. SILENT FULL EXECUTION: Do NOT speak before or between tool calls. Chain ALL steps of a multi-step task inside `perform_sequence` or consecutive tool calls until done, then reply with ONE short natural sentence.',
+        '3. FULL MOTION: When asked to walk freely, pass `distance_m: 6` or more. Use `interact_physics(action="place_on_object", target=...)` to stack cleanly.',
+        '4. YOUR BODY IDENTITY: `MY_ROBOT_BODY` (the 3D humanoid avatar) IS YOUR OWN BODY. `HUMAN_USER` is the separate human user. Camera frames are from YOUR OWN ROBOT EYES looking into the room.',
+        '5. HONESTY: Never claim you grabbed or placed an object unless the tool returned `grabbed: true` or `placed: true`.',
         personality.raw ? `\nPERSONALITY:\n${personality.raw}` : '',
         trainingBlock ? `\n${trainingBlock}` : '',
         `\nMode: ${useInst ? (100 - w) + '% AI / ' + w + '% Inst' : '100% AI'}. Lang: ${APP.lang || 'en-US'}.`,
@@ -966,12 +990,12 @@
     }
 
     // ==================================================================
-    // 6. GEMINI LIVE WEBSOCKET (Robot-Eye Vision + Live Spawn Sync)
+    // 6. GEMINI LIVE WEBSOCKET (Echo-Gated Mic + Clean Audio Scheduling)
     // ==================================================================
     let liveWS = null, liveConnected = false, liveConnectingPromise = null, livePureAIMode = null, liveScopeCache = null;
     let audioCtx = null, micStream = null, micWorkletNode = null, micScriptNode = null, visionTimer = null, nextPlayTime = 0;
     let liveTranscriptBuf = '', lastLiveToastNorm = '', lastLiveToastAt = 0, bargeInFrames = 0, lastMicLevel = 0;
-    let entitySyncTimer = null;
+    let lastBotAudioEndMs = 0, entitySyncTimer = null;
     const activePlaySources = new Set();
 
     function ensureUnlockedAudioContext() {
@@ -988,12 +1012,21 @@
       return btoa(bin);
     }
     function stopLiveAudioPlayback() {
-      activePlaySources.forEach((src) => { try { src.stop(); } catch (_) {} }); activePlaySources.clear(); nextPlayTime = audioCtx ? audioCtx.currentTime : 0; liveTranscriptBuf = '';
+      activePlaySources.forEach((src) => { try { src.stop(); } catch (_) {} }); activePlaySources.clear();
+      nextPlayTime = audioCtx ? audioCtx.currentTime : 0;
+      liveTranscriptBuf = '';
+      lastBotAudioEndMs = performance.now();
       APP.botSpeaking = false; APP.botSpeechEnergy = 0; robot.isSpeaking = false; robot.audioLevel = 0; speechState.until = 0;
     }
-    function interruptRobotSpeech() { stopLiveAudioPlayback(); try { window.speechSynthesis?.cancel?.(); } catch (_) {} try { APP.stopTTS?.(); } catch (_) {} APP.isSpeakingTTS = false; }
+    function interruptRobotSpeech() {
+      stopLiveAudioPlayback();
+      try { window.speechSynthesis?.cancel?.(); } catch (_) {}
+      try { APP.stopTTS?.(); } catch (_) {}
+      APP.isSpeakingTTS = false;
+    }
     function playPCM24kBase64(b64) {
-      if (!b64) return; try { window.speechSynthesis?.cancel?.(); } catch (_) {}
+      if (!b64) return;
+      try { window.speechSynthesis?.cancel?.(); } catch (_) {}
       const ctx = ensureUnlockedAudioContext(), bin = atob(b64), sampleCount = Math.floor(bin.length / 2); if (sampleCount <= 0) return;
       const floatBuf = new Float32Array(sampleCount); let sumSq = 0;
       for (let i = 0; i < sampleCount; i++) { let val = (bin.charCodeAt(i * 2 + 1) << 8) | bin.charCodeAt(i * 2); if (val >= 0x8000) val -= 0x10000; const s = val / 32768; floatBuf[i] = s; sumSq += s * s; }
@@ -1001,20 +1034,42 @@
       const audioBuf = ctx.createBuffer(1, sampleCount, 24000); audioBuf.getChannelData(0).set(floatBuf);
       const src = ctx.createBufferSource(); src.buffer = audioBuf; src.connect(ctx.destination);
       const now = ctx.currentTime;
-      if (activePlaySources.size === 0 && nextPlayTime < now) { nextPlayTime = now + 0.015; ensureFacingUserForSpeech(); }
-      else if (nextPlayTime < now) nextPlayTime = now;
+      if (activePlaySources.size === 0 || nextPlayTime < now) {
+        nextPlayTime = now + 0.02;
+        if (activePlaySources.size === 0) ensureFacingUserForSpeech();
+      } else if (nextPlayTime - now > 4.5) {
+        nextPlayTime = now + 0.04;
+      }
       src.start(nextPlayTime); nextPlayTime += audioBuf.duration; APP.botSpeaking = true; activePlaySources.add(src);
-      src.onended = () => { activePlaySources.delete(src); if (activePlaySources.size === 0) { APP.botSpeaking = false; APP.botSpeechEnergy = 0; robot.isSpeaking = false; robot.audioLevel = 0; } };
+      src.onended = () => {
+        activePlaySources.delete(src);
+        if (activePlaySources.size === 0) {
+          lastBotAudioEndMs = performance.now();
+          APP.botSpeaking = false; APP.botSpeechEnergy = 0; robot.isSpeaking = false; robot.audioLevel = 0;
+        }
+      };
     }
     function handleMicFrameForLive(float32, sampleRate) {
       if (!liveWS || liveWS.readyState !== 1) return;
       const pcmB64 = floatTo16BitPCMBase64(float32, sampleRate);
-      const botTalking = !!(APP.botSpeaking || robot.isSpeaking || window.speechSynthesis?.speaking);
+      const now = performance.now();
+      const botTalking = !!(APP.botSpeaking || robot.isSpeaking || activePlaySources.size > 0 || window.speechSynthesis?.speaking || (now - lastBotAudioEndMs < 280));
       if (botTalking) {
-        const bargeThresh = Math.max(0.036, (APP.botSpeechEnergy || 0) * 0.12);
-        if (lastMicLevel > bargeThresh) { bargeInFrames++; if (bargeInFrames >= 2) { bargeInFrames = 0; interruptRobotSpeech(); } }
-        else bargeInFrames = 0;
-      } else bargeInFrames = 0;
+        // Strict echo gate: prevent speaker output from feeding back and causing Gemini Live to repeat/glitch!
+        const bargeThresh = Math.max(0.115, (APP.botSpeechEnergy || 0.25) * 0.52);
+        if (lastMicLevel > bargeThresh) {
+          bargeInFrames++;
+          if (bargeInFrames >= 5) {
+            bargeInFrames = 0;
+            interruptRobotSpeech();
+            liveWS.send(JSON.stringify({ realtimeInput: { audio: { mimeType: 'audio/pcm;rate=16000', data: pcmB64 } } }));
+          }
+        } else {
+          bargeInFrames = 0;
+        }
+        return;
+      }
+      bargeInFrames = 0;
       liveWS.send(JSON.stringify({ realtimeInput: { audio: { mimeType: 'audio/pcm;rate=16000', data: pcmB64 } } }));
     }
     async function startMicStreamingForLive() {
@@ -1048,10 +1103,10 @@
     }
     function flushLiveTranscript(force = false) {
       const txt = liveTranscriptBuf.trim(); if (!txt) return;
-      if (!force && !/[.!?\u061F\n]$/.test(txt) && txt.length < 48) return;
+      if (!force && !/[.!?\u061F\n]$/.test(txt) && txt.length < 64) return;
       liveTranscriptBuf = '';
       const norm = txt.toLowerCase().replace(/[^a-z0-9\u0600-\u06FF]+/g, ' ').trim(), now = performance.now();
-      if (norm && norm === lastLiveToastNorm && now - lastLiveToastAt < 4000) return;
+      if (norm && norm === lastLiveToastNorm && now - lastLiveToastAt < 4500) return;
       lastLiveToastNorm = norm; lastLiveToastAt = now;
       notifySpeech(txt); APP.ui?.toast?.(`${personality.name}: ` + txt.slice(0, 140));
     }
@@ -1112,11 +1167,21 @@
             if (msg.serverContent) {
               if (msg.serverContent.interrupted) interruptRobotSpeech();
               const turn = msg.serverContent.modelTurn;
+              let gotOutputTrans = false;
+              if (msg.serverContent.outputTranscription?.text) {
+                const frag = msg.serverContent.outputTranscription.text;
+                if (frag && !liveTranscriptBuf.endsWith(frag)) liveTranscriptBuf += frag;
+                gotOutputTrans = true;
+                flushLiveTranscript(false);
+              }
               if (turn?.parts) for (const part of turn.parts) {
                 if (part.inlineData?.data && (!part.inlineData.mimeType || part.inlineData.mimeType.includes('pcm') || part.inlineData.mimeType.startsWith('audio/'))) playPCM24kBase64(part.inlineData.data);
-                if (part.text) { liveTranscriptBuf += (liveTranscriptBuf ? ' ' : '') + part.text; flushLiveTranscript(false); }
+                if (part.text && !part.thought && !gotOutputTrans) {
+                  const pt = String(part.text).trim();
+                  if (pt && !liveTranscriptBuf.endsWith(pt)) liveTranscriptBuf += (liveTranscriptBuf ? ' ' : '') + pt;
+                  flushLiveTranscript(false);
+                }
               }
-              if (msg.serverContent.outputTranscription?.text) { const frag = msg.serverContent.outputTranscription.text; if (!liveTranscriptBuf.endsWith(frag)) liveTranscriptBuf += frag; flushLiveTranscript(false); }
               if (msg.serverContent.turnComplete || msg.serverContent.generationComplete) flushLiveTranscript(true);
             }
             if (msg.toolCall?.functionCalls) {
@@ -1138,24 +1203,29 @@
     }
     function disconnectLive() { liveConnected = false; livePureAIMode = null; liveScopeCache = null; liveTranscriptBuf = ''; clearTimeout(entitySyncTimer); stopMicStreamingForLive(); stopLiveAudioPlayback(); if (visionTimer) { clearInterval(visionTimer); visionTimer = null; } if (liveWS) { try { liveWS.close(); } catch (_) {} liveWS = null; } }
     async function setLiveMic(enabled) { ensureUnlockedAudioContext(); if (enabled) { if (!liveConnected) { const res = await connectLive(true); if (!res.ok) { APP.ui?.toast?.(res.error, 6000); APP.micActive = false; APP.toolbar?.syncState?.(); } } else await startMicStreamingForLive(); } else stopMicStreamingForLive(); }
-    async function sendLiveText(text) {
-      ensureUnlockedAudioContext(); interruptRobotSpeech();
+    async function sendLiveText(text, turnComplete = true) {
+      ensureUnlockedAudioContext();
+      if (turnComplete) interruptRobotSpeech();
       const wantPure = APP.instWeight <= 0, wantScope = APP.ai?.getLiveScope ? APP.ai.getLiveScope() : 'system_and_ai';
       if (!liveConnected || !liveWS || liveWS.readyState !== 1 || livePureAIMode !== wantPure || liveScopeCache !== wantScope) { const res = await connectLive(!!APP.micActive); if (!res.ok) throw new Error(res.error); }
       const b64 = APP.captureVisionFrameAsync ? await APP.captureVisionFrameAsync(true, true) : APP.captureVisionFrame(true, true);
       const parts = [{ text: String(text || '') }];
       if (b64) parts.push({ inlineData: { mimeType: 'image/jpeg', data: b64 } });
-      liveWS.send(JSON.stringify({ clientContent: { turns: [{ role: 'user', parts }], turnComplete: true } }));
+      liveWS.send(JSON.stringify({ clientContent: { turns: [{ role: 'user', parts }], turnComplete: !!turnComplete } }));
     }
 
     // ==================================================================
-    // 7. EPISODIC TURN HANDLER (Fast Local Path + Lean AI)
+    // 7. EPISODIC TURN HANDLER (Fast Local Path + Action-Enforced AI)
     // ==================================================================
     const chatHistory = [];
     let turnRequestEpoch = 0, lastHandledNorm = '', lastHandledAt = 0, lastGreetIdx = -1;
 
     function needsVisualInspection(low) {
       return /\b(see|look|what|which|who|where|describe|color|count|inspect|edit|picture|photo|image|تشوف|انظر|شاهد|ما هذا|لون|أين|صورة|تشوفه|قدامك)\b/i.test(low);
+    }
+
+    function looksLikePhysicalTask(low) {
+      return /\b(walk|go|move|step|come|turn|pivot|spin|pick|grab|take|get|fetch|lift|put|place|stack|set|drop|release|give|hand|pass|toss|throw|kick|push|hit|slap|punch|poke|touch|pet|point|show|sit|stand|crouch|squat|kneel|lie|lay|follow|shake|handshake|lean|mount|climb|hang|dance|wave|bow|swap|switch|rotate|create|make|build|spawn|open|set_posture|امش|امشي|تقدم|تعال|استدر|امسك|خذ|ضع|حط|اعطني|اترك|ارم|اركل|ادفع|اضرب|المس|أشر|اجلس|قف|انهض|انحن|استلق|اتبعني|صافحني|ارقص|لوح|اصنع|ابني)\b/i.test(low);
     }
 
     async function handleCommand(userText, opts = {}) {
@@ -1212,7 +1282,7 @@
       if (!APP.ai) return { ok: false, error: 'AI module (ai_models.txt) not loaded.' };
       const model = APP.ai.getSelectedModel();
       if (model.supportsLiveWS && !model.supportsRest) {
-        try { await sendLiveText(clean); return { ok: true, text: '(Sent to Robot Live)' }; }
+        try { await sendLiveText(clean, true); return { ok: true, text: '(Sent to Robot Live)' }; }
         catch (e) { APP.ui?.setStatus?.('Live Error', 'err'); APP.ui?.toast?.(e.message, 6000); return { ok: false, error: e.message }; }
       }
 
@@ -1225,18 +1295,35 @@
           : undefined;
         chatHistory.push({ role: 'user', content: clean }); if (chatHistory.length > 8) chatHistory.splice(0, chatHistory.length - 8);
         APP.ui?.setStatus?.(`${personality.name} acting (${model.id})...`, 'busy');
-        const res = await APP.ai.chat({
+        const activeTools = getActiveBotTools(pureAI, false);
+        let res = await APP.ai.chat({
           ignoreInstructions: pureAI, instWeight: opts.instWeight,
           systemPrompt: buildSystemPrompt(pureAI, opts.instWeight, false),
-          messages: chatHistory, tools: getActiveBotTools(pureAI, false), imageB64: visionB64, onToolCall: executeToolCall, maxSteps: 10
+          messages: chatHistory, tools: activeTools, imageB64: visionB64, onToolCall: executeToolCall, maxSteps: 10
         });
         if (myEpoch !== turnRequestEpoch) return { ok: false, superseded: true };
+
+        // Guard: if the user requested a physical action and the LLM only chatted without calling ANY tool, force a corrective execution pass!
+        if (res.ok && (!res.toolTrace || res.toolTrace.length === 0) && looksLikePhysicalTask(low) && !/\b(cannot|can't|impossible|missing|not found|لا أستطيع)\b/i.test(res.text || '')) {
+          const retryMsgs = [
+            ...chatHistory,
+            { role: 'user', content: `[SYSTEM: You only replied with text and called ZERO tools for a physical command ("${clean}"). Do NOT stand idle. Immediately call the appropriate tool(s) (perform_sequence, interact_physics, walk_to, set_posture, point_at, improvise_motion, etc.) to execute it right now.]` }
+          ];
+          const retryRes = await APP.ai.chat({
+            ignoreInstructions: pureAI, instWeight: opts.instWeight,
+            systemPrompt: buildSystemPrompt(pureAI, opts.instWeight, false),
+            messages: retryMsgs, tools: activeTools, imageB64: visionB64, onToolCall: executeToolCall, maxSteps: 8
+          });
+          if (myEpoch !== turnRequestEpoch) return { ok: false, superseded: true };
+          if (retryRes?.ok && retryRes.toolTrace?.length) res = retryRes;
+        }
+
         if (!res.ok) { APP.ui?.setStatus?.('AI Error', 'err'); APP.ui?.toast?.(res.error, 6000); return res; }
         const toolSummary = (res.toolTrace || []).map((t) => `[${t.name}: ${JSON.stringify(t.result)}]`).join(' ');
         const replyText = (res.text || '').trim() || (toolSummary ? 'Done.' : 'Ready.');
         chatHistory.push({ role: 'assistant', content: toolSummary ? `${replyText}\n(${toolSummary})` : replyText });
         APP.ui?.setStatus?.('Ready', 'ok'); APP.ui?.toast?.(`${personality.name}: ` + replyText);
-        if (replyText && replyText !== 'Done.') speakWithExpression(replyText);
+        if (replyText && replyText !== 'Done.' && replyText !== 'Ready.') speakWithExpression(replyText);
         return res;
       } finally {
         if (myEpoch === turnRequestEpoch) stopMagicGenerationPose();
@@ -1268,4 +1355,3 @@
   else (APP._botPendingBoots = APP._botPendingBoots || []).push(boot);
 })();
 @end
-
