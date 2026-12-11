@@ -686,16 +686,22 @@
       }
     }
 
+    // Points sampled along each body capsule (sphere sweep instead of one midpoint).
+    const BODY_SAMPLE_T = [0.2, 0.5, 0.8];
+    const _bodyBestHit = { point: new THREE.Vector3(), normal: new THREE.Vector3(), pen: 0, dist: 0 };
     function collideArticulatedBodyWithWorld(dt, nowMs) {
-      if (!APP.bvh || robot.mountTask || robot.hangTask || robot.mode === 'improvise') return;
+      // Runs in every mode (including improvise): body parts must never ghost through objects.
+      if (!APP.bvh || robot.mountTask || robot.hangTask) return;
       const allEnts = APP.bvh.getInteractiveEntities(); if (!allEnts.length) return;
-      const heldL = robot.held.left.obj, heldR = robot.held.right.obj, targL = robot.handTasks.left?.targetObj, targR = robot.handTasks.right?.targetObj, targBi = robot.bimanual.active ? robot.bimanual.obj : null;
+      const heldL = robot.held.left.obj, heldR = robot.held.right.obj;
       const midPt = _armV2, bodyVel = _armV3.set(robot.phys.velX, 0, robot.phys.velZ), bodyDelta = _armV4.copy(bodyVel).multiplyScalar(dt);
       const impulseBudget = new Set();
 
       for (let ei = 0; ei < allEnts.length; ei++) {
         const ent = allEnts[ei];
-        if (!ent || ent === heldL || ent === heldR || ent === targL || ent === targR || ent === targBi || isRobotTargetEntity(ent) || ent.category === 'wall' || ent.category === 'furniture') continue;
+        // Only objects physically held in the hands are exempt; the body must collide with everything else,
+        // including objects it is walking toward or reaching for.
+        if (!ent || ent === heldL || ent === heldR || ent.category === 'wall' || ent.category === 'furniture') continue;
         if ((ent._robReleaseMs && nowMs - ent._robReleaseMs < 950) || robot.handoffHoverEnts.has(ent)) continue;
         const col = getEntityCollider(ent); if (!col.parts.length || col.broadR > 2.2) continue;
         getEntRoot(ent)?.getWorldPosition(_physV1);
@@ -704,18 +710,30 @@
         const isMovable = ent.grabbable !== false && !ent.meta?.isStatic && !ent.isHeld && !isEntityHeldByRobot(ent);
         const compliance = isMovable ? THREE.MathUtils.clamp(3.2 / (3.2 + col.mass), 0.45, 0.96) : 0.0;
 
-        for (let ci = 0; ci < 5; ci++) {
-          const cap = _bodyCapsules[ci]; midPt.lerpVectors(cap.a, cap.b, 0.55);
-          if (APP.bvh.testMeshContactFast(midPt, cap.r, ent, _robHit, true)) {
-            const pen = _robHit.pen; if (pen < 0.004) continue;
-            if (isMovable) {
-              const shouldImp = !impulseBudget.has(ent);
-              APP.bvh.applyContactPhysics(ent, _robHit, bodyVel, bodyDelta, compliance, allEnts, dt, false, shouldImp);
-              impulseBudget.add(ent);
-            } else {
-              const hLen = Math.hypot(_robHit.normal.x, _robHit.normal.z);
-              if (hLen > 0.08) { const pushOut = Math.min(0.035, pen * 0.75); robot.worldPos.x += (_robHit.normal.x / hLen) * pushOut; robot.worldPos.z += (_robHit.normal.z / hLen) * pushOut; }
+        // Deepest contact over all seven capsules (torso, head, pelvis, thighs, shins, feet).
+        _bodyBestHit.pen = 0;
+        for (let ci = 0; ci < _bodyCapsules.length; ci++) {
+          const cap = _bodyCapsules[ci];
+          for (let s = 0; s < BODY_SAMPLE_T.length; s++) {
+            midPt.lerpVectors(cap.a, cap.b, BODY_SAMPLE_T[s]);
+            if (APP.bvh.testMeshContactFast(midPt, cap.r, ent, _robHit, true) && _robHit.pen > _bodyBestHit.pen) {
+              _bodyBestHit.pen = _robHit.pen; _bodyBestHit.dist = _robHit.dist;
+              _bodyBestHit.point.copy(_robHit.point); _bodyBestHit.normal.copy(_robHit.normal);
             }
+          }
+        }
+        if (_bodyBestHit.pen < 0.004) continue;
+
+        if (isMovable) {
+          const shouldImp = !impulseBudget.has(ent);
+          APP.bvh.applyContactPhysics(ent, _bodyBestHit, bodyVel, bodyDelta, compliance, allEnts, dt, false, shouldImp, true);
+          impulseBudget.add(ent);
+        } else {
+          const hLen = Math.hypot(_bodyBestHit.normal.x, _bodyBestHit.normal.z);
+          if (hLen > 0.08) {
+            const pushOut = Math.min(0.035, _bodyBestHit.pen * 0.75);
+            robot.worldPos.x += (_bodyBestHit.normal.x / hLen) * pushOut;
+            robot.worldPos.z += (_bodyBestHit.normal.z / hLen) * pushOut;
           }
         }
       }
@@ -846,7 +864,7 @@
       return contacts;
     }
     function collideFootAndBodyWithWorld(footPos, footVel, dt) {
-      if (!APP.bvh || robot.mode === 'improvise') return;
+      if (!APP.bvh) return;
       const nowMs = performance.now(), allEnts = APP.bvh.getInteractiveEntities();
       const candidates = allEnts.filter((e) => e.grabbable !== false && !e.meta?.isStatic && !e.isHeld && !isEntityHeldByRobot(e) && !isRobotTargetEntity(e) && !(e._robReleaseMs && nowMs - e._robReleaseMs < 950) && !robot.handoffHoverEnts.has(e));
       if (!candidates.length) return;
@@ -1492,7 +1510,7 @@
       if (!robot.hasPrevFootW.right) { _prevFootWR.copy(robot.feet.right.cur); robot.hasPrevFootW.right = true; }
       if (dt > 1e-4) { _footVelL.subVectors(robot.feet.left.cur, _prevFootWL).divideScalar(dt); _footVelR.subVectors(robot.feet.right.cur, _prevFootWR).divideScalar(dt); }
       _prevFootWL.copy(robot.feet.left.cur); _prevFootWR.copy(robot.feet.right.cur);
-      if (!robot.mountTask && robot.mode !== 'improvise') { collideFootAndBodyWithWorld(robot.feet.left.cur, _footVelL, dt); collideFootAndBodyWithWorld(robot.feet.right.cur, _footVelR, dt); }
+      if (!robot.mountTask) { collideFootAndBodyWithWorld(robot.feet.left.cur, _footVelL, dt); collideFootAndBodyWithWorld(robot.feet.right.cur, _footVelR, dt); }
 
       const isFloorBodyPose = Math.abs(robot.curBodyPitch) > 0.25 || robot.curHipCrouch > 0.62, maxLegReach = Math.min(robot.lengths.lThigh + robot.lengths.lShin, robot.lengths.rThigh + robot.lengths.rShin) * 0.985;
       const plantedFootY = (robot.legGrabOverride.left && !robot.legGrabOverride.right) ? robot.feet.right.cur.y : ((robot.legGrabOverride.right && !robot.legGrabOverride.left) ? robot.feet.left.cur.y : Math.min(robot.feet.left.cur.y, robot.feet.right.cur.y));
