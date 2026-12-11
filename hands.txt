@@ -965,6 +965,9 @@
   }
 
   function applyContactPhysics(ent, hit, vHand, handDelta, compliance, allEntities, dt, gentleGrab = false) {
+    // A held entity is driven by its grab controller. Swept hand contacts must
+    // not also push it or inject velocity into its Cannon body.
+    if (ent.isHeld || ent.heldByBot) return hit.pen;
     if (ent.meta?.isStatic) return hit.pen;
     const hasCannonBody = !!(ent.physics?.body && APP.CANNON);
     const intoObj = hit.normal.clone().negate();
@@ -1084,6 +1087,31 @@
     }
   }
 
+  function restoreStaticGrabEntity(ent) {
+    ent.hasGravity = false;
+    if (!ent.physics) return;
+
+    ent.physics.enabled = true;
+    ent.physics.gravity = false;
+    ent.physics.vel?.set(0, 0, 0);
+    ent.physics.angVel?.set(0, 0, 0);
+
+    const body = ent.physics.body;
+    const Cannon = APP.CANNON;
+    if (body && Cannon?.Body) {
+      body.type = Cannon.Body.STATIC;
+      body.mass = 0;
+      body.updateMassProperties();
+      body.collisionResponse = true;
+      body.velocity.set(0, 0, 0);
+      body.angularVelocity.set(0, 0, 0);
+      body.force.set(0, 0, 0);
+      body.torque.set(0, 0, 0);
+      APP.syncEntityToCannonBody?.(ent, false);
+      body.aabbNeedsUpdate = true;
+    }
+  }
+
   function releaseCurlGrab(side, withThrow = true) {
     const g = armState.curlGrab[side];
     const ent = g.ent;
@@ -1102,13 +1130,7 @@
     ent.attachedHandKey = null;
 
     if (ent.meta?.isStatic) {
-      ent.hasGravity = false;
-      if (ent.physics) {
-        ent.physics.enabled = false;
-        ent.physics.gravity = false;
-        if (ent.physics.vel) ent.physics.vel.set(0, 0, 0);
-        if (ent.physics.angVel) ent.physics.angVel.set(0, 0, 0);
-      }
+      restoreStaticGrabEntity(ent);
       g.history.length = 0;
       return;
     }
@@ -1116,6 +1138,10 @@
     if (ent.physics) {
       ent.physics.enabled = g.prevPhysicsEnabled;
       ent.physics.gravity = g.prevWasGravity;
+      // Commit the final hand-driven transform before the physics loop changes
+      // the body from KINEMATIC back to DYNAMIC.
+      APP.syncEntityToCannonBody?.(ent, false);
+      if (ent.physics.body) ent.physics.body.aabbNeedsUpdate = true;
     }
 
     if (withThrow) applyThrowVelocityFromHistory(ent, g.history);
@@ -1131,18 +1157,14 @@
       ent.heldBy = rec.prevHeldBy;
     }
     if (ent.meta?.isStatic) {
-      ent.hasGravity = false;
-      if (ent.physics) {
-        ent.physics.enabled = false;
-        ent.physics.gravity = false;
-        if (ent.physics.vel) ent.physics.vel.set(0, 0, 0);
-        if (ent.physics.angVel) ent.physics.angVel.set(0, 0, 0);
-      }
+      restoreStaticGrabEntity(ent);
       return;
     }
     if (ent.physics && !ent.isHeld) {
       ent.physics.enabled = rec.prevPhys;
       ent.physics.gravity = rec.prevGrav;
+      APP.syncEntityToCannonBody?.(ent, false);
+      if (ent.physics.body) ent.physics.body.aabbNeedsUpdate = true;
       if (withThrow) applyThrowVelocityFromHistory(ent, rec.history);
     }
   }
