@@ -700,10 +700,11 @@
     const out = [];
     for (const ent of APP.entities || []) {
       if (!ent || !ent.group?.parent || ent.group.visible === false) continue;
-      if (ent._drawingInProgress || ent._drawingLocked || ent._noHandCollision) continue;
+      if (ent._drawingInProgress || ent._drawingLocked || ent._noHandCollision || ent.userData?.noHandCollision) continue;
       if (ent.meta?.brushStyle === 'smoke') continue;
       const cat = ent.category || '';
-      if (cat === 'world_fx' || cat === 'fluid' || cat === 'fluid_pool' || cat === 'cloth' || cat === 'portal' || cat === 'sign') continue;
+      if (cat === 'fluid' || cat === 'fluid_pool' || cat === 'portal' || cat === 'sign') continue;
+      if (cat === 'world_fx' && ent.grabbable === false) continue;
       out.push(ent);
     }
     return out;
@@ -764,6 +765,17 @@
     const invInertia = 1.0 / (0.65 * R * R);
     tmpTorque.multiplyScalar(invInertia);
     if (tmpTorque.lengthSq() < 1e-4) return;
+
+    if (ent.physics?.body) {
+      const av = ent.physics.body.angularVelocity;
+      const invMassScale = THREE.MathUtils.clamp(1.0 / Math.max(0.4, ent.physics.mass || 1.0), 0.15, 1.0);
+      av.x = THREE.MathUtils.clamp(av.x + tmpTorque.x * 0.48 * invMassScale, -10, 10);
+      av.y = THREE.MathUtils.clamp(av.y + tmpTorque.y * 0.48 * invMassScale, -10, 10);
+      av.z = THREE.MathUtils.clamp(av.z + tmpTorque.z * 0.48 * invMassScale, -10, 10);
+      ent.physics.angVel?.set?.(av.x, av.y, av.z);
+      ent.physics.body.wakeUp?.();
+      return;
+    }
 
     if (ent.physics?.angVel?.addScaledVector) {
       ent.physics.angVel.addScaledVector(tmpTorque, 0.65);
@@ -856,9 +868,13 @@
       totalPush.y += lift;
       ent.group.updateMatrixWorld(true);
       if (ent.physics?.vel && ent.physics.vel.y < 0) ent.physics.vel.y = 0;
+      if (ent.physics?.body) {
+        APP.bvh?.syncEntityBody?.(ent, false);
+        if (ent.physics.body.velocity.y < 0) ent.physics.body.velocity.y = 0;
+      }
     }
 
-    if (depth > 1) return totalPush;
+    if (depth > 1 || (ent.physics?.body && APP.CANNON)) return totalPush;
 
     const col = getEntityCollider(ent);
     if (!col.parts.length || col.broadR > 3.0) return totalPush;
@@ -950,6 +966,7 @@
 
   function applyContactPhysics(ent, hit, vHand, handDelta, compliance, allEntities, dt, gentleGrab = false) {
     if (ent.meta?.isStatic) return hit.pen;
+    const hasCannonBody = !!(ent.physics?.body && APP.CANNON);
     const intoObj = hit.normal.clone().negate();
     const effCompliance = gentleGrab ? Math.min(compliance, 0.38) : compliance;
     const pushAmt = hit.pen * effCompliance;
@@ -957,13 +974,14 @@
 
     ent.group.position.add(pushVec);
     const envPushBack = resolveEntityWorldCollisions(ent, allEntities, 0);
-
     const resistedByEnv = Math.max(0, envPushBack.dot(hit.normal));
     const backToHand = hit.pen * (1.0 - effCompliance) + resistedByEnv;
 
-    if (!APP.chronos?.frozen && ent.physics?.enabled && ent.physics.vel) {
+    const canVel = !APP.chronos?.frozen && ent.grabbable !== false && ent.physics && ent.physics.vel;
+    if (canVel) {
+      const targetVel = hasCannonBody ? ent.physics.body.velocity : ent.physics.vel;
       const vHandInto = vHand.dot(intoObj);
-      const vObjInto = ent.physics.vel.dot(intoObj);
+      const vObjInto = targetVel.x * intoObj.x + targetVel.y * intoObj.y + targetVel.z * intoObj.z;
 
       let normalImp = 0;
       if (vHandInto > vObjInto) {
@@ -971,14 +989,14 @@
         const targetV = vHandInto * (1.0 + restitution);
         const dv = Math.min(8.5, (targetV - vObjInto) * Math.min(1.0, effCompliance * (gentleGrab ? 0.45 : 1.12)));
         if (dv > 0.004) {
-          ent.physics.vel.addScaledVector(intoObj, dv);
+          targetVel.x += intoObj.x * dv; targetVel.y += intoObj.y * dv; targetVel.z += intoObj.z * dv;
           addEntitySpin(ent, hit.point, intoObj.clone().multiplyScalar(dv));
           normalImp = dv;
         }
       }
 
       const tangentHandVel = vHand.clone().addScaledVector(intoObj, -vHand.dot(intoObj));
-      const tangentObjVel = ent.physics.vel.clone().addScaledVector(intoObj, -ent.physics.vel.dot(intoObj));
+      const tangentObjVel = new THREE.Vector3(targetVel.x, targetVel.y, targetVel.z).addScaledVector(intoObj, -vObjInto);
       const relTan = tangentHandVel.sub(tangentObjVel);
       const relTanLen = relTan.length();
       if (relTanLen > 0.02) {
@@ -986,19 +1004,25 @@
         const maxFricImp = Math.max(normalImp * mu, 0.25 * effCompliance * Math.min(1.0, dt * 18));
         const tanImp = Math.min(relTanLen * effCompliance * 0.55, maxFricImp);
         const tanVec = relTan.multiplyScalar(tanImp / relTanLen);
-        ent.physics.vel.add(tanVec);
+        targetVel.x += tanVec.x; targetVel.y += tanVec.y; targetVel.z += tanVec.z;
         addEntitySpin(ent, hit.point, tanVec);
       }
 
-      if (intoObj.y > 0.35 && vHand.y >= ent.physics.vel.y - 0.25) {
+      if (intoObj.y > 0.35 && vHand.y >= targetVel.y - 0.25) {
         const antiGrav = 9.81 * Math.min(0.025, Math.max(0.001, dt)) * 0.72;
-        if (ent.physics.vel.y < vHand.y + antiGrav) ent.physics.vel.y = vHand.y + antiGrav;
+        if (targetVel.y < vHand.y + antiGrav) targetVel.y = vHand.y + antiGrav;
         const grip = THREE.MathUtils.clamp((intoObj.y - 0.30) * 1.4, 0, 1);
         const tangentDelta = handDelta.clone().addScaledVector(intoObj, -handDelta.dot(intoObj));
         if (tangentDelta.lengthSq() > 1e-9) {
           ent.group.position.addScaledVector(tangentDelta, grip * effCompliance * 0.94);
           resolveEntityWorldCollisions(ent, allEntities, 0);
         }
+      }
+
+      if (hasCannonBody) {
+        ent.physics.vel.set(targetVel.x, targetVel.y, targetVel.z);
+        APP.bvh?.syncEntityBody?.(ent, false);
+        ent.physics.body.wakeUp?.();
       }
     } else if (intoObj.y > 0.35) {
       const tangentDelta = handDelta.clone().addScaledVector(intoObj, -handDelta.dot(intoObj));
@@ -1031,14 +1055,11 @@
     if (bestVel.length() > 14.0) bestVel.setLength(14.0);
 
     if (bestVel.lengthSq() > 0.03) {
-      if (APP.chronos?.frozen) {
-        ent.physics.vel?.copy(bestVel);
-      } else {
-        ent.physics.enabled = true;
-        if (ent.hasGravity !== false && ent.category !== 'voronoi_shard' && ent.category !== 'fluid_emitter') {
-          ent.physics.gravity = true;
-        }
-        ent.physics.vel?.copy(bestVel);
+      ent.physics.vel?.copy(bestVel);
+      if (ent.physics.body && !APP.chronos?.frozen) {
+        APP.bvh?.syncEntityBody?.(ent, false);
+        ent.physics.body.velocity.set(bestVel.x, bestVel.y, bestVel.z);
+        ent.physics.body.wakeUp?.();
       }
     }
 
@@ -1094,7 +1115,7 @@
 
     if (ent.physics) {
       ent.physics.enabled = g.prevPhysicsEnabled;
-      ent.physics.gravity = g.prevWasGravity || !!ent.hasGravity;
+      ent.physics.gravity = g.prevWasGravity;
     }
 
     if (withThrow) applyThrowVelocityFromHistory(ent, g.history);
@@ -1121,7 +1142,7 @@
     }
     if (ent.physics && !ent.isHeld) {
       ent.physics.enabled = rec.prevPhys;
-      ent.physics.gravity = rec.prevGrav || !!ent.hasGravity;
+      ent.physics.gravity = rec.prevGrav;
       if (withThrow) applyThrowVelocityFromHistory(ent, rec.history);
     }
   }
@@ -1160,9 +1181,18 @@
     return probes;
   }
 
+  const _robCapClosest = new THREE.Vector3(), _robCapDiff = new THREE.Vector3(), _robSegVec = new THREE.Vector3(), _robPtVec = new THREE.Vector3();
+  function closestOnSeg(p, a, b, out) {
+    _robSegVec.subVectors(b, a);
+    const l2 = _robSegVec.lengthSq();
+    if (l2 < 1e-8) return out.copy(a);
+    return out.copy(a).addScaledVector(_robSegVec, THREE.MathUtils.clamp(_robPtVec.subVectors(p, a).dot(_robSegVec) / l2, 0, 1));
+  }
+
   function resolveSweptHandObstacles(side, prevVW, vW, prevQW, qW, candidates, guards, vHand, handDelta, allInteractive, subDt, gentleGrab) {
     const probesPrev = buildHandProbeSet(prevQW, guards);
     const probesCurr = buildHandProbeSet(qW, guards);
+    const robotCaps = (APP.bot?.isEnabled?.() !== false && !APP.ik?.isGrabbingBodySide?.(side)) ? (APP.ik?.getRobotBodyCapsules?.() || []) : [];
 
     const probeW = new THREE.Vector3();
     const prevProbeW = new THREE.Vector3();
@@ -1173,6 +1203,25 @@
         const hp = probesCurr[pi];
         probeW.copy(vW).add(hp.off);
         if (probeW.y < hp.r) vW.y += hp.r - probeW.y;
+      }
+
+      if (robotCaps.length) {
+        for (let ci = 0; ci < robotCaps.length; ci++) {
+          const cap = robotCaps[ci];
+          for (let pi = 3; pi < probesCurr.length; pi++) {
+            const hp = probesCurr[pi];
+            probeW.copy(vW).add(hp.off);
+            closestOnSeg(probeW, cap.a, cap.b, _robCapClosest);
+            _robCapDiff.subVectors(probeW, _robCapClosest);
+            const needR = cap.r + hp.r, dSq = _robCapDiff.lengthSq();
+            if (dSq < needR * needR && dSq > 1e-8) {
+              const d = Math.sqrt(dSq), pen = needR - d, nrm = _robCapDiff.divideScalar(d);
+              const react = APP.ik?.collideVRHandWithRobot?.(side, probeW, vHand);
+              const pushBack = react ? Math.min(pen, react.length() * 0.72 + pen * 0.35) : pen * 0.65;
+              vW.addScaledVector(nrm, Math.min(0.028, pushBack));
+            }
+          }
+        }
       }
 
       for (let ei = 0; ei < candidates.length; ei++) {
@@ -1380,7 +1429,7 @@
       rp.vWrist.copy(rp.wPos).add(g.grabOffset);
 
       if (g.ent.physics) {
-        g.ent.physics.enabled = false;
+        if (!g.ent.physics.body) g.ent.physics.enabled = false;
         g.ent.physics.gravity = false;
         if (g.ent.physics.vel) g.ent.physics.vel.set(0, 0, 0);
         if (g.ent.physics.angVel) g.ent.physics.angVel.set(0, 0, 0);
@@ -1444,7 +1493,7 @@
       ent.isHeld = true;
       ent.heldBy = 'vr_arm_squeeze';
       if (ent.physics) {
-        ent.physics.enabled = false;
+        if (!ent.physics.body) ent.physics.enabled = false;
         ent.physics.gravity = false;
         if (ent.physics.vel) ent.physics.vel.set(0, 0, 0);
         if (ent.physics.angVel) ent.physics.angVel.set(0, 0, 0);
@@ -1619,7 +1668,7 @@
           ent.isHeld = true;
           ent.heldBy = 'vr_arm_squeeze';
           if (ent.physics) {
-            ent.physics.enabled = false;
+            if (!ent.physics.body) ent.physics.enabled = false;
             ent.physics.gravity = false;
             if (ent.physics.vel) ent.physics.vel.set(0, 0, 0);
             if (ent.physics.angVel) ent.physics.angVel.set(0, 0, 0);
@@ -1751,7 +1800,7 @@
         bestGrab.grabbedByHand = true;
         bestGrab.heldBy = 'vr_arm_' + side;
         if (bestGrab.physics) {
-          bestGrab.physics.enabled = false;
+          if (!bestGrab.physics.body) bestGrab.physics.enabled = false;
           bestGrab.physics.gravity = false;
           if (bestGrab.physics.vel) bestGrab.physics.vel.set(0, 0, 0);
           if (bestGrab.physics.angVel) bestGrab.physics.angVel.set(0, 0, 0);
@@ -2033,6 +2082,20 @@
         if (pen > worstPen) {
           worstPen = pen; worstEnt = null;
           worstPt.set(segPt.x, 0, segPt.z); worstN.set(0, 1, 0);
+        }
+      }
+      const robotCaps = APP.bot?.isEnabled?.() !== false ? (APP.ik?.getRobotBodyCapsules?.() || []) : [];
+      for (let ci = 0; ci < robotCaps.length; ci++) {
+        const cap = robotCaps[ci];
+        closestOnSeg(segPt, cap.a, cap.b, _robCapClosest);
+        _robCapDiff.subVectors(segPt, _robCapClosest);
+        const needR = cap.r + rad, dSq = _robCapDiff.lengthSq();
+        if (dSq < needR * needR && dSq > 1e-8) {
+          const d = Math.sqrt(dSq), pen = needR - d;
+          if (pen > worstPen) {
+            worstPen = pen; worstEnt = null;
+            worstPt.copy(_robCapClosest); worstN.copy(_robCapDiff).divideScalar(d);
+          }
         }
       }
       for (let e = 0; e < nearbyEnts.length; e++) {

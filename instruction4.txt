@@ -940,11 +940,39 @@
     const pos = refWorldPos ? refWorldPos.clone() : hp.clone().addScaledVector(f, 0.78);
     pos.y = clamp(refWorldPos ? (refWorldPos.y - 0.24) : (handY - 0.16), 0.14, hp.y + 0.05);
     wf.position.copy(pos); wf.visible = true;
+    APP.syncWorkFloorBody?.(wf.position, wf.scale, wf.visible);
   }
   function toggleGravity(force) {
     S.gravityOn = typeof force === 'boolean' ? force : !S.gravityOn;
-    if (S.gravityOn) { placeWorkFloorAtHandHeight(); for (const ent of rigidBodies) { if (ent.rb) ent.rb.sleeping = false; if (ent.physics) ent.physics.gravity = true; } toast('Rigid-Body Gravity ON + Workbench Shelf', 2200); }
-    else { if (workFloor) workFloor.visible = false; for (const ent of rigidBodies) { if (ent.physics) ent.physics.gravity = false; } toast('Zero-G Placement Mode ON', 1600); }
+    if (S.gravityOn) {
+      placeWorkFloorAtHandHeight();
+      APP.syncWorkFloorBody?.(workFloor?.position, workFloor?.scale, !!workFloor?.visible);
+      for (const ent of rigidBodies) {
+        if (ent.rb) ent.rb.sleeping = false;
+        if (ent.physics) {
+          ent.physics.gravity = true;
+          ent.physics.enabled = true;
+          ent.physics.body?.wakeUp?.();
+        }
+      }
+      toast('Rigid-Body Gravity ON + Workbench Shelf', 2200);
+    } else {
+      if (workFloor) {
+        workFloor.visible = false;
+        APP.syncWorkFloorBody?.(workFloor.position, workFloor.scale, false);
+      }
+      for (const ent of rigidBodies) {
+        if (ent.physics) {
+          ent.physics.gravity = false;
+          if (ent.physics.body) {
+            ent.physics.body.velocity?.set?.(0, 0, 0);
+            ent.physics.body.angularVelocity?.set?.(0, 0, 0);
+            ent.physics.body.wakeUp?.();
+          }
+        }
+      }
+      toast('Zero-G Placement Mode ON', 1600);
+    }
     S.dirty = true;
   }
 
@@ -962,6 +990,12 @@
     for (let k = 0; k < supportPts.length; k++) { tmpSupportPt.copy(supportPts[k]).applyMatrix4(root.matrixWorld); if (tmpSupportPt.y < initMinY) initMinY = tmpSupportPt.y; }
     const mass = clamp(Math.max(0.001, sz.x * sz.y * sz.z) * 38.0, 0.4, 10.0), radius = Math.max(0.05, sz.length() * 0.44), inertia = Math.max(0.020, mass * radius * radius * 0.55);
     ent.rb = { localBox, subBoxes, supportPts, radius, mass, invMass: 1 / mass, invInertia: 1 / inertia, vel: new V3(), angVel: new V3(), bounce: 0.28, friction: 0.65, handGrabbed: false, sleeping: false, sleepTimer: 0, pinnedToParent: !!pinnedToParent, prevMinY: Number.isFinite(initMinY) ? initMinY : root.position.y + ly0, lastPos: root.position.clone(), lastSyncedVel: new V3(), density: /stone|metal|iron|sword|hammer|axe|car|robot/i.test(ent.name || '') ? 1.45 : 0.55 };
+    if (ent.meta) ent.meta.subBoxes = subBoxes;
+    if (ent.physics && APP.CANNON) {
+      ent.physics.enabled = true;
+      ent.physics.mass = mass;
+      APP.rebuildEntityPhysics?.(ent);
+    }
     if (!rigidBodies.includes(ent)) rigidBodies.push(ent);
   }
   const tmpInvM = new THREE.Matrix4(), tmpLocalPt = new V3(), tmpBoxClamped = new V3(), tmpWorldClamped = new V3();
@@ -980,11 +1014,19 @@
   }
   // Floor / Shelf / Water physics ONLY — all object-to-object pushing logic removed so models stay in exact positions!
   function stepRigidBodies(dt) {
+    if (workFloor) APP.syncWorkFloorBody?.(workFloor.position, workFloor.scale, workFloor.visible);
     if (APP.chronos?.frozen || S.scalingActive) return;
     const safeDt = Math.min(0.025, Math.max(0.004, dt || 0.016));
     for (let i = rigidBodies.length - 1; i >= 0; i--) {
       const ent = rigidBodies[i]; if (!ent || !ent.group?.parent) { rigidBodies.splice(i, 1); continue; }
-      if (!S.riggingOn || !entityHasRig(ent)) ent.grabbable = true;
+      if (!ent._sculptGrabLockedUntilRelease && (!S.riggingOn || !entityHasRig(ent))) ent.grabbable = true;
+      if (ent.physics?.body && APP.CANNON) {
+        if (ent.rb) {
+          ent.rb.lastPos.copy(ent.group.position);
+          ent.rb.vel.copy(ent.physics.vel || ent.rb.vel);
+        }
+        continue;
+      }
       const rb = ent.rb; if (!rb) continue;
       if (ent.isHeld || rb.handGrabbed) {
         rb.sleeping = false; rb.sleepTimer = 0; rb.pinnedToParent = false;
@@ -1071,11 +1113,12 @@
       if (ent) {
         ent._origGrabbable = true;
         ent._sculptGrabLockedUntilRelease = true;
+        ent._noHandCollision = true;
         ent.grabbable = false;
         ent.userData = ent.userData || {};
-        Object.assign(ent.userData, { sculptGrabLockedUntilRelease: true, noHandCollision: true, noCollision: true, collider: false, _handCol: false });
+        Object.assign(ent.userData, { sculptGrabLockedUntilRelease: true, noHandCollision: true });
         root.userData = root.userData || {};
-        Object.assign(root.userData, { sculptGrabLockedUntilRelease: true, noHandCollision: true, noCollision: true, collider: false, _handCol: false });
+        Object.assign(root.userData, { sculptGrabLockedUntilRelease: true, noHandCollision: true });
         S.grabLockEntities.add(ent);
       }
       if (S.riggingOn && entityHasRig(ent)) { ent._origGrabbable = true; ent.grabbable = false; }
@@ -1601,8 +1644,10 @@
     for (const ent of S.grabLockEntities) {
       if (!ent) continue;
       ent._sculptGrabLockedUntilRelease = false;
-      if (ent.userData) { ent.userData.sculptGrabLockedUntilRelease = false; ent.userData.noHandCollision = false; ent.userData.noCollision = false; ent.userData.collider = true; ent.userData._handCol = true; }
-      if (ent.group?.userData) { ent.group.userData.sculptGrabLockedUntilRelease = false; ent.group.userData.noHandCollision = false; ent.group.userData.noCollision = false; ent.group.userData.collider = true; ent.group.userData._handCol = true; }
+      ent._noHandCollision = false;
+      if (ent.userData) { ent.userData.sculptGrabLockedUntilRelease = false; ent.userData.noHandCollision = false; }
+      if (ent.group?.userData) { ent.group.userData.sculptGrabLockedUntilRelease = false; ent.group.userData.noHandCollision = false; }
+      APP.bvh?.clearEntityCache?.(ent);
       if (!S.riggingOn || !entityHasRig(ent)) ent.grabbable = ent._origGrabbable !== false;
     }
     S.grabLockEntities.clear();
@@ -2130,6 +2175,15 @@
     toggleAwarenessFill, toggleAIErase, toggleTextured, toggleRigging,
     undo: undoLast, clear: clearAll, setMode, cycleMode, setHint, setNameMode, setBrushRadius, setColorIndex,
     refreshPhysics: (ent, root, pinned) => initRigidBody(ent, root, pinned),
+    getActiveWorkspaceObstacle: () => {
+      const drawingNow = !!(S.sculptOn && (S.state === 1 || S.cur.size > 0 || S.keyG || S.mouse.down));
+      let box = null;
+      if (S.rawGroup && S.rawGroup.visible && (S.strokes.length > 0 || S.cur.size > 0)) {
+        const b = new THREE.Box3().setFromObject(S.rawGroup);
+        if (!b.isEmpty() && isFinite(b.min.x)) box = b;
+      }
+      return { drawingNow, sculptOn: !!S.sculptOn, box };
+    },
     getRawGroup: () => S.rawGroup, getUndoStack: () => S.undo, state: S
   };
 

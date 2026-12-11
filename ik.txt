@@ -582,6 +582,10 @@
         pushKinSeg('right_forearm', rA.p1.x, rA.p1.y, rA.p1.z, rA.p2.x, rA.p2.y, rA.p2.z, 0.046, 'box', !pickR);
         pushKinSeg('right_hand', rA.p2.x, rA.p2.y, rA.p2.z, rA.tip.x, rA.tip.y, rA.tip.z, 0.052, 'sphere', !pickR);
       }
+      for (let i = 0; i < _kinSegOut.length; i++) {
+        const s = _kinSegOut[i];
+        s.isHand = s.id.endsWith('_hand') || s.id.endsWith('_forearm');
+      }
       return _kinSegOut;
     }
 
@@ -605,10 +609,8 @@
     }
 
     function syncRobotPhysicsBodies(dt = 0.016) {
-      if (APP._indexControlsRobotPhysics) return;
       const CANNON = APP.CANNON, world = APP.physicsWorld;
-      const horizontalBody = Math.abs(robot.curBodyPitch || 0) > 0.55;
-      if (!CANNON || !world || !robot.ready || !_kinBodiesEnabled || !C.isEnabled() || robot.mountTask || robot.hangTask || horizontalBody) {
+      if (!CANNON || !world || !robot.ready || !_kinBodiesEnabled || !C.isEnabled() || robot.hangTask) {
         APP.robotPhysicsBodiesActive = false;
         if (_cannonBodies.size) {
           for (const body of _cannonBodies.values()) { body.collisionResponse = false; body.position.set(0, -50, 0); body.velocity.set(0, 0, 0); }
@@ -634,7 +636,13 @@
             const halfZ = seg.id === 'chest' ? 0.115 : (seg.id === 'hips' ? 0.105 : seg.r);
             shape = new CANNON.Box(new CANNON.Vec3(halfX, halfY, halfZ));
           }
-          body = new CANNON.Body({ mass: 0, type: CANNON.Body.KINEMATIC, material: APP.defaultPhysicsMaterial || undefined });
+          body = new CANNON.Body({
+            mass: 0,
+            type: CANNON.Body.KINEMATIC,
+            material: APP.defaultPhysicsMaterial || undefined,
+            collisionFilterGroup: seg.isHand ? 4 : 2,
+            collisionFilterMask: 1
+          });
           body.addShape(shape);
           body.userData = { isRobotCollider: true, part: seg.id };
           world.addBody(body);
@@ -675,8 +683,8 @@
       }
     }
 
-    if (!APP.syncRobotPhysicsBodies) APP.syncRobotPhysicsBodies = syncRobotPhysicsBodies;
-    if (!APP.setRobotPhysicsBodiesEnabled) APP.setRobotPhysicsBodiesEnabled = setRobotPhysicsBodiesEnabled;
+    APP.syncRobotPhysicsBodies = syncRobotPhysicsBodies;
+    APP.setRobotPhysicsBodiesEnabled = setRobotPhysicsBodiesEnabled;
 
     // 4. TWO-WAY COMPLIANT CONTACT & VR GRABBING
     function applyBodyImpulse(part, intoRobotDir, normalSpeed, hitPointW, penetration = 0, tangentSpeed = 0) {
@@ -881,17 +889,18 @@
 
     const _colBudget = new Set();
     function collideArticulatedBodyWithWorld(dt, nowMs) {
-      if (!APP.bvh || robot.mountTask || robot.hangTask || Math.abs(robot.curBodyPitch || 0) > 0.55) return;
+      if (!APP.bvh || robot.hangTask) return;
       const allEnts = APP.bvh.getInteractiveEntities(); if (!allEnts.length) return;
-      const heldL = robot.held.left.obj, heldR = robot.held.right.obj;
+      const heldL = robot.held.left.obj, heldR = robot.held.right.obj, mountEnt = robot.mountTask?.ent || null;
       const bodyVel = _armV3.set(robot.phys.velX, 0, robot.phys.velZ), bodyDelta = _armV4.copy(bodyVel).multiplyScalar(dt);
       const cannonActive = !!(APP.CANNON && APP.robotPhysicsBodiesActive);
+      const horizontalBody = Math.abs(robot.curBodyPitch || 0) > 0.55;
       _colBudget.clear();
       const sampleFracs = [0.25, 0.55, 0.85];
 
       for (let ei = 0; ei < allEnts.length; ei++) {
         const ent = allEnts[ei];
-        if (!ent || ent === heldL || ent === heldR || isRobotTargetEntity(ent)) continue;
+        if (!ent || ent === heldL || ent === heldR || ent === mountEnt || isRobotTargetEntity(ent)) continue;
         if (ent.category === 'floor' || ent.id === 'floor') continue;
         if ((ent._robReleaseMs && nowMs - ent._robReleaseMs < 950) || robot.handoffHoverEnts.has(ent)) continue;
 
@@ -899,12 +908,12 @@
         const hasCannonBody = !!(ent.physics?.body && APP.CANNON);
         if (!isStaticObs && hasCannonBody && cannonActive) continue;
 
-        const col = getEntityCollider(ent); if (!col.parts.length || col.broadR > 12.0) continue;
-        getEntRoot(ent)?.getWorldPosition(_physV1);
-        if (Math.hypot(_physV1.x - robot.worldPos.x, _physV1.z - robot.worldPos.z) > col.broadR + 0.72) continue;
+        const b = getEntityBoundsWorld(ent); if (!b) continue;
+        if (Math.hypot(b.center[0] - robot.worldPos.x, b.center[2] - robot.worldPos.z) > b.radius + (horizontalBody ? 1.15 : 0.78)) continue;
 
         const isMovable = !isStaticObs && !ent.isHeld && !isEntityHeldByRobot(ent);
-        const compliance = isMovable ? THREE.MathUtils.clamp(3.2 / (3.2 + col.mass), 0.45, 0.96) : 0.0;
+        const col = getEntityCollider(ent);
+        const compliance = isMovable ? THREE.MathUtils.clamp(3.2 / (3.2 + (col?.mass || 0.8)), 0.45, 0.96) : 0.0;
 
         for (let ci = 0; ci < _bodyCapsules.length; ci++) {
           const cap = _bodyCapsules[ci];
@@ -915,10 +924,9 @@
               const pen = _robHit.pen; if (pen < 0.002) continue;
               if (isMovable) {
                 const shouldImp = !_colBudget.has(ent);
-                APP.bvh.applyContactPhysics(ent, _robHit, bodyVel, bodyDelta, compliance, allEnts, dt, false, shouldImp);
+                APP.bvh.applyContactPhysics(ent, _robHit, bodyVel, bodyDelta, compliance, allEnts, dt, false, shouldImp, true);
                 _colBudget.add(ent);
-              } else {
-                // Full 100% static horizontal push-out + wall sliding so body capsules NEVER pass inside tables/chairs/walls
+              } else if (!robot.mountTask) {
                 const hLen = Math.hypot(_robHit.normal.x, _robHit.normal.z);
                 if (hLen > 0.08) {
                   const nx = _robHit.normal.x / hLen, nz = _robHit.normal.z / hLen;
@@ -1214,13 +1222,15 @@
         } else {
           obj.isHeld = false; obj.heldBy = null;
           if (obj.physics) {
-            obj.physics.enabled = true; obj.physics.gravity = obj.meta?.isStatic ? false : true; obj.physics.sleeping = false;
+            obj.physics.enabled = !!slot.prevPhysicsEnabled;
+            obj.physics.gravity = obj.meta?.isStatic ? false : !!slot.prevGravity;
+            obj.physics.sleeping = false;
             if (applyMomentum) {
               if (slot.velSmooth.lengthSq() > 0.002) obj.physics.vel.copy(slot.velSmooth);
               else if (slot.history.length >= 2) { const first = slot.history[0], last = slot.history[slot.history.length - 1]; obj.physics.vel.copy(last.p).sub(first.p).divideScalar(Math.max(0.02, (last.t - first.t) * 0.001)); }
               else obj.physics.vel.set(0, 0, 0);
               if (obj.physics.vel.length() > 8.5) obj.physics.vel.setLength(8.5);
-              if (slot.angVelSmooth.lengthSq() > 0.01) { obj.physics.angVel?.copy?.(slot.angVelSmooth); if (rootObj) { const ud = rootObj.userData || (rootObj.userData = {}); ud._handRotState = ud._handRotState || { angVel: new THREE.Vector3() }; ud._handRotState.angVel.copy(slot.angVelSmooth); } }
+              if (slot.angVelSmooth.lengthSq() > 0.01) { obj.physics.angVel?.copy?.(slot.angVelSmooth); if (rootObj && !obj.physics.body) { const ud = rootObj.userData || (rootObj.userData = {}); ud._handRotState = ud._handRotState || { angVel: new THREE.Vector3() }; ud._handRotState.angVel.copy(slot.angVelSmooth); } }
             } else { obj.physics.vel.set(0, 0, 0); obj.physics.angVel?.set?.(0, 0, 0); }
             if (obj.physics.body) {
               syncEntityPhysicsBody?.(obj, !applyMomentum);
@@ -1979,7 +1989,26 @@
             fB.getWorldPosition(L.p1);
           }
           if (!robot.hangTask && !grabbedLimb && APP.bvh && allInteractive.length && !isTwoHandCarry && !isPlacingRelease && !isJumpingNow) {
-            const skipArmEnt = heldEnt || task?.targetObj || robot.bimanual.obj || robot.mountTask?.ent || null, segDirF = _v4.subVectors(L.p2, L.p1), fLen = segDirF.length();
+            const skipArmEnt = heldEnt || task?.targetObj || robot.bimanual.obj || robot.mountTask?.ent || null;
+            const segDirU = _v5.subVectors(L.p1, L.p0), uLen = segDirU.length();
+            if (uLen > 0.05) {
+              segDirU.divideScalar(uLen);
+              if (APP.bvh.testSegmentAgainstEntities(L.p0, segDirU, uLen, 0.044, allInteractive, _robHit, skipArmEnt)) {
+                const uEnt = _robHit.ent;
+                if (uEnt && uEnt.category !== 'floor' && uEnt.id !== 'floor') {
+                  const isMovU = uEnt.grabbable !== false && !uEnt.meta?.isStatic && uEnt.category !== 'wall' && uEnt.category !== 'furniture' && !uEnt.isHeld && !isEntityHeldByRobot(uEnt);
+                  if (isMovU && !(uEnt.physics?.body && cannonActive) && !isPicking && !isPlacing && !isTouching) {
+                    const colU = getEntityCollider(uEnt);
+                    APP.bvh.applyContactPhysics(uEnt, _robHit, handVel, handDelta, THREE.MathUtils.clamp(2.4 / (2.4 + (colU?.mass || 0.8)), 0.35, 0.94), allInteractive, dt, false, true, true);
+                  } else if (!isMovU) {
+                    const penU = Math.min(0.06, _robHit.pen);
+                    _armV1.addScaledVector(_robHit.normal, penU);
+                    avoidBias.addScaledVector(_robHit.normal, Math.min(0.24, penU * 3.0));
+                  }
+                }
+              }
+            }
+            const segDirF = _v4.subVectors(L.p2, L.p1), fLen = segDirF.length();
             if (fLen > 0.05) {
               segDirF.divideScalar(fLen);
               if (APP.bvh.testSegmentAgainstEntities(L.p1, segDirF, fLen, 0.036, allInteractive, _robHit, skipArmEnt)) {

@@ -757,6 +757,7 @@
         grasp: maxDim > 0.25 ? '2h' : '1h', pos: r3(p),
         top_y: b ? r2(b.maxY) : r2(p.y + 0.06),
         size: b ? [r2(b.size[0]), r2(b.size[1]), r2(b.size[2])] : null,
+        gravity: !!o.physics?.gravity,
         held: isEntityHeldByRobot(o) ? 'robot' : (o.isHeld ? 'user' : null)
       };
     }).sort((a, b) => a.d - b.d).slice(0, 14);
@@ -849,13 +850,25 @@
   function syncEntityPhysicsBody(ent, zeroVelocities = false) {
     const body = ent?.physics?.body, root = getEntRoot(ent);
     if (!body || !root) return;
-    body.position.set(root.position.x, root.position.y, root.position.z);
-    body.quaternion.set(root.quaternion.x, root.quaternion.y, root.quaternion.z, root.quaternion.w);
+    if (typeof APP.syncEntityToCannonBody === 'function') {
+      APP.syncEntityToCannonBody(ent, !zeroVelocities);
+    } else {
+      const lc = ent.meta?.localCenter;
+      if (lc) {
+        _v5.copy(lc).applyQuaternion(root.quaternion).add(root.position);
+        body.position.set(_v5.x, _v5.y, _v5.z);
+      } else {
+        body.position.set(root.position.x, root.position.y, root.position.z);
+      }
+      body.quaternion.set(root.quaternion.x, root.quaternion.y, root.quaternion.z, root.quaternion.w);
+    }
     if (zeroVelocities) {
       body.velocity.set(0, 0, 0);
       body.angularVelocity.set(0, 0, 0);
       ent.physics.vel?.set?.(0, 0, 0);
       ent.physics.angVel?.set?.(0, 0, 0);
+      if (ent.physics._lastSyncedVel) ent.physics._lastSyncedVel.set(0, 0, 0);
+      if (ent.physics._lastSyncedAngVel) ent.physics._lastSyncedAngVel.set(0, 0, 0);
     }
     body.wakeUp?.();
   }
@@ -873,14 +886,15 @@
     if (_frameRigidsGen === bvhFrameGen) return _frameRigidsList;
     const seen = new Set(), out = [];
     for (const o of (APP.rigidObjects || [])) {
-      if (o && o.group?.parent && !isRobotOwnedGroup(o.group) && !o._drawingInProgress && !o._drawingLocked && !o._noHandCollision && o.meta?.brushStyle !== 'smoke') {
+      if (o && o.group?.parent && !isRobotOwnedGroup(o.group) && !o._drawingInProgress && !o._drawingLocked && !o._noHandCollision && !o.userData?.noHandCollision && o.meta?.brushStyle !== 'smoke') {
         seen.add(o); out.push(ensureEntityProps(o));
       }
     }
     for (const e of (APP.entities || [])) {
       if (!e || seen.has(e) || !e.group?.parent || e.group.visible === false || isRobotOwnedGroup(e.group)) continue;
-      if (e._drawingInProgress || e._drawingLocked || e._noHandCollision || e.meta?.brushStyle === 'smoke') continue;
-      if (e.category === 'world_fx' || e.category === 'portal' || e.category === 'wall' || e.category === 'sign' || e.category === 'puzzle_pad') continue;
+      if (e._drawingInProgress || e._drawingLocked || e._noHandCollision || e.userData?.noHandCollision || e.meta?.brushStyle === 'smoke') continue;
+      if (e.category === 'portal' || e.category === 'wall' || e.category === 'sign' || e.category === 'puzzle_pad') continue;
+      if (e.category === 'world_fx' && e.grabbable === false) continue;
       seen.add(e); out.push(ensureEntityProps(e));
     }
     _frameRigidsGen = bvhFrameGen; _frameRigidsList = out;
@@ -918,7 +932,7 @@
   // ====================================================================
   // 2. FAST BVH COLLIDER, RAY-PARITY INTERIOR CHECK & CONTAINER SOLVER
   // ====================================================================
-  const BVH_MAX_TRIS = 3200, BVH_LEAF_SIZE = 8, spinningEnts = new Set();
+  const BVH_MAX_TRIS = 24000, BVH_LEAF_SIZE = 8, spinningEnts = new Set();
   function buildGeometryBVH(geo) {
     if (!geo?.attributes?.position) return null;
     if (geo.userData._handBVH && geo.userData._handBVHVer === geo.attributes.position.version) return geo.userData._handBVH;
@@ -1079,8 +1093,16 @@
     const col = getEntityCollider(ent);
     let bounds;
     if (!col.parts.length) {
-      const p = ent.group.position, r = ent.halfExtent || ent.radius || 0.05;
-      bounds = { min: [p.x - r, p.y - r, p.z - r], max: [p.x + r, p.y + r, p.z + r], center: [p.x, p.y, p.z], size: [r * 2, r * 2, r * 2], radius: r, minY: p.y - r, maxY: p.y + r };
+      const box = new THREE.Box3().setFromObject(ent.group);
+      if (!box.isEmpty() && isFinite(box.min.y)) {
+        const sz = new THREE.Vector3(), ct = new THREE.Vector3();
+        box.getSize(sz); box.getCenter(ct);
+        const rad = Math.max(0.03, sz.length() * 0.5);
+        bounds = { min: [box.min.x, box.min.y, box.min.z], max: [box.max.x, box.max.y, box.max.z], center: [ct.x, ct.y, ct.z], size: [Math.max(0.02, sz.x), Math.max(0.02, sz.y), Math.max(0.02, sz.z)], radius: rad, minY: box.min.y, maxY: box.max.y };
+      } else {
+        const p = ent.group.position, r = ent.halfExtent || ent.radius || 0.05;
+        bounds = { min: [p.x - r, p.y - r, p.z - r], max: [p.x + r, p.y + r, p.z + r], center: [p.x, p.y, p.z], size: [r * 2, r * 2, r * 2], radius: r, minY: p.y - r, maxY: p.y + r };
+      }
     } else {
       let minX = Infinity, minY = Infinity, minZ = Infinity, maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
       for (let i = 0; i < col.parts.length; i++) {
@@ -1464,7 +1486,7 @@
   function queryPartBVH(part, probeW, radius, checkInside, prevProbeW) {
     const { mesh, instanceIndex, bvh, isHugeShell } = part;
     if (instanceIndex >= 0) { mesh.getMatrixAt(instanceIndex, cInstM); cWorldM.multiplyMatrices(mesh.matrixWorld, cInstM); } else cWorldM.copy(mesh.matrixWorld);
-    if (Math.abs(cWorldM.determinant()) < 1e-12) return null;
+    if (Math.abs(cWorldM.determinant()) < 1e-24) return null;
     cInvM.copy(cWorldM).invert(); cLocalPt.copy(probeW).applyMatrix4(cInvM);
 
     const inside = (checkInside && !isHugeShell) ? isLocalPointInsideBVH(bvh, cLocalPt.x, cLocalPt.y, cLocalPt.z) : false;
@@ -1487,9 +1509,25 @@
     return null;
   }
 
+  const _fbBox = new THREE.Box3(), _fbPt = new THREE.Vector3();
   function testMeshContactFast(probePtW, probeRadius, ent, outHit, checkInside = true, prevProbePtW = null) {
     if (!ent?.group) return false;
-    ent.group.updateMatrixWorld(true); const col = getEntityCollider(ent); if (!col.parts.length) return false;
+    ent.group.updateMatrixWorld(true); const col = getEntityCollider(ent);
+    if (!col.parts.length) {
+      const b = getEntityBoundsWorld(ent);
+      if (!b) return false;
+      _fbBox.min.set(b.min[0], b.min[1], b.min[2]);
+      _fbBox.max.set(b.max[0], b.max[1], b.max[2]);
+      _fbBox.clampPoint(probePtW, _fbPt);
+      const dSq = probePtW.distanceToSquared(_fbPt);
+      if (dSq >= probeRadius * probeRadius) return false;
+      const d = Math.sqrt(dSq);
+      outHit.point.copy(_fbPt);
+      if (d > 1e-5) outHit.normal.subVectors(probePtW, _fbPt).divideScalar(d);
+      else outHit.normal.set(0, 1, 0);
+      outHit.dist = d; outHit.pen = probeRadius - d;
+      return true;
+    }
     ent.group.getWorldPosition(cWPos); const maxReach = col.broadR + probeRadius + 0.08;
     if (probePtW.distanceToSquared(cWPos) > maxReach * maxReach) return false;
     let bestPen = 0, bestDist = probeRadius;
@@ -1511,8 +1549,9 @@
     const out = [];
     for (const ent of APP.entities || []) {
       if (!ent || !ent.group?.parent || ent.group.visible === false || isRobotOwnedGroup(ent.group)) continue;
-      if (ent._drawingInProgress || ent._drawingLocked || ent._noHandCollision || ent.meta?.brushStyle === 'smoke') continue;
-      if (ent.category === 'world_fx' || ent.category === 'portal' || ent.category === 'sign') continue;
+      if (ent._drawingInProgress || ent._drawingLocked || ent._noHandCollision || ent.userData?.noHandCollision || ent.meta?.brushStyle === 'smoke') continue;
+      if (ent.category === 'portal' || ent.category === 'sign') continue;
+      if (ent.category === 'world_fx' && ent.grabbable === false) continue;
       out.push(ensureEntityProps(ent));
     }
     _frameInterGen = bvhFrameGen; _frameInterList = out;
@@ -1620,18 +1659,18 @@
   }
 
   const _intoObjTmp = new THREE.Vector3(), _tanHandTmp = new THREE.Vector3(), _tanObjTmp = new THREE.Vector3(), _tanDeltaTmp = new THREE.Vector3(), _surfPushTmp = new THREE.Vector3();
-  function applyContactPhysics(ent, hit, vHand, handDelta, compliance, allEntities, dt, gentleGrab = false, applyImpulse = true) {
+  function applyContactPhysics(ent, hit, vHand, handDelta, compliance, allEntities, dt, gentleGrab = false, applyImpulse = true, skipIfCannonRobot = false) {
     if (isRobotTargetEntity(ent)) return 0;
-    const nowMs = performance.now(), recentlyPlaced = !!(ent._robReleaseMs && nowMs - ent._robReleaseMs < 1100);
+    const nowMs = performance.now(), recentlyPlaced = !!(ent._robReleaseMs && nowMs - ent._robReleaseMs < 950);
     if (recentlyPlaced) return 0;
 
     const hasCannonBody = !!(ent.physics?.body && APP.CANNON);
-    if (hasCannonBody && APP.robotPhysicsBodiesActive) {
+    if (skipIfCannonRobot && hasCannonBody && APP.robotPhysicsBodiesActive) {
       if (applyImpulse) ent.physics.body.wakeUp?.();
       return Math.min(0.008, hit.pen * 0.15);
     }
 
-    const intoObj = _intoObjTmp.copy(hit.normal).negate(), handSpd = vHand.length(), isPrecisionPoke = handSpd < 0.34 || gentleGrab;
+    const intoObj = _intoObjTmp.copy(hit.normal).negate(), handSpd = vHand.length(), isPrecisionPoke = handSpd < 0.30 || gentleGrab;
     _surfPushTmp.copy(intoObj);
     const minY = getEntityMinY(ent), T = getSupportTable();
     const onFloor = minY <= 0.025;
@@ -1650,32 +1689,36 @@
     const dispMag = Math.min(0.024, hit.pen) * posComp;
     if (!hasCannonBody) {
       ent.group.position.addScaledVector(_surfPushTmp, dispMag);
+    } else if (dispMag > 0.0005 && ent.physics.body.type === APP.CANNON.Body.DYNAMIC) {
+      ent.group.position.addScaledVector(_surfPushTmp, dispMag * 0.65);
+      syncEntityPhysicsBody(ent, false);
     }
     if (ent.physics) ent.physics.sleeping = false;
     const envPushBack = hasCannonBody ? _zeroVecTmp : resolveEntityWorldCollisions(ent, allEntities, 0);
     const backToHand = hit.pen * (isPrecisionPoke ? 0.15 : (1.0 - posComp)) + Math.max(0, envPushBack.dot(hit.normal));
 
-    if (applyImpulse && ent.physics?.enabled && ent.physics.vel) {
+    const canReceiveVel = applyImpulse && ent.grabbable !== false && !ent.meta?.isStatic && ent.physics?.vel;
+    if (canReceiveVel) {
       const targetVel = hasCannonBody ? ent.physics.body.velocity : ent.physics.vel;
       const vHandInto = vHand.dot(_surfPushTmp), vObjInto = targetVel.x * _surfPushTmp.x + targetVel.y * _surfPushTmp.y + targetVel.z * _surfPushTmp.z;
       let normalImp = 0;
       if (vHandInto > vObjInto) {
-        const dv = Math.min(2.6, (vHandInto - vObjInto) * Math.min(0.85, compliance * 0.78));
-        if (dv > 0.04) {
+        const dv = Math.min(3.4, (vHandInto - vObjInto) * Math.min(0.95, compliance * 0.88));
+        if (dv > 0.025) {
           targetVel.x += _surfPushTmp.x * dv; targetVel.y += _surfPushTmp.y * dv; targetVel.z += _surfPushTmp.z * dv;
-          if (!isPrecisionPoke && dv > 0.25) addEntitySpin(ent, hit.point, _surfPushTmp.clone().multiplyScalar(dv), 0.28);
+          if (!isPrecisionPoke && dv > 0.16) addEntitySpin(ent, hit.point, _surfPushTmp.clone().multiplyScalar(dv), 0.34);
           normalImp = dv;
         }
       }
       _tanHandTmp.copy(vHand).addScaledVector(_surfPushTmp, -vHand.dot(_surfPushTmp));
       _tanObjTmp.set(targetVel.x, targetVel.y, targetVel.z).addScaledVector(_surfPushTmp, -vObjInto);
       const relTan = _tanHandTmp.sub(_tanObjTmp), relTanLen = relTan.length();
-      if (relTanLen > 0.08) {
-        const tanMag = Math.min(relTanLen * posComp * 0.24, Math.max(normalImp * 0.35, 0.12 * posComp * Math.min(1.0, dt * 15))) / relTanLen;
+      if (relTanLen > 0.06) {
+        const tanMag = Math.min(relTanLen * posComp * 0.28, Math.max(normalImp * 0.38, 0.14 * posComp * Math.min(1.0, dt * 15))) / relTanLen;
         targetVel.x += relTan.x * tanMag; targetVel.y += relTan.y * tanMag; targetVel.z += relTan.z * tanMag;
       }
       const spdSq = targetVel.x * targetVel.x + targetVel.y * targetVel.y + targetVel.z * targetVel.z;
-      if (spdSq > 25) { const s = 5 / Math.sqrt(spdSq); targetVel.x *= s; targetVel.y *= s; targetVel.z *= s; }
+      if (spdSq > 36) { const s = 6 / Math.sqrt(spdSq); targetVel.x *= s; targetVel.y *= s; targetVel.z *= s; }
       if (hasCannonBody) {
         ent.physics.vel.set(targetVel.x, targetVel.y, targetVel.z);
         ent.physics.body.wakeUp?.();
@@ -2319,6 +2362,8 @@
     getBodyPartsWorld: () => C.fn.getBodyPartsWorld?.() || null,
     getRobotBodyCapsules: () => C.fn.getRobotBodyCapsules?.() || [],
     isTargetObject: (ent) => isRobotTargetEntity(ent),
+    isHandGraspingEntity: (ent) => isRobotTargetEntity(ent) || !!(ent?._robReleaseMs && performance.now() - ent._robReleaseMs < 240),
+    isGrabbingBodySide: (side) => !!robot.bodyGrabs?.[side],
     worldToLocal: (wx, wy, wz) => { worldToRobotLocal(wx, wy, wz, _v2); return { left_m: Number(_v2.x.toFixed(2)), height_m: Number(_v2.y.toFixed(2)), forward_m: Number(_v2.z.toFixed(2)) }; },
     getEyeTransform: (outPos, outLookAt) => {
       if (!robot.ready || !robot.bones.head) return false;
