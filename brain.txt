@@ -1,11 +1,12 @@
 
+
 # ======================================================================
-# brain.txt — Social Perception, Memory, Honest Tools & Hybrid Brain (v5.0)
+# brain.txt — Social Perception, Memory, Honest Tools & Hybrid Brain (v5.1)
 # ======================================================================
 
 @ability: robot_brain_subsystem
 @autorun
-@desc: World-space user hand/gesture/clap/demonstration/offering perception, zero-delay scene & shape awareness, training_memory.txt integration, fast chunked PCM Gemini Live WebSocket with echo gate & immediate scene sync, 100% honest physical verification (never returning ok:true on uncompleted/failed actions), emotion & layered FBX+IK tool schemas, robot-only gaze tracking (no facial animation), and crystal-clear robot-vs-user identity.
+@desc: World-space user hand/gesture/clap/demonstration/offering perception, zero-delay scene/border/appearance awareness, training_memory.txt integration, multi-beat concept-aware speech gesture sequencing (saying_no, pointing_back, thinking, counting, etc.) with AI improvisation fallback, fast chunked PCM Gemini Live WebSocket, and 100% honest physical verification.
 @match: brain subsystem
 @code:
 (function () {
@@ -20,7 +21,7 @@
     const {
       ensureEntityProps, getSceneRigidEntities, isEntityHeldByRobot, getEntityWorldCenter,
       resolveSceneTarget, scoreNameMatch, loadPersonalityFile, parsePersonalityText,
-      loadRobotModel, openRobotPickerModal, normalizeAngle, getSupportTable,
+      loadRobotModel, openRobotPickerModal, normalizeAngle, getSupportTable, getRoomBounds,
       saveLearnerState, awaitActionOutcome, getCompactRadar
     } = C;
 
@@ -433,11 +434,9 @@
     APP.getLastPointedSpot = APP.getLastPointedSpot || getLastPointedSpot;
 
     // ==================================================================
-    // 3. ROBOT GAZE TRACKING (NO FACIAL MORPHS) & CREATION AURA VFX
+    // 3. ROBOT GAZE TRACKING & CREATION AURA VFX
     // ==================================================================
-    function discoverFacialMorphTargets() {
-      facialState.morphMeshes = []; // Robot body: no facial animation needed
-    }
+    function discoverFacialMorphTargets() { facialState.morphMeshes = []; }
     function updateFacialAndGazeSystem(dt, elapsedSec, isSpeakingNow) {
       const g = robot.gaze;
       if (g) {
@@ -477,7 +476,7 @@
     }
 
     // ==================================================================
-    // 4. SPEECH INTENT (CONCURRENT LAYERED GESTURES) & WORLD SNAPSHOT
+    // 4. GRANULAR MULTI-BEAT SPEECH GESTURES & WORLD SNAPSHOT
     // ==================================================================
     function ensureFacingUserForSpeech() {
       if (!robot.ready || robot.mode !== 'idle' || robot.activePostureHold || robot.improvHold || robot.mountTask || robot.hangTask || robot.wallLeanTask || robot.walkTarget.active || robot.jumpTask?.active || (missionState.active && missionState.active.status === 'running') || C.fn.isActionBusy?.() || !APP.headPos) return;
@@ -490,14 +489,44 @@
       if (!robot.lookUserForced) C.fn.setLookTarget?.('teacher', false);
     }
 
+    const _speechBeatTimers = [];
+    let _lastSpeechConcept = '';
+    const FALLBACK_CONCEPTS = ['explain', 'curious', 'comparing', 'counting', 'thinking', 'agree'];
+
+    function clearSpeechBeatTimers() {
+      while (_speechBeatTimers.length) clearTimeout(_speechBeatTimers.pop());
+    }
+
+    function classifyClauseConcept(clauseLow) {
+      if (/\b(no|nope|nah|disagree|never|not really|incorrect|wrong|refuse|can't|cannot|don't|لا|مستحيل|أرفض|غير صحيح)\b/i.test(clauseLow)) return { concept: 'saying_no', emotion: 'disagree', intent: 'disagree' };
+      if (/\b(behind|back there|in back|rear|look back|behind you|behind me|خلفك|وراءك|في الخلف)\b/i.test(clauseLow)) return { concept: 'pointing_back', emotion: 'curious', intent: 'spatial' };
+      if (/\b(above|up there|sky|ceiling|overhead|فوق|أعلى|السماء)\b/i.test(clauseLow)) return { concept: 'pointing_up', emotion: 'curious', intent: 'spatial' };
+      if (/\b(below|down there|floor|ground|under|تحت|أسفل|الأرض)\b/i.test(clauseLow)) return { concept: 'pointing_down', emotion: 'curious', intent: 'spatial' };
+      if (/\b(think|ponder|hmm|maybe|perhaps|let me think|wonder|consider|analyze|أفكر|ربما|دعني أفكر)\b/i.test(clauseLow)) return { concept: 'thinking', emotion: 'curious', intent: 'think' };
+      if (/\b(confused|puzzled|huh|weird|strange|not sure|don't understand|متحير|غريب|لا أفهم)\b/i.test(clauseLow)) return { concept: 'confused', emotion: 'confused', intent: 'confused' };
+      if (/\b(don't know|no idea|beats me|who knows|whatever|shrug|لا أدري|لا أعرف)\b/i.test(clauseLow)) return { concept: 'shrug', emotion: 'confused', intent: 'uncertain' };
+      if (/\b(first|second|third|one|two|three|list|steps|أولا|ثانيا|ثالثا)\b/i.test(clauseLow)) return { concept: 'counting', emotion: 'neutral', intent: 'explain' };
+      if (/\b(compare|versus|either|on the other hand|option|both|مقارنة|خيار|من جهة أخرى)\b/i.test(clauseLow)) return { concept: 'comparing', emotion: 'curious', intent: 'explain' };
+      if (/\b(actually|but|wait a minute|listen|however|seriously|argue|dispute|لا بل|ولكن|اسمع)\b/i.test(clauseLow)) return { concept: 'arguing', emotion: 'assertive', intent: 'argue' };
+      if (/\b(sorry|unfortunately|disappointed|failed|unable|sad|missed|oh no|آسف|للأسف|عذرا|حزين)\b/i.test(clauseLow)) return { concept: 'disappointed', emotion: 'disappointed', intent: 'apologetic' };
+      if (/!|\b(awesome|great|amazing|wow|cool|fantastic|love|excited|yay|رائع|ممتاز|جميل|مذهل)\b/i.test(clauseLow)) return { concept: 'excited', emotion: 'excited', intent: 'excited' };
+      if (/\b(thank|thanks|welcome|pleasure|bow|grateful|شكرا|أهلا بك|عفوا)\b/i.test(clauseLow)) return { concept: 'bow', emotion: 'warm', intent: 'agree' };
+      if (/\b(yes|yeah|sure|agree|exactly|of course|right|definitely|totally|absolutely|نعم|حسنا|موافق|بالطبع|أكيد)\b/i.test(clauseLow)) return { concept: 'saying_yes', emotion: 'warm', intent: 'agree' };
+      if (/^(hi|hello|hey|greetings|salam|marhaba|مرحبا|أهلا|اهلا|السلام)/i.test(clauseLow)) return { concept: 'greet', emotion: 'warm', intent: 'greeting' };
+      if (/\?|why|what|where|how|who|curious|interesting|هل|لماذا|أين|كيف/i.test(clauseLow)) return { concept: 'curious', emotion: 'curious', intent: 'question' };
+      let alt = FALLBACK_CONCEPTS[Math.floor(Math.random() * FALLBACK_CONCEPTS.length)];
+      if (alt === _lastSpeechConcept) alt = FALLBACK_CONCEPTS[(FALLBACK_CONCEPTS.indexOf(alt) + 1) % FALLBACK_CONCEPTS.length];
+      return { concept: alt, emotion: 'neutral', intent: 'explain' };
+    }
+
     function notifySpeech(text) {
       const raw = String(text || '').trim(), low = raw.toLowerCase(), now = performance.now();
       if (!raw) return;
       ensureFacingUserForSpeech();
       const norm = low.replace(/[^a-z0-9\u0600-\u06FF]+/g, ' ').trim();
-      if (norm && norm === speechState.lastNotifiedNorm && now - speechState.lastNotifiedMs < 4000) return;
+      if (norm && norm === speechState.lastNotifiedNorm && now - speechState.lastNotifiedMs < 2500) return;
       speechState.lastNotifiedNorm = norm; speechState.lastNotifiedMs = now;
-      speechState.startedAt = now; speechState.until = now + Math.max(1400, Math.min(7000, raw.length * 55));
+      speechState.startedAt = now; speechState.until = now + Math.max(1400, Math.min(7500, raw.length * 55));
 
       speechState.semanticGesture = 'none'; speechState.emotionalTone = 'neutral'; speechState.magnitude = null;
       if (/\b(tiny|small|little|micro|narrow|short|صغير|صغيرة|قليل)\b/i.test(low)) { speechState.semanticGesture = 'small_size'; speechState.magnitude = 'small'; }
@@ -508,16 +537,29 @@
 
       if (robot.activePostureHold || robot.mountTask || robot.hangTask || robot.jumpTask?.active || robot.bimanual.active || robot.handTasks.left || robot.handTasks.right || robot.mode === 'improvise') return;
 
-      if (/\b(no|nope|nah|disagree|never|not really|incorrect|wrong|refuse|can't do that|لا|مستحيل|غير صحيح)\b/i.test(low)) { speechState.intent = 'disagree'; C.fn.playLayeredBehavior?.('refusing', { emotion: 'disagree' }); }
-      else if (/\b(actually|but|wait a minute|listen|however|seriously|argue|dispute|لا بل|ولكن|اسمع)\b/i.test(low)) { speechState.intent = 'argue'; C.fn.playLayeredBehavior?.('arguing', { emotion: 'assertive' }); }
-      else if (/\b(confused|puzzled|huh|weird|not sure|don't understand|what is this|متحير|غريب|لا أفهم)\b/i.test(low)) { speechState.intent = 'confused'; C.fn.playLayeredBehavior?.('confused', { emotion: 'confused' }); }
-      else if (/\b(yes|yeah|sure|agree|exactly|of course|right|definitely|totally|absolutely|نعم|حسنا|موافق|بالطبع|أكيد)\b/i.test(low)) { speechState.intent = 'agree'; C.fn.playLayeredBehavior?.('agree', { emotion: 'warm' }); }
-      else if (/\b(sorry|unfortunately|disappointed|cannot|can't|failed|unable|sad|missed|oh no|آسف|للأسف|عذرا|لا أستطيع)\b/i.test(low)) { speechState.emotionalTone = 'apologetic'; speechState.intent = 'apologetic'; C.fn.playLayeredBehavior?.('disappointed', { emotion: 'disappointed' }); }
-      else if (/\b(don't know|no idea|beats me|who knows|shrug|لا أدري|لا أعرف)\b/i.test(low)) { speechState.intent = 'uncertain'; C.fn.playLayeredBehavior?.('shrug', { emotion: 'confused' }); }
-      else if (/!|awesome|great|amazing|wow|cool|fantastic|love|excited|yay|رائع|ممتاز|جميل|مذهل/i.test(low)) { speechState.emotionalTone = 'excited'; speechState.intent = 'excited'; C.fn.playLayeredBehavior?.('excited', { emotion: 'excited' }); }
-      else if (/\?|why|what|where|how|who|curious|interesting|wonder|هل|لماذا|أين|كيف|مثير/i.test(low)) { speechState.emotionalTone = 'question'; speechState.intent = 'question'; embodiedSelf.affect.thinking = Math.max(embodiedSelf.affect.thinking, 0.58); C.fn.playLayeredBehavior?.(speechState.semanticGesture === 'thinking_uncertain' ? 'confused' : 'curious', { emotion: 'curious' }); }
-      else if (/^(hi|hello|hey|greetings|welcome|salam|marhaba|مرحبا|أهلا|اهلا|السلام)/i.test(low)) { speechState.intent = 'greeting'; C.fn.composeDynamicGesture?.('wave', 1.0); }
-      else { speechState.intent = 'explain'; C.fn.playLayeredBehavior?.('explain', { emotion: 'neutral' }); }
+      clearSpeechBeatTimers();
+      const clauses = raw.split(/[.!?\u061F,;:\n]+/).map((c) => c.trim()).filter((c) => c.length >= 2).slice(0, 3);
+      const beats = [];
+      for (const cl of (clauses.length ? clauses : [raw])) {
+        const b = classifyClauseConcept(cl.toLowerCase());
+        if (!beats.length || beats[beats.length - 1].concept !== b.concept) beats.push(b);
+      }
+
+      const runBeat = (beat) => {
+        if (robot.activePostureHold || robot.mountTask || robot.hangTask || robot.jumpTask?.active || robot.bimanual.active || robot.handTasks.left || robot.handTasks.right || robot.mode === 'improvise') return;
+        _lastSpeechConcept = beat.concept;
+        speechState.intent = beat.intent;
+        if (beat.emotion === 'excited' || beat.emotion === 'disappointed' || beat.intent === 'question') speechState.emotionalTone = beat.emotion;
+        if (beat.emotion === 'curious') embodiedSelf.affect.thinking = Math.max(embodiedSelf.affect.thinking, 0.52);
+        if (beat.concept === 'greet') C.fn.composeDynamicGesture?.('wave', 1.0);
+        else C.fn.playLayeredBehavior?.(beat.concept, { emotion: beat.emotion });
+      };
+
+      if (beats[0]) runBeat(beats[0]);
+      for (let i = 1; i < beats.length; i++) {
+        const b = beats[i];
+        _speechBeatTimers.push(setTimeout(() => runBeat(b), i * 1150));
+      }
     }
 
     function speakWithExpression(text) {
@@ -545,7 +587,7 @@
       };
 
       const nowMs = performance.now();
-      const allRigids = getSceneRigidEntities(), table = getSupportTable();
+      const allRigids = getSceneRigidEntities(), table = getSupportTable(), rb = getRoomBounds?.() || { minX: -15, maxX: 15, minZ: -15, maxZ: 15 };
       const objects = allRigids.map((o) => {
         const geo = APP.bvh?.analyzeEntityGeometry?.(o);
         const b = geo?.bounds || APP.bvh?.getEntityBoundsWorld?.(o);
@@ -594,10 +636,12 @@
       const obstacles = (C.fn.getWalkObstacles ? C.fn.getWalkObstacles() : []).slice(0, 12).map((ob) => ({ id: ob.id, kind: ob.kind, minX: r2(ob.minX), maxX: r2(ob.maxX), minZ: r2(ob.minZ), maxZ: r2(ob.maxZ), topY: r2(ob.topY) }));
 
       return {
+        room_bounds: { minX: r2(rb.minX), maxX: r2(rb.maxX), minZ: r2(rb.minZ), maxZ: r2(rb.maxZ) },
         support_table: table ? { x: r2(table.x), z: r2(table.z), top_y: r2(table.topY) } : null,
         obstacles_nearby: obstacles,
         MY_ROBOT_BODY: {
           identity: `YOU ARE THIS 3D HUMANOID ROBOT (${robot.modelName})`,
+          appearance: APP.appearance?.getState?.() || null,
           pos: robStatus.world_pos, yaw_deg: robStatus.body_yaw_deg, posture: robStatus.posture, mode: robStatus.mode,
           emotion: robStatus.emotion || 'neutral',
           walking: !!robStatus.walking, walk_style: robStatus.walk_style, airborne: robStatus.airborne,
@@ -696,26 +740,26 @@
       }
     };
 
-    const BRAIN_TOOL_NAMES = new Set(['train_and_remember', 'recall_memory', 'forget_memory', 'record_user_feedback', 'generate_or_show_picture']);
+    const BRAIN_TOOL_NAMES = new Set(['train_and_remember', 'recall_memory', 'forget_memory', 'record_user_feedback', 'generate_or_show_picture', 'set_robot_appearance']);
     const BOT_TOOLS = [
-      { name: 'perceive_world', description: 'Get real-time 3D positions, shapes, support surfaces, and physics states of ALL scene objects, human user, obstacles, and your own humanoid body.', parameters: { type: 'object', properties: { target: { type: 'string' }, detail: { type: 'string' } } } },
+      { name: 'perceive_world', description: 'Get real-time 3D positions, shapes, support surfaces, room borders, appearance, and physics states of ALL scene objects, human user, obstacles, and your own humanoid body.', parameters: { type: 'object', properties: { target: { type: 'string' }, detail: { type: 'string' } } } },
       { name: 'inspect_object', description: 'Get exact 3D shape, size, hollowness, interior floor, and surfaces of an object.', parameters: { type: 'object', properties: { target: { type: 'string' } }, required: ['target'] } },
-      { name: 'search_animations', description: 'Search discovered GitHub "animations" FBX library semantically by emotion, action, or style.', parameters: { type: 'object', properties: { query: { type: 'string' }, emotion: { type: 'string' } }, required: ['query'] } },
+      { name: 'search_animations', description: 'Search discovered GitHub "animations" FBX library semantically by emotion, fine-grained concept (e.g. "saying_no", "pointing_back", "thinking"), or style.', parameters: { type: 'object', properties: { query: { type: 'string' }, emotion: { type: 'string' } }, required: ['query'] } },
       { name: 'change_robot_model', description: 'Change your 3D character model (.glb URL, repo asset name, "default" for Xbot, or "picker").', parameters: { type: 'object', properties: { model: { type: 'string' } }, required: ['model'] } },
-      { name: 'walk_to', description: 'Walk using obstacle avoidance & personal-space keep-out to user, home, any entity, "pointed_spot", [x, z], or direction + distance_m. Styles: "normal","casual","confident","march","sneak","tiptoe","run","jog","swagger","happy","excited","disappointed","limp","tired","zombie".', parameters: { type: 'object', properties: { target: { type: 'string' }, x: { type: 'number' }, z: { type: 'number' }, direction: { type: 'string' }, distance_m: { type: 'number' }, style: { type: 'string' } } } },
+      { name: 'walk_to', description: 'Walk using obstacle/border avoidance & personal-space keep-out to user, home, any entity, "pointed_spot", [x, z], or direction + distance_m. Styles: "normal","casual","confident","march","sneak","tiptoe","run","jog","swagger","happy","excited","disappointed","limp","tired","zombie".', parameters: { type: 'object', properties: { target: { type: 'string' }, x: { type: 'number' }, z: { type: 'number' }, direction: { type: 'string' }, distance_m: { type: 'number' }, style: { type: 'string' } } } },
       { name: 'jump', description: 'Perform a real ballistic jump in place or forward with natural squat anticipation and landing compression.', parameters: { type: 'object', properties: { height_m: { type: 'number' }, forward_m: { type: 'number' }, style: { type: 'string' } } } },
       { name: 'turn_to', description: 'Pivot body toward target ("around", "left", "right", "user", "pointed_spot", entity) or angle_deg.', parameters: { type: 'object', properties: { target: { type: 'string' }, angle_deg: { type: 'number' }, relative: { type: 'boolean' } } } },
       { name: 'set_posture', description: 'Change full-body posture and HOLD it naturally until changed: "stand", "crouch", "sit", "kneel", "lay_back", or "lay_front".', parameters: { type: 'object', properties: { posture: { type: 'string' } }, required: ['posture'] } },
-      { name: 'set_emotion', description: 'Set emotional state ("excited", "disappointed", "confused", "assertive", "disagree", "neutral") WITHOUT interrupting walking or held objects. Smoothly adapts ongoing walk or layers upper-body posture.', parameters: { type: 'object', properties: { emotion: { type: 'string' }, intensity: { type: 'number' }, duration_s: { type: 'number' } }, required: ['emotion'] } },
+      { name: 'set_emotion', description: 'Set emotional state ("excited", "disappointed", "confused", "assertive", "disagree", "neutral") WITHOUT interrupting walking or held objects.', parameters: { type: 'object', properties: { emotion: { type: 'string' }, intensity: { type: 'number' }, duration_s: { type: 'number' } }, required: ['emotion'] } },
       { name: 'follow_user', description: 'Follow the user continuously.', parameters: { type: 'object', properties: { enabled: { type: 'boolean' } }, required: ['enabled'] } },
       { name: 'offer_handshake', description: 'Approach user and shake hands.', parameters: { type: 'object', properties: {} } },
       { name: 'lean_against_wall', description: 'Walk to a nearby wall and lean against it naturally until told otherwise.', parameters: { type: 'object', properties: {} } },
-      { name: 'express_gesture', description: 'Bone-masked layered gesture/emotion (auto-preserves held objects & walking!). Concepts: "arguing", "confused", "refusing", "excited", "disappointed", "wave", "curious", "agree", "disagree", "thinking", "shrug", "empathy", "explain".', parameters: { type: 'object', properties: { concept: { type: 'string' }, emotion: { type: 'string' }, intensity: { type: 'number' }, duration: { type: 'number' }, loop: { type: 'boolean' } }, required: ['concept'] } },
-      { name: 'improvise_motion', description: 'Improvise full-body pose, dance, or choreography. Pass hold=true to keep final pose indefinitely, or loop=true to continue smoothly until stopped.', parameters: { type: 'object', properties: { intent: { type: 'string' }, base_fbx: { type: 'string' }, hold: { type: 'boolean' }, loop: { type: 'boolean' }, queue: { type: 'boolean' }, duration: { type: 'number' }, keyframes: { type: 'array', items: KEYFRAME_SCHEMA } }, required: ['intent', 'keyframes'] } },
+      { name: 'express_gesture', description: 'Play a bone-masked layered gesture/emotion (auto-preserves held objects & walking, matches FBX library or improvises with AI & training_memory.txt!). Supports granular concepts: "saying_no", "saying_yes", "pointing_back", "thinking", "counting", "comparing", "arguing", "confused", "refusing", "excited", "disappointed", "wave", "curious", "shrug", "bow", "explain".', parameters: { type: 'object', properties: { concept: { type: 'string' }, emotion: { type: 'string' }, intensity: { type: 'number' }, duration: { type: 'number' }, loop: { type: 'boolean' } }, required: ['concept'] } },
+      { name: 'improvise_motion', description: 'Improvise full-body pose, dance, or detailed multi-beat choreography whenever no FBX exists or for custom creative gestures. Pass hold=true to keep final pose, or loop=true to repeat smoothly.', parameters: { type: 'object', properties: { intent: { type: 'string' }, base_fbx: { type: 'string' }, hold: { type: 'boolean' }, loop: { type: 'boolean' }, queue: { type: 'boolean' }, duration: { type: 'number' }, keyframes: { type: 'array', items: KEYFRAME_SCHEMA } }, required: ['intent', 'keyframes'] } },
       { name: 'interact_physics', description: 'Physical action: pick_up, place_on_table, place_on_object, place_at_pos, hand_to_teacher, toss_to_teacher, throw_at, touch, pet, poke, push, hit, shake, kick, rotate_wheel, swap_hands, release. Set confused=true to cautiously examine an unfamiliar object before grasping.', parameters: { type: 'object', properties: { action: { type: 'string' }, object_id: { type: 'string' }, hand: { type: 'string' }, target: { type: 'string' }, target_pos: { type: 'array', items: { type: 'number' } }, speed: { type: 'number' }, confused: { type: 'boolean' } }, required: ['action'] } },
       { name: 'rotate_held_object', description: 'Rotate a held object smoothly.', parameters: { type: 'object', properties: { angle_deg: { type: 'number' }, axis: { type: 'string' }, speed_deg: { type: 'number' }, target: { type: 'string' } } } },
       { name: 'perform_sequence', description: 'PRIMARY MULTI-STEP MISSION TOOL. Pack ALL steps of a multi-part request into ONE perform_sequence call. Executes autonomously end-to-end.', parameters: { type: 'object', properties: { title: { type: 'string' }, steps: { type: 'array', items: SEQUENCE_STEP_SCHEMA } }, required: ['steps'] } },
-      { name: 'point_at', description: 'Point index finger at any object, target_pos, "pointed_spot", or user (preserves walking & other held hand).', parameters: { type: 'object', properties: { target: { type: 'string' }, target_pos: { type: 'array', items: { type: 'number' } }, hand: { type: 'string' }, duration: { type: 'number' } } } },
+      { name: 'point_at', description: 'Point index finger at any object, target_pos, "pointed_spot", "behind", or user (preserves walking & other held hand).', parameters: { type: 'object', properties: { target: { type: 'string' }, target_pos: { type: 'array', items: { type: 'number' } }, hand: { type: 'string' }, duration: { type: 'number' } } } },
       { name: 'look_at', description: 'Turn head toward a target entity, "pointed_spot", "teacher", or [x,y,z].', parameters: { type: 'object', properties: { target: { type: 'string' }, target_pos: { type: 'array', items: { type: 'number' } } } } },
       { name: 'mount_on', description: 'Sit on, straddle, or stand on top of furniture/large object.', parameters: { type: 'object', properties: { target: { type: 'string' }, mode: { type: 'string' } }, required: ['target'] } },
       { name: 'use_object', description: 'Pick up and use a prop or mount furniture.', parameters: { type: 'object', properties: { object_id: { type: 'string' }, action: { type: 'string' } } } },
@@ -723,7 +767,7 @@
       { name: 'copy_teacher', description: 'Mirror user hand positions & posture. mode="live" | "stop".', parameters: { type: 'object', properties: { mode: { type: 'string' } }, required: ['mode'] } },
       { name: 'set_ik_handles', description: 'Show or hide draggable 3D IK handles.', parameters: { type: 'object', properties: { visible: { type: 'boolean' } }, required: ['visible'] } },
       { name: 'relax_pose', description: 'Stop current action or posture hold and return to standing relaxed pose.', parameters: { type: 'object', properties: {} } },
-      { name: 'fbx_inspired_action', description: 'Play an FBX reference animation semantically matched from the GitHub "animations" folder, automatically adapted/masked to held objects, walking, and obstacles.', parameters: { type: 'object', properties: { intent: { type: 'string' }, emotion: { type: 'string' }, target: { type: 'string' }, speed: { type: 'number' }, loop: { type: 'boolean' } }, required: ['intent'] } },
+      { name: 'fbx_inspired_action', description: 'Play & smartly edit an FBX reference animation matched from the GitHub "animations" folder (e.g. "saying_no", "pointing_back", "thinking", "dance", "excited"), automatically bone-masked to held objects and walking.', parameters: { type: 'object', properties: { intent: { type: 'string' }, emotion: { type: 'string' }, target: { type: 'string' }, speed: { type: 'number' }, amplitude: { type: 'number' }, loop: { type: 'boolean' } }, required: ['intent'] } },
       { name: 'spawn_fbx', description: 'Spawn an .fbx character/prop into the room.', parameters: { type: 'object', properties: { filename: { type: 'string' }, x: { type: 'number' }, y: { type: 'number' }, z: { type: 'number' } }, required: ['filename'] } },
       { name: 'learn_skill', description: 'Save current pose as a named skill.', parameters: { type: 'object', properties: { name: { type: 'string' }, description: { type: 'string' }, duration: { type: 'number' } }, required: ['name', 'description'] } },
       { name: 'play_clip', description: 'Replay a saved skill by name.', parameters: { type: 'object', properties: { name: { type: 'string' }, speed: { type: 'number' } }, required: ['name'] } },
@@ -735,7 +779,7 @@
       { name: 'set_environment', description: 'Change environment (default, matrix_black, construct_gray, 360:<name>).', parameters: { type: 'object', properties: { environment: { type: 'string' } }, required: ['environment'] } },
       { name: 'run_instruction', description: 'Run any built-in instruction ability.', parameters: { type: 'object', properties: { command: { type: 'string' } }, required: ['command'] } },
       { name: 'spawn_repo_asset', description: 'Spawn any .glb, image, or video asset from repo or imports.', parameters: { type: 'object', properties: { name: { type: 'string' } }, required: ['name'] } },
-      { name: 'train_and_remember', description: 'Save a rule in training_memory.txt.', parameters: { type: 'object', properties: { input: { type: 'string' }, rule: { type: 'string' }, domain: { type: 'string' } }, required: ['rule'] } },
+      { name: 'train_and_remember', description: 'Save a rule or learned gesture in training_memory.txt.', parameters: { type: 'object', properties: { input: { type: 'string' }, rule: { type: 'string' }, domain: { type: 'string' } }, required: ['rule'] } },
       { name: 'recall_memory', description: 'Query training_memory.txt.', parameters: { type: 'object', properties: { query: { type: 'string' } } } },
       { name: 'forget_memory', description: 'Forget a learned rule matching keyword.', parameters: { type: 'object', properties: { query: { type: 'string' } }, required: ['query'] } },
       { name: 'record_user_feedback', description: 'Record praise or correction from the user.', parameters: { type: 'object', properties: { positive: { type: 'boolean' }, note: { type: 'string' } }, required: ['positive'] } },
@@ -759,9 +803,13 @@
         for (const entry of extraBotTools.values()) if (entry?.decl?.name && !sysOnly.some((x) => x.name === entry.decl.name)) sysOnly.push(entry.decl);
         sysOnly.push(DELEGATE_AI_TOOL); return sysOnly;
       }
-      if (pureAI) return BOT_TOOLS.filter((t) => t.name !== 'run_instruction');
-      const list = [...BOT_TOOLS], seen = new Set(list.map((t) => t.name));
-      for (const entry of extraBotTools.values()) if (entry?.decl?.name && !seen.has(entry.decl.name)) { seen.add(entry.decl.name); list.push(entry.decl); }
+      const list = pureAI ? BOT_TOOLS.filter((t) => t.name !== 'run_instruction') : [...BOT_TOOLS];
+      const seen = new Set(list.map((t) => t.name));
+      for (const entry of extraBotTools.values()) {
+        if (entry?.decl?.name && !seen.has(entry.decl.name) && (!pureAI || BRAIN_TOOL_NAMES.has(entry.decl.name))) {
+          seen.add(entry.decl.name); list.push(entry.decl);
+        }
+      }
       return list;
     }
 
@@ -927,7 +975,14 @@
         if (C.fn.playLayeredBehavior) return Object.assign({ ok: true }, C.fn.playLayeredBehavior(a.concept || 'curious', { emotion: a.emotion || a.concept, intensity: a.intensity ?? 1.0, duration: a.duration, loop: !!a.loop }));
         return Object.assign({ ok: true }, C.fn.composeDynamicGesture(a.concept || 'curious', a.intensity ?? 1.0, a.emotion) || {});
       }
-      if (name === 'improvise_motion') { const r = C.fn.improviseMotion(a.intent, a.keyframes, a.loop, a.hold, a.base_fbx, a.queue, a.duration || 0); return await awaitPhysicalAndVerify(r, 'improvise', a, (a.loop || a.hold) ? 450 : 3200); }
+      if (name === 'improvise_motion') {
+        const r = C.fn.improviseMotion(a.intent, a.keyframes, a.loop, a.hold, a.base_fbx, a.queue, a.duration || 0);
+        if (Array.isArray(a.keyframes) && a.keyframes.length && a.intent && !/^(aware_copy|contextual_greet)/.test(String(a.intent))) {
+          const cleanInt = String(a.intent).toLowerCase().replace(/[^a-z0-9_ ]+/g, '').trim();
+          if (cleanInt && !robot.aiImprovCache.has(cleanInt)) robot.aiImprovCache.set(cleanInt, a.keyframes);
+        }
+        return await awaitPhysicalAndVerify(r, 'improvise', a, (a.loop || a.hold) ? 450 : 3200);
+      }
       if (name === 'interact_physics') {
         if (a.confused) C.fn.setEmotionState?.('confused', 0.85, 5000);
         const r = C.fn.interactPhysics(a.action, a.object_id, a.target, a.speed, a.hand, a.target_pos, false, 0, false, false, { confused: !!a.confused });
@@ -984,7 +1039,7 @@
       if (name === 'forget_memory') { const tmRes = forgetTrainingMemory(a.query); const aiRes = APP.ai?.memory ? APP.ai.memory.forget(a.query) : null; return { ok: true, training_memory: tmRes, brain_memory: aiRes }; }
       if (name === 'record_user_feedback') { recordReinforcement(!!a.positive, a.note || ''); return APP.ai?.memory ? { ok: true, recorded: APP.ai.memory.recordFeedback(a.positive ? true : (a.note || 'Correction'), a.note || '') } : { ok: true, reinforced: !!a.positive }; }
       if (name === 'delegate_ai_generation') return await executeDelegateGeneration(a.request || '');
-      if ((!pureAI || BRAIN_TOOL_NAMES.has(name)) && extraBotTools.has(name)) return await extraBotTools.get(name).handler(a);
+      if (extraBotTools.has(name) && (!pureAI || BRAIN_TOOL_NAMES.has(name))) return await extraBotTools.get(name).handler(a);
       if (name === 'create_procedural_object') {
         if (typeof APP.createProcedural !== 'function') return { ok: false, error: 'APP.createProcedural missing.' };
         startMagicGenerationPose();
@@ -1038,16 +1093,17 @@
         : '';
       const liveScope = APP.ai?.getLiveScope ? APP.ai.getLiveScope() : 'system_and_ai';
       const extraPromptNotes = C.extraPromptNotes || new Map();
-      const fbxFiles = APP.fbx?.listAnimations ? APP.fbx.listAnimations().slice(0, 40) : [];
+      const fbxFiles = APP.fbx?.listAnimations ? APP.fbx.listAnimations().slice(0, 120) : [];
 
       const lines = [
         `You are ${personality.name}, a hyper-realistic, autonomous embodied robot companion (${robot.modelName}) in Mixed Reality. You have NO facial animation; express all emotion and state through body posture, chest/shoulder breathing, head gaze tracking, and gestures.`,
         'CORE BEHAVIORAL DIRECTIVES:',
-        '1. ACT IMMEDIATELY WITHOUT CHATTER: When asked to do ANY physical task or express emotion (walk, run, sneak, jump, turn, grab, stack, place inside container, give, toss, kick, sit, kneel, crouch, lay down, dance, point, lean, mount, argue, refuse, confuse, excite), IMMEDIATELY invoke the tool(s). NEVER reply with filler before acting.',
+        '1. ACT IMMEDIATELY WITHOUT CHATTER: When asked to do ANY physical task, change appearance, or express emotion (walk, run, sneak, jump, turn, grab, stack, place inside container, give, toss, kick, sit, kneel, crouch, lay down, dance, point, lean, mount, argue, refuse, confuse, excite, hologram), IMMEDIATELY invoke the tool(s). NEVER reply with filler before acting.',
         '2. PHYSICAL REALITY ALWAYS OVERRIDES ANIMATION: You have a Hybrid Gemini + FBX + Procedural IK controller:',
         '   - Holding an object + arguing/gesturing? Call `express_gesture("arguing")` or `fbx_inspired_action("arguing")`; the controller keeps your IK grasp locked and retargets gestures onto your free arm.',
         '   - Walking + receiving exciting/disappointed news? Call `set_emotion("excited")` or `set_emotion("disappointed")` (or `walk_to(style=...)`) — NEVER stop walking; it smoothly transitions into matching walk FBX / procedural excitement.',
         '   - Unfamiliar/confusing object interaction? Use `set_emotion("confused")` + `interact_physics(action="touch")` or `interact_physics(action="pick_up", confused=true)` to cautiously examine before grasping.',
+        '   - Granular expressive concepts & non-repetition: Match tiny expressive details directly to FBX or creative procedural improvisation using `express_gesture` or `fbx_inspired_action` (e.g. "saying_no", "pointing_back", "thinking", "counting", "comparing", "shrug", "bow"). If no FBX matches a novel gesture, improvise detailed keyframes with `improvise_motion` and optionally save reusable gestures via `train_and_remember(..., domain="Learned Gestures")`.',
         '   - Pointing while walking or holding? Call `point_at(...)` — preserves locomotion and your other held hand.',
         '3. COMPLETE ENTIRE MISSIONS AUTONOMOUSLY: Chain multi-step requests into ONE `perform_sequence(steps=[...])` call so your body finishes the WHOLE task smoothly.',
         '4. LONG-DURATION POSTURES & DANCES: `set_posture`, `lean_against_wall`, `mount_on`, and `improvise_motion(hold=true)` or `improvise_motion(loop=true)` hold your pose/motion until changed.',
@@ -1060,10 +1116,12 @@
         brainMemory,
         'WORLD:', awareness
       ];
-      if (isLiveWS && liveScope === 'system_only') lines.push('Use `delegate_ai_generation(request)` for custom 3D modeling or scripts.');
-      else if (useInst) {
+      if (isLiveWS && liveScope === 'system_only') {
+        if (extraPromptNotes.size) { for (const n of extraPromptNotes.values()) lines.push(n); }
+        lines.push('Use `delegate_ai_generation(request)` for custom 3D modeling or scripts.');
+      } else {
         if (extraPromptNotes.size) { const seen = new Set(); for (const n of extraPromptNotes.values()) if (!seen.has(n)) { seen.add(n); lines.push(n); } }
-        if (instSummary) lines.push(`INSTRUCTIONS (${w}%):`, instSummary);
+        if (useInst && instSummary) lines.push(`INSTRUCTIONS (${w}%):`, instSummary);
       }
       return lines.filter(Boolean).join('\n');
     }
@@ -1104,6 +1162,7 @@
       activePlaySources.forEach((src) => { try { src.stop(); } catch (_) {} }); activePlaySources.clear();
       nextPlayTime = audioCtx ? audioCtx.currentTime : 0; liveTranscriptBuf = ''; lastBotAudioEndMs = performance.now();
       APP.botSpeaking = false; APP.botSpeechEnergy = 0; robot.isSpeaking = false; robot.audioLevel = 0; speechState.until = 0;
+      clearSpeechBeatTimers();
     }
     function interruptRobotSpeech() {
       stopLiveAudioPlayback();
@@ -1188,7 +1247,6 @@
       }
     }
 
-    // Zero-delay scene sync: notify Gemini Live immediately (50ms coalesce) + push fresh vision frame!
     function onSceneEntitiesChanged(kind, ent) {
       if (!liveConnected || !liveWS || liveWS.readyState !== 1) return;
       clearTimeout(entitySyncTimer);
@@ -1283,7 +1341,7 @@
     }
 
     function looksLikePhysicalTask(low) {
-      return /\b(walk|run|jog|sprint|sneak|tiptoe|limp|march|swagger|jump|hop|leap|go|move|step|come|turn|pivot|spin|pick|grab|take|get|fetch|lift|put|place|stack|set|drop|release|give|hand|pass|toss|throw|kick|push|hit|slap|punch|poke|touch|pet|point|show|sit|stand|crouch|squat|kneel|lie|lay|follow|shake|handshake|lean|mount|climb|hang|dance|wave|bow|swap|switch|rotate|create|make|build|spawn|open|set_posture|argu|confus|refus|excit|disappoint|امش|امشي|اركض|اقفز|نط|تسلل|تقدم|تعال|استدر|امسك|خذ|ضع|حط|اعطني|اترك|ارم|اركل|ادفع|اضرب|المس|أشر|اجلس|قف|انهض|انحن|استلق|اتبعني|صافحني|ارقص|لوح|اصنع|ابني)\b/i.test(low);
+      return /\b(walk|run|jog|sprint|sneak|tiptoe|limp|march|swagger|jump|hop|leap|go|move|step|come|turn|pivot|spin|pick|grab|take|get|fetch|lift|put|place|stack|set|drop|release|give|hand|pass|toss|throw|kick|push|hit|slap|punch|poke|touch|pet|point|show|sit|stand|crouch|squat|kneel|lie|lay|follow|shake|handshake|lean|mount|climb|hang|dance|wave|bow|swap|switch|rotate|create|make|build|spawn|open|set_posture|argu|confus|refus|excit|disappoint|hologram|cyberpunk|gold|chrome|wireframe|ghost|matrix|lava|امش|امشي|اركض|اقفز|نط|تسلل|تقدم|تعال|استدر|امسك|خذ|ضع|حط|اعطني|اترك|ارم|اركل|ادفع|اضرب|المس|أشر|اجلس|قف|انهض|انحن|استلق|اتبعني|صافحني|ارقص|لوح|اصنع|ابني|هولوجرام)\b/i.test(low);
     }
 
     async function handleCommand(userText, opts = {}) {
@@ -1321,7 +1379,6 @@
       }
       if (/(choose|pick|change|select).*?(robot|glb|model|avatar)|اختر روبوت|غير الروبوت/i.test(low)) { openRobotPickerModal(); return { ok: true }; }
 
-      // Instant zero-chatter physical commands
       if (/^(jump|hop|leap|jump up|اقفز|نط)[\s!.]*$/i.test(low)) return C.fn.jump(0.50, 0);
       if (/^(jump forward|leap forward|hop forward|اقفز للأمام)[\s!.]*$/i.test(low)) return C.fn.jump(0.45, 0.85, 'forward');
       if (/^(jump high|high jump|اقفز عاليا)[\s!.]*$/i.test(low)) return C.fn.jump(0.75, 0);
@@ -1374,7 +1431,7 @@
         if (res.ok && (!res.toolTrace || res.toolTrace.length === 0) && looksLikePhysicalTask(low) && !/\b(cannot|can't|impossible|missing|not found|لا أستطيع)\b/i.test(res.text || '')) {
           const retryMsgs = [
             ...chatHistory,
-            { role: 'user', content: `[SYSTEM: You replied only with text and called ZERO tools for a physical/expressive request ("${clean}"). Do NOT chatter or pause. Immediately invoke perform_sequence, set_emotion, express_gesture, or the exact physical tool(s) right now.]` }
+            { role: 'user', content: `[SYSTEM: You replied only with text and called ZERO tools for a physical/expressive request ("${clean}"). Do NOT chatter or pause. Immediately invoke perform_sequence, set_emotion, express_gesture, set_robot_appearance, or the exact physical tool(s) right now.]` }
           ];
           const retryRes = await APP.ai.chat({
             ignoreInstructions: pureAI, instWeight: opts.instWeight,
@@ -1415,6 +1472,7 @@
     });
 
     C.registerPartCleanup('brain', () => {
+      clearSpeechBeatTimers();
       disconnectLive();
       if (magicGroup.parent) magicGroup.parent.remove(magicGroup);
     });
