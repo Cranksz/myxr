@@ -1,12 +1,12 @@
 
 
 # ======================================================================
-# bot.txt — Embodied Mixed Reality Being (Core Hub, Math, BVH & Lifecycle v3.1)
+# bot.txt — Embodied Mixed Reality Being (Core Hub, Math, BVH & Lifecycle v3.2)
 # ======================================================================
 
 @ability: robot_companion_sphere
 @autorun
-@desc: Core hub for realistic Embodied Mixed Reality human companion (Minimum-Jerk & Fitts kinematics, FBM organic noise, Quaternion Swing-Twist math, 3D ballistic root + xCOM somatic self-model, persistent mission blackboard, isolated fast BVH & container-aware placement solver, universal GLB/GLTF/VRM loader, unified frame pipeline, and public APIs).
+@desc: Core hub for realistic Embodied Mixed Reality human companion (Minimum-Jerk & Fitts kinematics, FBM organic noise, Quaternion Swing-Twist math, 3D ballistic root + xCOM somatic self-model, persistent mission blackboard, isolated fast BVH & container-aware placement solver, universal GLB/GLTF/VRM loader, appearance extension hooks, unified frame pipeline, and public APIs).
 @match: robot | xbot | change robot | choose robot | load robot | walk | jump | hop | leap | cross arms | fold arms | sad | happy | dance | bow | think | hands on hips | turn around | turn left | turn right | come here | come close | follow | stop following | handshake | shake hands | lean | sit | crouch | kneel | lay down | stand up | point | show me | wave | grab | pick up | take | put down | hand me | give me | toss | throw | kick | release | drop | relax | reset robot | ik handles | copy me | hang | mount | rotate | wheel | swap | inspect | الروبوت | امش | امشي | اقفز | نط | تعال | اتبعني | صافحني | استدر | اجلس | استلق | أشر | لوح | امسك | خذ | اعطني | اترك | اركل | غير الروبوت | حزين | ارقص
 @code:
 (function () {
@@ -125,7 +125,7 @@
   const personality = { raw: '', name: 'Atlas', liveVoice: 'Aoede', ttsPitch: 1.0, ttsRate: 1.06 };
 
   const embodiedSelf = {
-    version: 'embodied-human-v3.1',
+    version: 'embodied-human-v3.2',
     initialized: false,
     lastUpdateMs: 0,
     body: {
@@ -191,7 +191,7 @@
     capability: {
       maximumArmReachM: 0.65, comfortableArmReachM: 0.54,
       comfortableStepM: 0.38, maximumStepM: 0.70,
-      normalUserDistanceM: 1.25, invitedUserDistanceM: 0.85, handPrecisionM: 0.012,
+      normalUserDistanceM: 1.32, invitedUserDistanceM: 0.92, handPrecisionM: 0.012,
       standingReachMinY: 0.45, crouchReachMinY: 0.02, overheadReachMaxY: 2.10,
       maxJumpHeightM: 0.72
     },
@@ -253,7 +253,7 @@
       mistakesCorrected: 0
     },
     preferences: {
-      preferredUserDistanceM: 1.24,
+      preferredUserDistanceM: 1.32,
       preferredHandoverHeightM: 1.12,
       preferredPace: 1.0,
       preferredSide: 'auto',
@@ -324,7 +324,7 @@
   const spatialMemory = {
     entities: new Map(), movedEvents: [], pointedSpots: [], inspectedEntities: new Map(),
     lastUserAckMs: 0, lastRearLookMs: 0, lastCuriousMs: 0, lastPointAckMs: 0,
-    lastObservedUserHeldId: null, lastObservedPointKey: ''
+    lastObservedUserHeldId: null, lastObservedPointKey: '', lastScanMs: 0
   };
 
   const _embodiedTempA = new THREE.Vector3();
@@ -541,9 +541,10 @@
 
     if (APP.headPos) embodiedSelf.social.distanceToUserM = Math.hypot(robot.worldPos.x - APP.headPos.x, robot.worldPos.z - APP.headPos.z);
     const act = String(teacherObserver?.currentActivity || '');
-    embodiedSelf.social.userBusy = /holding|using|moving|crouching|pointing|pinching|drawing|sculpt/i.test(act) && !userSocial.offering.active;
+    const instDrawing = !!(APP._inst4?.getActiveWorkspaceObstacle?.()?.drawingNow || APP._drawingHands?.size > 0 || APP.drawingEnabled || APP.desktopDrawActive);
+    embodiedSelf.social.userBusy = (instDrawing || /holding|using|moving|crouching|pointing|pinching|drawing|sculpt/i.test(act)) && !userSocial.offering.active;
     embodiedSelf.social.userAvailable = !embodiedSelf.social.userBusy && embodiedSelf.social.distanceToUserM < 5.5;
-    embodiedSelf.social.personalSpacePressure = clamp01((0.68 - embodiedSelf.social.distanceToUserM) / 0.38);
+    embodiedSelf.social.personalSpacePressure = clamp01((0.92 - embodiedSelf.social.distanceToUserM) / 0.45);
     embodiedSelf.social.interruptionBudget = THREE.MathUtils.lerp(embodiedSelf.social.interruptionBudget, embodiedSelf.social.userBusy ? 0.10 : (userSocial.facingRobotScore > 0.35 ? 0.72 : 0.42), expSmoothingAlpha(1.8, safeDt));
 
     embodiedSelf.affect.listening = THREE.MathUtils.lerp(embodiedSelf.affect.listening, robot.mode === 'idle' && !robot.walkTarget?.active ? 0.78 : 0.34, expSmoothingAlpha(2.2, safeDt));
@@ -564,7 +565,8 @@
   }
 
   function updateSpatialMemoryAndRearAwareness(nowMs) {
-    if (!robot.ready) return;
+    if (!robot.ready || nowMs - (spatialMemory.lastScanMs || 0) < 180) return;
+    spatialMemory.lastScanMs = nowMs;
     const rigids = getSceneRigidEntities(), seenIds = new Set();
     const userHeld = C.fn.getUserHeldEntity?.() || null;
     for (let i = 0; i < rigids.length; i++) {
@@ -694,7 +696,8 @@
         const holdingPoseSettled = !missionRunning && (
           (robot.activePostureHold && !robot.walkTarget.active && !robot.jumpTask?.active && !(robot.mode === 'improvise' && !robot.improvHoldingFinal)) ||
           (robot.mode === 'improvise' && (robot.improvHold || robot.improvLoop) && (robot.improvHoldingFinal || (now - start) > 320)) ||
-          (robot.mode === 'fbx_inspired' && robot.fbxLoop && (now - start) > 350) ||
+          (robot.mode === 'fbx_inspired' && (robot.fbxLoop || robot.activePostureHold) && (now - start) > 350) ||
+          (robot.mode === 'play_clip' && robot.activePostureHold && (now - start) > 350) ||
           robot.mode === 'mounted' || robot.mode === 'bar_hang' || robot.mode === 'wall_lean'
         );
         const hasPendingQueue = Array.isArray(robot.actionQueue) && robot.actionQueue.length > 0;
@@ -721,6 +724,11 @@
             in_progress: busy && stillMyEpoch,
             timed_out: (now - start) >= maxWaitMs && busy && stillMyEpoch,
             mission_status: missionState.active?.epoch === epoch ? missionState.active.status : null,
+            active_goal_pending: !!robot.activeGoal,
+            walk_active: !!robot.walkTarget.active,
+            hand_task_L: robot.handTasks?.left?.action || null,
+            hand_task_R: robot.handTasks?.right?.action || null,
+            bimanual_phase: robot.bimanual?.active ? robot.bimanual.phase : null,
             robot_holding_left: validHeld(robot.held.left),
             robot_holding_right: validHeld(robot.held.right),
             robot_holding_2h: validShared,
@@ -752,18 +760,27 @@
       const relDir = Math.abs(fwd) >= Math.abs(side) ? (fwd >= 0 ? 'front' : 'back') : (side >= 0 ? 'left' : 'right');
       const hZone = p.y < 0.35 ? 'floor' : (p.y < 0.75 ? 'low' : (p.y < 1.25 ? 'waist' : 'high'));
       const maxDim = b ? Math.max(b.size[0], b.size[1], b.size[2]) : 0.12;
+      const geo = o.group?.userData?._geoLocal || null;
+      const col = o.group?.userData?._handCol || null;
       return {
         id: o.id, name: o.name || o.id, d: r2(d), rel: relDir, zone: hZone,
         grasp: maxDim > 0.25 ? '2h' : '1h', pos: r3(p),
         top_y: b ? r2(b.maxY) : r2(p.y + 0.06),
         size: b ? [r2(b.size[0]), r2(b.size[1]), r2(b.size[2])] : null,
+        shape: geo?.shape || null,
+        hollow: !!geo?.isHollowTop,
+        can_stack_on: !!geo?.canPlaceOnTop,
+        mass_kg: r2(o.physics?.mass || col?.mass || 0.6),
         gravity: !!o.physics?.gravity,
+        floating: !o.physics?.gravity,
+        moving: (o.physics?.vel?.lengthSq?.() || 0) > 0.02,
         held: isEntityHeldByRobot(o) ? 'robot' : (o.isHeld ? 'user' : null)
       };
     }).sort((a, b) => a.d - b.d).slice(0, 14);
     const uD = APP.headPos ? r2(Math.hypot(APP.headPos.x - robot.worldPos.x, APP.headPos.z - robot.worldPos.z)) : null;
-    const p = embodiedSelf.proprioception;
+    const p = embodiedSelf.proprioception, body = embodiedSelf.body;
     const uHeld = C.fn.getUserHeldEntity?.();
+    const T = getSupportTable();
     return {
       my_robot_body: {
         note: 'YOUR OWN GLB BODY (Xbot/Atlas)',
@@ -772,11 +789,24 @@
         mode: robot.mode,
         posture: embodiedDeterminePosture(),
         walking: !!robot.walkTarget.active,
+        walk_style: robot.walkStyle?.name || 'normal',
         jumping: !!robot.jumpTask?.active,
         mission_active: !!(missionState.active && missionState.active.status === 'running'),
+        balance_risk: r2(body.balanceRisk),
+        support_margin_m: body.supportMarginM,
+        arm_reach_m: r2(embodiedSelf.capability.maximumArmReachM),
+        carried_mass_kg: body.carriedMassKg,
+        my_head: r3(p.head),
         my_chest: r3(p.chest),
+        my_hips: r3(p.hips),
+        my_left_elbow: r3(p.leftElbow),
+        my_right_elbow: r3(p.rightElbow),
         my_left_hand: r3(p.leftHand),
         my_right_hand: r3(p.rightHand),
+        my_left_knee: r3(p.leftKnee),
+        my_right_knee: r3(p.rightKnee),
+        my_left_foot: r3(p.leftFoot),
+        my_right_foot: r3(p.rightFoot),
         holding_L: robot.held.left.obj?.id || null,
         holding_R: robot.held.right.obj?.id || null,
         holding_2h: robot.held.left.sharedObj?.id || null
@@ -784,12 +814,14 @@
       user_human: {
         head_pos: APP.headPos ? r3(APP.headPos) : null,
         dist_m: uD,
+        drawing_or_busy: !!embodiedSelf.social.userBusy,
         user_left_hand: obsHandState.left?.isTracked ? r3(obsHandState.left.activePinchPos) : null,
         user_right_hand: obsHandState.right?.isTracked ? r3(obsHandState.right.activePinchPos) : null,
         user_holding: uHeld ? { id: uHeld.id, name: uHeld.name || uHeld.id, pos: r3(getEntityWorldCenter(uHeld, _v6)) } : null,
         user_offering: userSocial.offering.active ? (userSocial.offering.entity?.id || true) : false,
         activity: teacherObserver.currentActivity
       },
+      support_table: T ? { minX: r2(T.minX), maxX: r2(T.maxX), minZ: r2(T.minZ), maxZ: r2(T.maxZ), top_y: r2(T.topY) } : null,
       nearest_objects: list
     };
   }
@@ -1066,14 +1098,16 @@
     const ud = ent.group.userData || (ent.group.userData = {});
     const spanX = Number.isFinite(minX) ? Math.max(0.02, maxX - minX) : 0.12, spanY = Number.isFinite(minY) ? Math.max(0.02, maxY - minY) : 0.12, spanZ = Number.isFinite(minZ) ? Math.max(0.02, maxZ - minZ) : 0.12;
     const estMass = (ent.physics?.mass && Number.isFinite(ent.physics.mass)) ? THREE.MathUtils.clamp(ent.physics.mass, 0.15, 25.0) : THREE.MathUtils.clamp(0.28 + spanX * spanY * spanZ * 16.0, 0.28, 14.0);
-    const cache = { built: true, parts, totalTris, broadR: maxR, mass: estMass, scaleX: ent.group.scale.x, scaleY: ent.group.scale.y, scaleZ: ent.group.scale.z, meshSig, ts: performance.now() };
+    const ch0 = ent.group.children?.[0];
+    const cache = { built: true, parts, totalTris, broadR: maxR, mass: estMass, scaleX: ent.group.scale.x, scaleY: ent.group.scale.y, scaleZ: ent.group.scale.z, cScaleX: ch0 ? ch0.scale.x : 1, meshSig, ts: performance.now() };
     ud._handCol = cache; delete ud._geoLocal; delete ud._boundsCache;
     return cache;
   }
 
   function getEntityCollider(ent) {
     const ud = ent?.group?.userData, cur = ud?._handCol, now = performance.now();
-    if (cur && cur.built && Math.abs(cur.scaleX - ent.group.scale.x) < 1e-4 && Math.abs(cur.scaleY - ent.group.scale.y) < 1e-4 && Math.abs(cur.scaleZ - ent.group.scale.z) < 1e-4) {
+    const ch0ScaleX = ent?.group?.children?.[0]?.scale?.x ?? 1;
+    if (cur && cur.built && Math.abs(cur.scaleX - ent.group.scale.x) < 1e-4 && Math.abs(cur.scaleY - ent.group.scale.y) < 1e-4 && Math.abs(cur.scaleZ - ent.group.scale.z) < 1e-4 && Math.abs((cur.cScaleX ?? 1) - ch0ScaleX) < 1e-4) {
       if (now - cur.ts < 8000) return cur;
       if (cur.meshSig === countDescendants(ent.group)) { cur.ts = now; return cur; }
     }
@@ -1082,15 +1116,16 @@
 
   function getEntityBoundsWorld(ent) {
     if (!ent?.group) return null;
-    ent.group.updateMatrixWorld(true);
-    const ud = ent.group.userData || (ent.group.userData = {}), mw = ent.group.matrixWorld.elements, bc = ud._boundsCache;
-    if (bc && bc.sig === ud._handCol?.meshSig) {
+    const ud = ent.group.userData || (ent.group.userData = {});
+    const col = getEntityCollider(ent);
+    const mw = ent.group.matrixWorld.elements, bc = ud._boundsCache;
+    if (bc && bc.sig === col.meshSig) {
       const cm = bc.mat;
       if (cm[0]===mw[0] && cm[1]===mw[1] && cm[2]===mw[2] && cm[4]===mw[4] && cm[5]===mw[5] && cm[6]===mw[6] && cm[8]===mw[8] && cm[9]===mw[9] && cm[10]===mw[10] && cm[12]===mw[12] && cm[13]===mw[13] && cm[14]===mw[14]) {
         return bc.bounds;
       }
     }
-    const col = getEntityCollider(ent);
+    ent.group.updateMatrixWorld(false);
     let bounds;
     if (!col.parts.length) {
       const box = new THREE.Box3().setFromObject(ent.group);
@@ -1512,7 +1547,7 @@
   const _fbBox = new THREE.Box3(), _fbPt = new THREE.Vector3();
   function testMeshContactFast(probePtW, probeRadius, ent, outHit, checkInside = true, prevProbePtW = null) {
     if (!ent?.group) return false;
-    ent.group.updateMatrixWorld(true); const col = getEntityCollider(ent);
+    ent.group.updateMatrixWorld(false); const col = getEntityCollider(ent);
     if (!col.parts.length) {
       const b = getEntityBoundsWorld(ent);
       if (!b) return false;
@@ -1537,7 +1572,7 @@
   }
 
   function getClosestSurfacePoint(queryPtW, maxRadius, ent, outHit) {
-    if (!ent?.group) return false; ent.group.updateMatrixWorld(true); const col = getEntityCollider(ent); if (!col.parts.length) return false;
+    if (!ent?.group) return false; ent.group.updateMatrixWorld(false); const col = getEntityCollider(ent); if (!col.parts.length) return false;
     let bestDist = Infinity;
     for (let i = 0; i < col.parts.length; i++) { const hit = queryPartBVH(col.parts[i], queryPtW, maxRadius, false, null); if (hit && hit.dist < bestDist) { bestDist = hit.dist; cSavedPt.copy(hit.pt); cSavedN.copy(hit.n); } }
     if (!Number.isFinite(bestDist)) return false;
@@ -1849,7 +1884,7 @@
     idleTracks: null, idleName: null, idleTime: 0, idleLoadStarted: false,
     defaultWalkTracks: null, defaultWalkLoadStarted: false,
     clipName: '', clipData: null, clipTime: 0, clipSpeed: 1, clipAmp: 1, clipOffsets: {},
-    improvIntent: '', improvKeyframes: [], improvIdx: 0, improvElapsed: 0, improvLoop: false, improvHold: false, improvHoldTimer: 0, improvHoldDuration: 0.65, improvHoldingFinal: false, improvHoldMaxSec: 0, improvLoopMaxSec: 0, improvTotalSec: 0, improvPrev: null,
+    improvIntent: '', improvKeyframes: [], improvIdx: 0, improvElapsed: 0, improvLoop: false, improvHold: false, improvHoldTimer: 0, improvHoldDuration: 3.2, improvHoldingFinal: false, improvHoldMaxSec: 0, improvLoopMaxSec: 0, improvTotalSec: 0, improvPrev: null,
     improvState: null,
     improvBaseTracks: null, improvBaseTime: 0, improvSelfContact: { left: false, right: false }, elbowOutHint: { left: 0, right: 0 },
     fbxName: '', fbxTracks: null, fbxTime: 0, fbxTotalSec: 0, fbxSpeed: 1, fbxAmp: 1, fbxMirror: false, fbxLoop: false, fbxUpperOnly: false,
@@ -2265,6 +2300,7 @@
       C.fn.initRobot?.(wrapper);
       C.fn.discoverFacialMorphTargets?.(wrapper);
       C.fn.relaxPose?.(true);
+      APP.appearance?.onRobotModelLoaded?.(wrapper);
 
       const b = robot.bones || {};
       const missingCore = ['hips', 'leftarm', 'leftforearm', 'rightarm', 'rightforearm', 'leftupleg', 'leftleg', 'rightupleg', 'rightleg']
@@ -2469,6 +2505,7 @@
   function setEnabled(val) {
     botEnabled = !!val;
     if (APP.robotModel) APP.robotModel.visible = botEnabled;
+    APP.appearance?.setVisible?.(botEnabled);
     if (!botEnabled) {
       C.fn.setHandlesVisible?.(false);
       C.fn.hideMagicAura?.();
@@ -2486,7 +2523,6 @@
     if (!APP.vrArms?.hasLoadedArms?.()) stepEntityRotations(safeDt);
     C.fn.observeUserHandsAndActivity?.(safeDt, nowMs);
     if (robot.ready && botEnabled) {
-      updateEmbodiedSelf(safeDt, nowMs);
       updateSpatialMemoryAndRearAwareness(nowMs);
       C.fn.updateLearnerAndSocialContext?.(safeDt, nowMs);
       C.fn.stepMissionRunner?.(safeDt, nowMs);
@@ -2495,7 +2531,9 @@
     }
     C.fn.updateIKFrame?.(safeDt, nowMs);
     if (robot.ready && botEnabled) {
+      updateEmbodiedSelf(safeDt, nowMs);
       APP.syncRobotPhysicsBodies?.(safeDt);
+      APP.appearance?.update?.(safeDt, nowMs * 0.001);
     }
     for (let i = 0; i < fbxState.spawned.length; i++) if (fbxState.spawned[i].mixer) fbxState.spawned[i].mixer.update(safeDt);
   });
@@ -2658,6 +2696,7 @@
     if (!C.fn.updateIKFrame) _fetchAndRunSubModule('ik.txt');
     if (!C.fn.walkTo) _fetchAndRunSubModule('motion.txt');
     if (!C.fn.handleCommand) _fetchAndRunSubModule('brain.txt');
+    if (!APP.appearance) _fetchAndRunSubModule('appearance.txt');
   }, 150);
 
   loadRobotModel();
@@ -2693,6 +2732,8 @@
   const next = low.includes('on') || low.includes('show') ? true : (low.includes('off') || low.includes('hide') ? false : !APP.ik.areHandlesVisible());
   APP.ik.setHandlesVisible(next);
   APP.ui?.toast?.('Robot IK Handles: ' + (next ? 'ON' : 'OFF'));
+  return { ok: true, visible: next };
+APP.ui?.toast?.('Robot IK Handles: ' + (next ? 'ON' : 'OFF'));
   return { ok: true, visible: next };
 })();
 @end
