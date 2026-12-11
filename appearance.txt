@@ -1,0 +1,875 @@
+# ======================================================================
+# appearance.txt — Robot Look, Hologram Shaders & FX Studio (v1.0)
+# ======================================================================
+
+@ability: robot_appearance_subsystem
+@autorun
+@desc: Non-destructive visual appearance & shader FX controller for the humanoid robot (Hologram, Cyberpunk Neon, Matrix, Lava, Gold, Chrome, Wireframe, Stealth Ghost, Crystal Glass, Toon Cel-Shaded, and Original restore) with SkinnedMesh-safe GLSL shaders, speech/emotion reactivity, floor projector ring, persistence, and AI tool binding.
+@match: appearance | robot look | robot appearance | hologram | cyberpunk | neon | wireframe | ghost | stealth | crystal | glass | chrome | gold | matrix | lava | toon | cel shade | reset look | original look | هولوجرام | مظهر الروبوت | نيون | ذهبي | شبح | شفاف
+@code:
+(function () {
+  const APP = window.APP || (window.APP = {});
+
+  function boot(C) {
+    const { THREE, scene, robot, embodiedSelf } = C;
+    const STORAGE_KEY = 'wxrmr_robot_appearance_v1';
+
+    const PRESETS = [
+      { id: 'original',  label: 'Original',       defaultColor: '#ffffff', opacity: 1.0,  glow: 0.0,  translucent: false },
+      { id: 'hologram',  label: 'Hologram',       defaultColor: '#00f0ff', opacity: 0.78, glow: 1.35, translucent: true  },
+      { id: 'cyberpunk', label: 'Cyberpunk Neon', defaultColor: '#ff2a85', opacity: 1.0,  glow: 1.25, translucent: false },
+      { id: 'matrix',    label: 'Matrix Grid',    defaultColor: '#10ff66', opacity: 0.92, glow: 1.20, translucent: true  },
+      { id: 'gold',      label: 'Liquid Gold',    defaultColor: '#f5bd38', opacity: 1.0,  glow: 0.15, translucent: false },
+      { id: 'chrome',    label: 'Mirror Chrome',  defaultColor: '#e6eef8', opacity: 1.0,  glow: 0.05, translucent: false },
+      { id: 'wireframe', label: 'Wireframe',      defaultColor: '#38bdf8', opacity: 0.85, glow: 1.40, translucent: true  },
+      { id: 'ghost',     label: 'Stealth Cloak',  defaultColor: '#93c5fd', opacity: 0.42, glow: 0.85, translucent: true  },
+      { id: 'crystal',   label: 'Crystal Glass',  defaultColor: '#bae6fd', opacity: 0.48, glow: 0.45, translucent: true  },
+      { id: 'lava',      label: 'Magma Core',     defaultColor: '#ff5500', opacity: 1.0,  glow: 1.35, translucent: false },
+      { id: 'toon',      label: 'Toon Cel',       defaultColor: '#ffffff', opacity: 1.0,  glow: 0.0,  translucent: false }
+    ];
+
+    const COLOR_MAP = {
+      cyan: '#00f0ff', blue: '#2563eb', sky: '#38bdf8', pink: '#ff2a85', magenta: '#e11d98',
+      purple: '#a855f7', violet: '#8b5cf6', green: '#10ff66', emerald: '#10b981', lime: '#84cc16',
+      gold: '#f5bd38', yellow: '#facc15', orange: '#ff6a00', red: '#ff3b30', crimson: '#dc2626',
+      white: '#ffffff', silver: '#e2e8f0'
+    };
+
+    const state = {
+      preset: 'original',
+      color: '#00f0ff',
+      opacity: 0.78,
+      glow: 1.35,
+      scanDensity: 46,
+      reactive: true,
+      emitterRing: true,
+      visible: true
+    };
+
+    try {
+      const saved = JSON.parse(localStorage.getItem(STORAGE_KEY) || 'null');
+      if (saved && typeof saved === 'object') {
+        if (PRESETS.some((p) => p.id === saved.preset)) state.preset = saved.preset;
+        if (typeof saved.color === 'string' && /^#[0-9a-f]{6}$/i.test(saved.color)) state.color = saved.color;
+        if (Number.isFinite(Number(saved.opacity))) state.opacity = THREE.MathUtils.clamp(Number(saved.opacity), 0.12, 1.0);
+        if (Number.isFinite(Number(saved.glow))) state.glow = THREE.MathUtils.clamp(Number(saved.glow), 0.0, 2.8);
+        if (Number.isFinite(Number(saved.scanDensity))) state.scanDensity = THREE.MathUtils.clamp(Number(saved.scanDensity), 12, 100);
+        if (typeof saved.reactive === 'boolean') state.reactive = saved.reactive;
+        if (typeof saved.emitterRing === 'boolean') state.emitterRing = saved.emitterRing;
+      }
+    } catch (_) {}
+
+    function saveState() {
+      try {
+        localStorage.setItem(STORAGE_KEY, JSON.stringify({
+          preset: state.preset,
+          color: state.color,
+          opacity: state.opacity,
+          glow: state.glow,
+          scanDensity: state.scanDensity,
+          reactive: state.reactive,
+          emitterRing: state.emitterRing
+        }));
+      } catch (_) {}
+    }
+
+    const managedMaterials = new Set();
+    const activeShaderUniforms = [];
+    const _baseCol = new THREE.Color(state.color);
+    const _liveCol = new THREE.Color(state.color);
+    const _emoCol = new THREE.Color();
+
+    let emitterGroup = null;
+    let emitterOuterRing = null;
+    let emitterInnerRing = null;
+    let emitterDisc = null;
+    let emitterMats = [];
+
+    function disposeManagedMaterials() {
+      for (const m of managedMaterials) {
+        try { m.dispose(); } catch (_) {}
+      }
+      managedMaterials.clear();
+      activeShaderUniforms.length = 0;
+    }
+
+    function ensureEmitterRing() {
+      if (emitterGroup) return emitterGroup;
+      emitterGroup = new THREE.Group();
+      emitterGroup.name = 'ROBOT_APPEARANCE_EMITTER';
+
+      const outerGeo = new THREE.RingGeometry(0.32, 0.36, 48);
+      outerGeo.rotateX(-Math.PI * 0.5);
+      const outerMat = new THREE.MeshBasicMaterial({
+        color: _baseCol, transparent: true, opacity: 0.65,
+        side: THREE.DoubleSide, depthWrite: false, blending: THREE.AdditiveBlending
+      });
+      emitterOuterRing = new THREE.Mesh(outerGeo, outerMat);
+      emitterOuterRing.position.y = 0.006;
+
+      const innerGeo = new THREE.RingGeometry(0.18, 0.205, 6);
+      innerGeo.rotateX(-Math.PI * 0.5);
+      const innerMat = new THREE.MeshBasicMaterial({
+        color: _baseCol, transparent: true, opacity: 0.45,
+        side: THREE.DoubleSide, depthWrite: false, blending: THREE.AdditiveBlending
+      });
+      emitterInnerRing = new THREE.Mesh(innerGeo, innerMat);
+      emitterInnerRing.position.y = 0.008;
+
+      const discGeo = new THREE.CircleGeometry(0.34, 36);
+      discGeo.rotateX(-Math.PI * 0.5);
+      const discMat = new THREE.MeshBasicMaterial({
+        color: _baseCol, transparent: true, opacity: 0.14,
+        side: THREE.DoubleSide, depthWrite: false, blending: THREE.AdditiveBlending
+      });
+      emitterDisc = new THREE.Mesh(discGeo, discMat);
+      emitterDisc.position.y = 0.004;
+
+      emitterMats = [outerMat, innerMat, discMat];
+      emitterGroup.add(emitterDisc, emitterInnerRing, emitterOuterRing);
+      emitterGroup.visible = false;
+      scene.add(emitterGroup);
+      return emitterGroup;
+    }
+
+    function disposeEmitterRing() {
+      if (!emitterGroup) return;
+      if (emitterGroup.parent) emitterGroup.parent.remove(emitterGroup);
+      emitterGroup.traverse((o) => {
+        if (o.isMesh) {
+          o.geometry?.dispose?.();
+          o.material?.dispose?.();
+        }
+      });
+      emitterGroup = null;
+      emitterOuterRing = null;
+      emitterInnerRing = null;
+      emitterDisc = null;
+      emitterMats = [];
+    }
+
+    function cacheOriginals(root) {
+      if (!root) return;
+      root.traverse((obj) => {
+        if (!obj.isMesh) return;
+        const ud = obj.userData || (obj.userData = {});
+        if (!ud._origAppearanceMat) ud._origAppearanceMat = obj.material;
+        if (!ud._origAppearanceShadow) {
+          ud._origAppearanceShadow = {
+            castShadow: !!obj.castShadow,
+            receiveShadow: !!obj.receiveShadow
+          };
+        }
+      });
+    }
+
+    // SkinnedMesh-safe custom shader injector on MeshStandardMaterial
+    function attachCustomShader(mat, presetId) {
+      const uniforms = {
+        uAppTime:        { value: 0 },
+        uAppPulse:       { value: 0 },
+        uAppOpacity:     { value: state.opacity },
+        uAppGlow:        { value: state.glow },
+        uAppColor:       { value: new THREE.Color(state.color) },
+        uAppScanDensity: { value: state.scanDensity }
+      };
+      activeShaderUniforms.push(uniforms);
+
+      mat.customProgramCacheKey = () => `wxrmr_app_${presetId}`;
+      mat.onBeforeCompile = (shader) => {
+        Object.assign(shader.uniforms, uniforms);
+
+        shader.vertexShader = shader.vertexShader
+          .replace(
+            '#include <common>',
+            `#include <common>
+            varying vec3 vAppWorldPos;
+            varying vec3 vAppViewNormal;
+            varying vec3 vAppViewDir;`
+          )
+          .replace(
+            '#include <project_vertex>',
+            `#include <project_vertex>
+            vAppWorldPos = ( modelMatrix * vec4( transformed, 1.0 ) ).xyz;
+            vAppViewNormal = normalize( transformedNormal );
+            vAppViewDir = normalize( -mvPosition.xyz );`
+          );
+
+        shader.fragmentShader = shader.fragmentShader.replace(
+          '#include <common>',
+          `#include <common>
+          uniform float uAppTime;
+          uniform float uAppPulse;
+          uniform float uAppOpacity;
+          uniform float uAppGlow;
+          uniform vec3 uAppColor;
+          uniform float uAppScanDensity;
+          varying vec3 vAppWorldPos;
+          varying vec3 vAppViewNormal;
+          varying vec3 vAppViewDir;`
+        );
+
+        if (presetId === 'hologram') {
+          shader.fragmentShader = shader.fragmentShader.replace(
+            '#include <dithering_fragment>',
+            `
+            vec3 hV = normalize( vAppViewDir );
+            vec3 hN = normalize( vAppViewNormal ) * ( gl_FrontFacing ? 1.0 : -1.0 );
+            float hFresnel = pow( 1.0 - clamp( abs( dot( hN, hV ) ), 0.0, 1.0 ), 2.0 );
+            float hScan1 = 0.52 + 0.48 * sin( vAppWorldPos.y * uAppScanDensity - uAppTime * 5.4 );
+            float hScan2 = 0.78 + 0.22 * sin( vAppWorldPos.y * ( uAppScanDensity * 0.16 ) + uAppTime * 2.1 );
+            float hGlitch = 1.0 - 0.14 * step( 0.93, fract( sin( floor( uAppTime * 16.0 ) * 91.7 + floor( vAppWorldPos.y * 14.0 ) * 13.3 ) * 43758.5453 ) );
+            float hAlpha = clamp( ( 0.16 + hFresnel * 0.88 ) * hScan1 * hScan2 * hGlitch, 0.05, 1.0 ) * uAppOpacity;
+            vec3 hCol = uAppColor * ( 0.55 + hFresnel * 1.45 + uAppPulse * 0.65 ) * hScan1 * max( 0.35, uAppGlow );
+            gl_FragColor = vec4( hCol, hAlpha );
+            #include <dithering_fragment>
+            `
+          );
+        } else if (presetId === 'ghost') {
+          shader.fragmentShader = shader.fragmentShader.replace(
+            '#include <dithering_fragment>',
+            `
+            vec3 gV = normalize( vAppViewDir );
+            vec3 gN = normalize( vAppViewNormal ) * ( gl_FrontFacing ? 1.0 : -1.0 );
+            float gFresnel = pow( 1.0 - clamp( abs( dot( gN, gV ) ), 0.0, 1.0 ), 2.6 );
+            float gRipple = 0.85 + 0.15 * sin( vAppWorldPos.y * 12.0 + vAppWorldPos.x * 8.0 - uAppTime * 3.0 );
+            float gAlpha = clamp( 0.06 + gFresnel * 0.82 * gRipple, 0.04, 0.95 ) * uAppOpacity;
+            vec3 gCol = mix( gl_FragColor.rgb, uAppColor * ( 1.0 + uAppPulse * 0.4 ), 0.55 + gFresnel * 0.45 );
+            gl_FragColor = vec4( gCol + uAppColor * gFresnel * 0.55 * uAppGlow, gAlpha );
+            #include <dithering_fragment>
+            `
+          );
+        } else if (presetId === 'cyberpunk') {
+          shader.fragmentShader = shader.fragmentShader.replace(
+            '#include <emissivemap_fragment>',
+            `#include <emissivemap_fragment>
+            vec3 cV = normalize( vAppViewDir );
+            vec3 cN = normalize( vAppViewNormal );
+            float cFresnel = pow( 1.0 - clamp( abs( dot( cN, cV ) ), 0.0, 1.0 ), 2.5 );
+            float cSweep = smoothstep( 0.86, 1.0, sin( vAppWorldPos.y * 14.0 - uAppTime * 3.2 ) );
+            totalEmissiveRadiance += uAppColor * ( cFresnel * ( 0.85 + uAppPulse * 0.75 ) + cSweep * 0.65 ) * max( 0.25, uAppGlow );
+            `
+          );
+        } else if (presetId === 'matrix') {
+          shader.fragmentShader = shader.fragmentShader.replace(
+            '#include <emissivemap_fragment>',
+            `#include <emissivemap_fragment>
+            vec3 mV = normalize( vAppViewDir );
+            vec3 mN = normalize( vAppViewNormal );
+            float mFresnel = pow( 1.0 - clamp( abs( dot( mN, mV ) ), 0.0, 1.0 ), 2.1 );
+            float mColId = floor( ( vAppWorldPos.x + vAppWorldPos.z ) * 28.0 );
+            float mSpd = 1.4 + fract( sin( mColId * 78.233 ) * 43758.5453 ) * 2.2;
+            float mRain = pow( fract( vAppWorldPos.y * 2.2 + uAppTime * mSpd + fract( sin( mColId * 12.9898 ) * 43758.5 ) ), 5.0 );
+            float mGrid = step( 0.88, fract( vAppWorldPos.y * 26.0 ) ) * 0.30;
+            totalEmissiveRadiance += uAppColor * ( mFresnel * 0.50 + mRain * ( 1.15 + uAppPulse * 0.6 ) + mGrid ) * max( 0.3, uAppGlow );
+            `
+          );
+        } else if (presetId === 'lava') {
+          shader.fragmentShader = shader.fragmentShader.replace(
+            '#include <emissivemap_fragment>',
+            `#include <emissivemap_fragment>
+            float lWave = sin( vAppWorldPos.x * 15.0 + uAppTime * 1.4 ) * cos( vAppWorldPos.y * 15.0 - uAppTime * 1.1 ) * sin( vAppWorldPos.z * 15.0 + uAppTime * 0.9 );
+            float lVein = smoothstep( 0.28, 0.72, abs( lWave ) );
+            float lRim = pow( 1.0 - clamp( abs( dot( normalize( vAppViewNormal ), normalize( vAppViewDir ) ) ), 0.0, 1.0 ), 2.5 );
+            totalEmissiveRadiance += uAppColor * ( ( 1.0 - lVein ) * ( 1.05 + uAppPulse * 0.7 ) + lRim * 0.4 ) * max( 0.3, uAppGlow );
+            `
+          );
+        }
+      };
+      return mat;
+    }
+
+    function createPresetMaterial(origMat, presetId) {
+      const col = new THREE.Color(state.color);
+      const keepNorm = origMat?.normalMap || null;
+      const keepMap = origMat?.map || null;
+
+      if (presetId === 'toon') {
+        const m = new THREE.MeshToonMaterial({
+          color: origMat?.color ? origMat.color.clone() : new THREE.Color(0xffffff),
+          map: keepMap
+        });
+        if (state.color.toLowerCase() !== '#ffffff') m.color.lerp(col, 0.35);
+        managedMaterials.add(m);
+        return m;
+      }
+
+      if (presetId === 'gold') {
+        const m = new THREE.MeshStandardMaterial({
+          color: col,
+          metalness: 0.96,
+          roughness: 0.18,
+          normalMap: keepNorm,
+          emissive: col.clone().multiplyScalar(0.18),
+          emissiveIntensity: state.glow * 0.35
+        });
+        managedMaterials.add(m);
+        return m;
+      }
+
+      if (presetId === 'chrome') {
+        const m = new THREE.MeshStandardMaterial({
+          color: col,
+          metalness: 0.98,
+          roughness: 0.08,
+          normalMap: keepNorm,
+          emissive: col.clone().multiplyScalar(0.08),
+          emissiveIntensity: state.glow * 0.25
+        });
+        managedMaterials.add(m);
+        return m;
+      }
+
+      if (presetId === 'wireframe') {
+        const m = new THREE.MeshStandardMaterial({
+          color: col,
+          emissive: col,
+          emissiveIntensity: Math.max(0.5, state.glow),
+          roughness: 0.35,
+          metalness: 0.2,
+          wireframe: true,
+          transparent: state.opacity < 0.99,
+          opacity: state.opacity
+        });
+        managedMaterials.add(m);
+        return m;
+      }
+
+      if (presetId === 'crystal') {
+        const m = new THREE.MeshPhysicalMaterial({
+          color: col,
+          metalness: 0.08,
+          roughness: 0.06,
+          transmission: 0.55,
+          ior: 1.48,
+          reflectivity: 0.9,
+          normalMap: keepNorm,
+          emissive: col,
+          emissiveIntensity: state.glow * 0.28,
+          transparent: true,
+          opacity: state.opacity,
+          depthWrite: true
+        });
+        managedMaterials.add(m);
+        return m;
+      }
+
+      if (presetId === 'hologram') {
+        const m = new THREE.MeshStandardMaterial({
+          color: 0x051520,
+          emissive: col,
+          emissiveIntensity: 0.85,
+          roughness: 0.2,
+          metalness: 0.1,
+          normalMap: keepNorm,
+          transparent: true,
+          opacity: state.opacity,
+          depthWrite: false,
+          blending: THREE.AdditiveBlending,
+          side: THREE.DoubleSide
+        });
+        attachCustomShader(m, 'hologram');
+        managedMaterials.add(m);
+        return m;
+      }
+
+      if (presetId === 'ghost') {
+        const m = new THREE.MeshStandardMaterial({
+          color: 0x0e1a2b,
+          emissive: col,
+          emissiveIntensity: 0.35,
+          roughness: 0.15,
+          metalness: 0.3,
+          normalMap: keepNorm,
+          transparent: true,
+          opacity: state.opacity,
+          depthWrite: false,
+          side: THREE.DoubleSide
+        });
+        attachCustomShader(m, 'ghost');
+        managedMaterials.add(m);
+        return m;
+      }
+
+      if (presetId === 'cyberpunk') {
+        const m = new THREE.MeshStandardMaterial({
+          color: 0x151822,
+          metalness: 0.82,
+          roughness: 0.26,
+          normalMap: keepNorm,
+          emissive: col,
+          emissiveIntensity: 0.2
+        });
+        attachCustomShader(m, 'cyberpunk');
+        managedMaterials.add(m);
+        return m;
+      }
+
+      if (presetId === 'matrix') {
+        const m = new THREE.MeshStandardMaterial({
+          color: 0x041208,
+          metalness: 0.45,
+          roughness: 0.35,
+          normalMap: keepNorm,
+          emissive: col,
+          emissiveIntensity: 0.25,
+          transparent: state.opacity < 0.99,
+          opacity: state.opacity
+        });
+        attachCustomShader(m, 'matrix');
+        managedMaterials.add(m);
+        return m;
+      }
+
+      if (presetId === 'lava') {
+        const m = new THREE.MeshStandardMaterial({
+          color: 0x1a1210,
+          metalness: 0.35,
+          roughness: 0.72,
+          normalMap: keepNorm,
+          emissive: col,
+          emissiveIntensity: 0.25
+        });
+        attachCustomShader(m, 'lava');
+        managedMaterials.add(m);
+        return m;
+      }
+
+      return origMat;
+    }
+
+    function applyToModel(root = APP.robotModel) {
+      if (!root) return;
+      cacheOriginals(root);
+      disposeManagedMaterials();
+
+      const presetMeta = PRESETS.find((p) => p.id === state.preset) || PRESETS[0];
+      const isOrig = state.preset === 'original';
+
+      root.traverse((obj) => {
+        if (!obj.isMesh) return;
+        const orig = obj.userData._origAppearanceMat;
+        const origSh = obj.userData._origAppearanceShadow;
+        if (!orig) return;
+
+        if (isOrig) {
+          obj.material = orig;
+          if (origSh) {
+            obj.castShadow = origSh.castShadow;
+            obj.receiveShadow = origSh.receiveShadow;
+          }
+          return;
+        }
+
+        if (Array.isArray(orig)) {
+          obj.material = orig.map((om) => createPresetMaterial(om, state.preset));
+        } else {
+          obj.material = createPresetMaterial(orig, state.preset);
+        }
+        obj.castShadow = !presetMeta.translucent;
+        obj.receiveShadow = !presetMeta.translucent;
+      });
+
+      _baseCol.set(state.color);
+      const showRing = state.visible && state.emitterRing && (state.preset === 'hologram' || state.preset === 'matrix' || state.preset === 'cyberpunk' || state.preset === 'ghost');
+      if (showRing) {
+        ensureEmitterRing();
+        emitterGroup.visible = true;
+      } else if (emitterGroup) {
+        emitterGroup.visible = false;
+      }
+    }
+
+    function setPreset(presetId, opts = {}) {
+      const low = String(presetId || 'original').toLowerCase().trim().replace(/[\s\-]+/g, '_');
+      const aliasMap = {
+        default: 'original', normal: 'original', reset: 'original', restore: 'original',
+        holo: 'hologram', holographic: 'hologram', projection: 'hologram',
+        cyber: 'cyberpunk', neon: 'cyberpunk',
+        digital: 'matrix', code: 'matrix', retro: 'matrix',
+        silver: 'chrome', metal: 'chrome', liquid_metal: 'chrome',
+        wire: 'wireframe', grid: 'wireframe',
+        stealth: 'ghost', cloak: 'ghost', invisible: 'ghost', transparent: 'ghost',
+        glass: 'crystal', ice: 'crystal',
+        magma: 'lava', fire: 'lava', plasma: 'lava',
+        cel: 'toon', cartoon: 'toon', anime: 'toon'
+      };
+      const resolved = aliasMap[low] || (PRESETS.some((p) => p.id === low) ? low : 'hologram');
+      const meta = PRESETS.find((p) => p.id === resolved) || PRESETS[0];
+
+      state.preset = resolved;
+      if (opts.color) setColor(opts.color, true);
+      else state.color = meta.defaultColor;
+
+      state.opacity = opts.opacity !== undefined ? THREE.MathUtils.clamp(Number(opts.opacity), 0.12, 1.0) : meta.opacity;
+      state.glow = opts.glow !== undefined ? THREE.MathUtils.clamp(Number(opts.glow), 0.0, 2.8) : meta.glow;
+      if (opts.scanDensity !== undefined) state.scanDensity = THREE.MathUtils.clamp(Number(opts.scanDensity), 12, 100);
+      if (opts.reactive !== undefined) state.reactive = !!opts.reactive;
+      if (opts.emitterRing !== undefined) state.emitterRing = !!opts.emitterRing;
+
+      applyToModel();
+      saveState();
+      syncModalUI();
+      return getState();
+    }
+
+    function parseColorHex(raw) {
+      const s = String(raw || '').trim().toLowerCase();
+      if (/^#[0-9a-f]{6}$/.test(s)) return s;
+      if (/^#[0-9a-f]{3}$/.test(s)) return `#${s[1]}${s[1]}${s[2]}${s[2]}${s[3]}${s[3]}`;
+      for (const [name, hex] of Object.entries(COLOR_MAP)) if (s.includes(name)) return hex;
+      return null;
+    }
+
+    function setColor(colorStr, skipApply = false) {
+      const hex = parseColorHex(colorStr);
+      if (!hex) return false;
+      state.color = hex;
+      _baseCol.set(hex);
+      if (!skipApply) {
+        if (state.preset === 'original') state.preset = 'hologram';
+        applyToModel();
+        saveState();
+        syncModalUI();
+      }
+      return true;
+    }
+
+    function setOpacity(val) {
+      state.opacity = THREE.MathUtils.clamp(Number(val) || 0.78, 0.12, 1.0);
+      applyToModel();
+      saveState();
+      syncModalUI();
+    }
+
+    function setGlow(val) {
+      state.glow = THREE.MathUtils.clamp(Number(val) || 1.0, 0.0, 2.8);
+      applyToModel();
+      saveState();
+      syncModalUI();
+    }
+
+    function getState() {
+      return {
+        preset: state.preset,
+        color: state.color,
+        opacity: Number(state.opacity.toFixed(2)),
+        glow: Number(state.glow.toFixed(2)),
+        scan_density: state.scanDensity,
+        reactive: state.reactive,
+        emitter_ring: state.emitterRing
+      };
+    }
+
+    function update(dt, elapsedSec) {
+      if (!state.visible || !APP.robotModel) return;
+      const t = Number(elapsedSec) || performance.now() * 0.001;
+      const speakingBoost = state.reactive && robot.isSpeaking ? (0.35 + Math.min(1.0, (robot.audioLevel || 0.3) * 1.8) * 0.65) : 0;
+
+      _liveCol.copy(_baseCol);
+      if (state.reactive && state.preset !== 'original') {
+        const emo = embodiedSelf?.affect?.emotionTag || 'neutral';
+        if (emo === 'excited') { _emoCol.set('#fde047'); _liveCol.lerp(_emoCol, 0.25); }
+        else if (emo === 'confused') { _emoCol.set('#a855f7'); _liveCol.lerp(_emoCol, 0.28); }
+        else if (emo === 'disappointed') { _emoCol.set('#3b82f6'); _liveCol.lerp(_emoCol, 0.32); }
+        else if (emo === 'assertive' || emo === 'disagree') { _emoCol.set('#ef4444'); _liveCol.lerp(_emoCol, 0.30); }
+      }
+
+      const breathe = 0.08 * Math.sin(t * 2.2);
+      const pulse = THREE.MathUtils.clamp(speakingBoost + breathe, 0, 1.5);
+
+      for (let i = 0; i < activeShaderUniforms.length; i++) {
+        const u = activeShaderUniforms[i];
+        u.uAppTime.value = t;
+        u.uAppPulse.value = pulse;
+        u.uAppOpacity.value = state.opacity;
+        u.uAppGlow.value = state.glow;
+        u.uAppColor.value.copy(_liveCol);
+        u.uAppScanDensity.value = state.scanDensity;
+      }
+
+      if (emitterGroup && emitterGroup.visible) {
+        emitterGroup.position.set(robot.worldPos.x, 0, robot.worldPos.z);
+        emitterInnerRing.rotation.y = t * 0.85;
+        emitterOuterRing.rotation.y = -t * 0.45;
+        const s = 1.0 + Math.sin(t * 2.8) * 0.03 + speakingBoost * 0.06;
+        emitterGroup.scale.set(s, 1, s);
+        for (let i = 0; i < emitterMats.length; i++) emitterMats[i].color.copy(_liveCol);
+        emitterMats[0].opacity = THREE.MathUtils.clamp(0.48 + pulse * 0.28, 0.25, 0.92);
+        emitterMats[1].opacity = THREE.MathUtils.clamp(0.32 + pulse * 0.25, 0.18, 0.80);
+      }
+    }
+
+    function setVisible(vis) {
+      state.visible = !!vis;
+      if (emitterGroup) {
+        emitterGroup.visible = state.visible && state.emitterRing && (state.preset === 'hologram' || state.preset === 'matrix' || state.preset === 'cyberpunk' || state.preset === 'ghost');
+      }
+    }
+
+    // ==================================================================
+    // UI STUDIO MODAL & TOP-BAR BUTTON
+    // ==================================================================
+    function syncModalUI() {
+      const modal = document.getElementById('modal-robot-appearance');
+      if (!modal) return;
+      modal.querySelectorAll('[data-app-preset]').forEach((b) => {
+        b.classList.toggle('active', b.getAttribute('data-app-preset') === state.preset);
+      });
+      const colInp = modal.querySelector('#app-color-inp');
+      if (colInp) colInp.value = state.color;
+      const opInp = modal.querySelector('#app-opacity-inp');
+      if (opInp) opInp.value = String(state.opacity);
+      const opVal = modal.querySelector('#app-opacity-val');
+      if (opVal) opVal.textContent = `${Math.round(state.opacity * 100)}%`;
+      const glInp = modal.querySelector('#app-glow-inp');
+      if (glInp) glInp.value = String(state.glow);
+      const glVal = modal.querySelector('#app-glow-val');
+      if (glVal) glVal.textContent = state.glow.toFixed(2);
+      const reactBtn = modal.querySelector('#app-reactive-btn');
+      if (reactBtn) {
+        reactBtn.classList.toggle('active', state.reactive);
+        reactBtn.textContent = `Voice/Emotion Reactive: ${state.reactive ? 'ON' : 'OFF'}`;
+      }
+      const ringBtn = modal.querySelector('#app-ring-btn');
+      if (ringBtn) {
+        ringBtn.classList.toggle('active', state.emitterRing);
+        ringBtn.textContent = `Base Emitter Ring: ${state.emitterRing ? 'ON' : 'OFF'}`;
+      }
+    }
+
+    function openPicker() {
+      let modal = document.getElementById('modal-robot-appearance');
+      if (!modal) {
+        modal = document.createElement('div');
+        modal.id = 'modal-robot-appearance';
+        modal.className = 'modal-backdrop';
+        modal.innerHTML = `
+          <div class="modal-card glass" style="max-width:480px;">
+            <div class="modal-header">
+              <h3>Robot Look &amp; Hologram FX</h3>
+              <button class="btn" id="btn-close-appearance">Close</button>
+            </div>
+            <div style="display:flex;flex-direction:column;gap:12px;">
+              <div style="font-size:12px;color:var(--muted);">Visual Style Preset:</div>
+              <div id="app-preset-grid" style="display:grid;grid-template-columns:repeat(auto-fill,minmax(125px,1fr));gap:6px;"></div>
+
+              <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                <span style="font-size:12px;color:var(--muted);">Tint / Glow:</span>
+                <input id="app-color-inp" type="color" value="${state.color}" style="width:36px;height:28px;border:none;background:transparent;cursor:pointer;">
+                <button class="btn" data-app-swatch="#00f0ff" style="padding:4px 8px;border-color:#00f0ff;">Cyan</button>
+                <button class="btn" data-app-swatch="#ff2a85" style="padding:4px 8px;border-color:#ff2a85;">Neon</button>
+                <button class="btn" data-app-swatch="#10ff66" style="padding:4px 8px;border-color:#10ff66;">Matrix</button>
+                <button class="btn" data-app-swatch="#f5bd38" style="padding:4px 8px;border-color:#f5bd38;">Gold</button>
+                <button class="btn" data-app-swatch="#a855f7" style="padding:4px 8px;border-color:#a855f7;">Violet</button>
+              </div>
+
+              <label style="display:flex;align-items:center;gap:10px;font-size:12px;">
+                <span style="min-width:65px;color:var(--muted);">Opacity</span>
+                <input id="app-opacity-inp" type="range" min="0.15" max="1.0" step="0.02" value="${state.opacity}" style="flex:1;">
+                <span id="app-opacity-val" style="min-width:38px;text-align:right;">${Math.round(state.opacity * 100)}%</span>
+              </label>
+
+              <label style="display:flex;align-items:center;gap:10px;font-size:12px;">
+                <span style="min-width:65px;color:var(--muted);">Glow FX</span>
+                <input id="app-glow-inp" type="range" min="0" max="2.5" step="0.05" value="${state.glow}" style="flex:1;">
+                <span id="app-glow-val" style="min-width:38px;text-align:right;">${state.glow.toFixed(2)}</span>
+              </label>
+
+              <div style="display:flex;gap:8px;flex-wrap:wrap;">
+                <button class="btn" id="app-reactive-btn"></button>
+                <button class="btn" id="app-ring-btn"></button>
+                <button class="btn" id="app-reset-btn">Reset Original</button>
+              </div>
+            </div>
+          </div>
+        `;
+        document.body.appendChild(modal);
+        modal.addEventListener('click', (e) => { if (e.target === modal) modal.classList.remove('open'); });
+        modal.querySelector('#btn-close-appearance').onclick = () => modal.classList.remove('open');
+
+        const grid = modal.querySelector('#app-preset-grid');
+        for (const p of PRESETS) {
+          const btn = document.createElement('button');
+          btn.className = 'btn';
+          btn.textContent = p.label;
+          btn.setAttribute('data-app-preset', p.id);
+          btn.onclick = () => setPreset(p.id);
+          grid.appendChild(btn);
+        }
+
+        modal.querySelectorAll('[data-app-swatch]').forEach((sw) => {
+          sw.onclick = () => setColor(sw.getAttribute('data-app-swatch'));
+        });
+        modal.querySelector('#app-color-inp').oninput = (e) => setColor(e.target.value);
+        modal.querySelector('#app-opacity-inp').oninput = (e) => setOpacity(e.target.value);
+        modal.querySelector('#app-glow-inp').oninput = (e) => setGlow(e.target.value);
+        modal.querySelector('#app-reactive-btn').onclick = () => {
+          state.reactive = !state.reactive;
+          saveState();
+          syncModalUI();
+        };
+        modal.querySelector('#app-ring-btn').onclick = () => {
+          state.emitterRing = !state.emitterRing;
+          applyToModel();
+          saveState();
+          syncModalUI();
+        };
+        modal.querySelector('#app-reset-btn').onclick = () => setPreset('original');
+      }
+      syncModalUI();
+      APP.ui?.closeModals?.();
+      modal.classList.add('open');
+    }
+
+    let topBarBtn = null;
+    (function attachTopBarButton() {
+      const refBtn = document.getElementById('btn-open-robot-picker') || document.getElementById('btn-open-ai');
+      const bar = refBtn?.parentElement;
+      if (!bar) return;
+      document.getElementById('btn-open-robot-appearance')?.remove();
+      topBarBtn = document.createElement('button');
+      topBarBtn.id = 'btn-open-robot-appearance';
+      topBarBtn.className = 'btn';
+      topBarBtn.textContent = 'Look / FX';
+      topBarBtn.onclick = openPicker;
+      bar.appendChild(topBarBtn);
+    })();
+
+    // ==================================================================
+    // PUBLIC API, ABILITY COMMAND HANDLER & AI BRAIN TOOL
+    // ==================================================================
+    APP.appearance = {
+      setPreset,
+      setColor,
+      setOpacity,
+      setGlow,
+      setReactive: (v) => { state.reactive = !!v; saveState(); syncModalUI(); },
+      setEmitterRing: (v) => { state.emitterRing = !!v; applyToModel(); saveState(); syncModalUI(); },
+      reset: () => setPreset('original'),
+      getState,
+      listPresets: () => PRESETS.map((p) => p.id),
+      openPicker,
+      setVisible,
+      onRobotModelLoaded: (wrapper) => applyToModel(wrapper),
+      update
+    };
+
+    APP.registerAbilityHandler?.('robot_appearance_subsystem', function (text) {
+      const low = String(text || '').toLowerCase().trim();
+      if (low.includes('studio') || low.includes('picker') || low.includes('menu') || low === 'appearance' || low === 'robot look') {
+        openPicker();
+        return { ok: true, opened: true };
+      }
+      if (/original|default|normal|reset|restore|عادي|اصلي|أصلي/.test(low)) {
+        const res = setPreset('original');
+        APP.ui?.toast?.('Robot Look: Original');
+        return { ok: true, state: res };
+      }
+      const matchedColor = parseColorHex(low);
+      let matchedPreset = null;
+      if (/holo|هولوجرام/.test(low)) matchedPreset = 'hologram';
+      else if (/cyber|neon|نيون/.test(low)) matchedPreset = 'cyberpunk';
+      else if (/matrix|digital/.test(low)) matchedPreset = 'matrix';
+      else if (/gold|ذهب/.test(low)) matchedPreset = 'gold';
+      else if (/chrome|silver|mirror|فض/.test(low)) matchedPreset = 'chrome';
+      else if (/wireframe|wire/.test(low)) matchedPreset = 'wireframe';
+      else if (/ghost|stealth|cloak|شبح|مخفي/.test(low)) matchedPreset = 'ghost';
+      else if (/crystal|glass|ice|زجاج|شفاف/.test(low)) matchedPreset = 'crystal';
+      else if (/lava|magma|plasma|fire/.test(low)) matchedPreset = 'lava';
+      else if (/toon|cel|cartoon|anime/.test(low)) matchedPreset = 'toon';
+
+      if (matchedPreset) {
+        const res = setPreset(matchedPreset, matchedColor ? { color: matchedColor } : {});
+        APP.ui?.toast?.(`Robot Look: ${matchedPreset}`);
+        return { ok: true, state: res };
+      }
+      if (matchedColor) {
+        setColor(matchedColor);
+        APP.ui?.toast?.(`Robot Color: ${matchedColor}`);
+        return { ok: true, state: getState() };
+      }
+      openPicker();
+      return { ok: true, opened: true };
+    });
+
+    APP.registerBotTool?.(
+      {
+        name: 'set_robot_appearance',
+        description: 'Change your own humanoid robot visual appearance/shader style (e.g., hologram, cyberpunk, matrix, gold, chrome, wireframe, ghost, crystal, lava, toon, or original).',
+        parameters: {
+          type: 'OBJECT',
+          properties: {
+            preset: {
+              type: 'STRING',
+              enum: ['original', 'hologram', 'cyberpunk', 'matrix', 'gold', 'chrome', 'wireframe', 'ghost', 'crystal', 'lava', 'toon'],
+              description: 'Visual preset style to apply to the robot body.'
+            },
+            color: {
+              type: 'STRING',
+              description: 'Optional color name (cyan, pink, gold, green, red, violet) or hex code (#00f0ff).'
+            },
+            opacity: {
+              type: 'NUMBER',
+              description: 'Optional transparency from 0.15 to 1.0.'
+            },
+            glow: {
+              type: 'NUMBER',
+              description: 'Optional glow/emissive intensity from 0.0 to 2.5.'
+            }
+          },
+          required: ['preset']
+        }
+      },
+      (args) => {
+        const res = setPreset(args?.preset || 'hologram', {
+          color: args?.color,
+          opacity: args?.opacity,
+          glow: args?.glow
+        });
+        return { ok: true, applied: res };
+      },
+      'Use set_robot_appearance whenever the user asks you to look like a hologram, neon/cyberpunk, gold, chrome, ghost, wireframe, matrix, lava, toon, or return to normal.'
+    );
+
+    if (APP.robotModel) applyToModel(APP.robotModel);
+
+    C.registerPartCleanup('appearance', () => {
+      if (APP.robotModel) {
+        APP.robotModel.traverse((obj) => {
+          if (obj.isMesh && obj.userData?._origAppearanceMat) {
+            obj.material = obj.userData._origAppearanceMat;
+            if (obj.userData._origAppearanceShadow) {
+              obj.castShadow = obj.userData._origAppearanceShadow.castShadow;
+              obj.receiveShadow = obj.userData._origAppearanceShadow.receiveShadow;
+            }
+          }
+        });
+      }
+      disposeManagedMaterials();
+      disposeEmitterRing();
+      topBarBtn?.remove();
+      document.getElementById('modal-robot-appearance')?.remove();
+      delete APP.appearance;
+    });
+  }
+
+  if (APP._botCore?.readyToBind) boot(APP._botCore);
+  else (APP._botPendingBoots = APP._botPendingBoots || []).push(boot);
+})();
+@end
+
+# ----------------------------------------------------------------------
+# Pinned Robot Appearance Studio Button
+# ----------------------------------------------------------------------
+@ability: robot_appearance_picker
+@pin: Look / FX
+@desc: Open the Robot Look & Hologram FX studio to change the robot visual style.
+@match: robot look studio | open appearance
+@code:
+(function () {
+  if (!APP.appearance?.openPicker) return { ok: false, error: 'Appearance module not initialized.' };
+  APP.appearance.openPicker();
+  return { ok: true };
+})();
+@end
