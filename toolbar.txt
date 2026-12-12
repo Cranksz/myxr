@@ -1441,6 +1441,48 @@
       return { grp, mat, hitSphere };
     }
 
+    // Shared time uniform for the holographic panel shader (updated every frame)
+    const HOLO_UNIFORMS = { uTime: { value: 0 }, uTint: { value: new THREE.Color(0x38e8ff) } };
+
+    function makeHoloMaterial(tex) {
+      return new THREE.ShaderMaterial({
+        uniforms: {
+          map: { value: tex },
+          uTime: HOLO_UNIFORMS.uTime,
+          uTint: HOLO_UNIFORMS.uTint
+        },
+        vertexShader: [
+          'varying vec2 vUv;',
+          'void main() {',
+          '  vUv = uv;',
+          '  gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);',
+          '}'
+        ].join('\n'),
+        fragmentShader: [
+          'uniform sampler2D map;',
+          'uniform float uTime;',
+          'uniform vec3 uTint;',
+          'varying vec2 vUv;',
+          'void main() {',
+          '  vec4 c = texture2D(map, vUv);',
+          '  float scan = 0.90 + 0.10 * sin(vUv.y * 520.0 + uTime * 3.0);',
+          '  float flicker = 0.97 + 0.03 * sin(uTime * 41.0);',
+          '  float band = exp(-pow((vUv.y - fract(uTime * 0.10)) * 14.0, 2.0));',
+          '  float edgeD = min(min(vUv.x, 1.0 - vUv.x), min(vUv.y, 1.0 - vUv.y));',
+          '  float rim = (1.0 - smoothstep(0.0, 0.030, edgeD)) * 0.85;',
+          '  vec3 rgb = c.rgb * scan * flicker;',
+          '  rgb += uTint * (band * 0.22 + rim + 0.035);',
+          '  float a = c.a * (0.90 + 0.10 * band) + rim * 0.55;',
+          '  gl_FragColor = vec4(rgb, clamp(a, 0.0, 1.0));',
+          '  #include <colorspace_fragment>',
+          '}'
+        ].join('\n'),
+        transparent: true,
+        depthWrite: false,
+        side: THREE.DoubleSide
+      });
+    }
+
     function makeCanvasSurface(width, height, canvasW, canvasH) {
       const cv = document.createElement('canvas'); cv.width = canvasW; cv.height = canvasH;
       const ctx = cv.getContext('2d');
@@ -1449,7 +1491,7 @@
       tex.anisotropy = 4;
       const screenMesh = new THREE.Mesh(
         new THREE.PlaneGeometry(width, height),
-        new THREE.MeshBasicMaterial({ map: tex, transparent: true, depthWrite: false, side: THREE.DoubleSide })
+        makeHoloMaterial(tex)
       );
       const cursorRing = new THREE.Mesh(
         new THREE.RingGeometry(0.008, 0.014, 24),
@@ -1461,8 +1503,12 @@
     }
 
     // Unified single root assembly
-    const MAIN_W = 0.78, MAIN_H = 0.34, MAIN_CW = 1024, MAIN_CH = 446;
-    const MINI_W = 0.76, MINI_H = 0.37, MINI_CW = 980, MINI_CH = 478;
+    // Compact size: sits ~0.62 m in front of the eyes, so it must stay readable and not fill the view
+    const MAIN_W = 0.62, MAIN_H = 0.27, MAIN_CW = 1024, MAIN_CH = 446;
+    const MINI_W = 0.60, MINI_H = 0.295, MINI_CW = 980, MINI_CH = 478;
+    const FOLLOW_DIST = 0.62;   // metres in front of the head
+    const FOLLOW_DROP = 0.16;   // metres below eye level
+    const FOLLOW_MAX_YAW = 0.50; // radians of head-turn before the panel swings back into view
 
     const root = new THREE.Group();
     root.name = 'NXR_Toybox_Toolbar';
@@ -1511,7 +1557,7 @@
       id: 'toybox_unified',
       width: MAIN_W, height: MAIN_H, canvasW: MAIN_CW, canvasH: MAIN_CH,
       root, panelGroup, screenMesh: mainSurf.screenMesh, orbMesh, cL, cR,
-      minimized: false, openAnim: 0, miniAnim: 0, placedOnce: false,
+      minimized: false, openAnim: 0, miniAnim: 0, placedOnce: false, followLock: false,
       hoverCorner: null, lastActionAt: 0,
       mainZones: [], miniZones: [],
       hoveredMainId: null, hoveredMiniId: null,
@@ -1557,25 +1603,32 @@
 
     function paintToyBtn(ctx, addZoneFn, hoveredId, id, x, y, w, h, label, opts = {}) {
       const isHov = hoveredId === id;
-      let fill = opts.fill || '#1e3252';
-      let stroke = opts.stroke || 'rgba(148, 197, 255, 0.36)';
+      let fill = opts.fill || 'rgba(8, 44, 70, 0.78)';
+      let stroke = opts.stroke || 'rgba(56, 232, 255, 0.50)';
       let txtCol = '#f8fafc';
       if (opts.active) {
-        fill = opts.activeFill || '#059669';
-        stroke = opts.activeStroke || '#6ee7b7';
+        fill = opts.activeFill || 'rgba(0, 170, 190, 0.55)';
+        stroke = opts.activeStroke || '#a5fff6';
         txtCol = '#ffffff';
       }
       if (opts.warn) {
-        fill = '#9f1239';
-        stroke = '#fda4af';
+        fill = 'rgba(190, 18, 60, 0.52)';
+        stroke = 'rgba(253, 164, 175, 0.85)';
         txtCol = '#fff1f2';
       }
       if (isHov) {
-        fill = opts.warn ? '#be123c' : (opts.active ? '#10b981' : '#2b4772');
-        stroke = '#ffffff';
+        fill = opts.warn ? 'rgba(225, 29, 72, 0.75)' : (opts.active ? 'rgba(0, 200, 220, 0.75)' : 'rgba(20, 96, 130, 0.85)');
+        stroke = '#e0fbff';
       }
 
-      drawRoundRect(ctx, x, y, w, h, opts.radius || 22, fill, stroke, isHov ? 4.5 : 2.8);
+      // Soft holographic glow on hover / active
+      ctx.save();
+      if (isHov || opts.active) {
+        ctx.shadowColor = opts.warn ? 'rgba(251, 113, 133, 0.9)' : 'rgba(56, 232, 255, 0.95)';
+        ctx.shadowBlur = isHov ? 22 : 12;
+      }
+      drawRoundRect(ctx, x, y, w, h, opts.radius || 22, fill, stroke, isHov ? 4.0 : 2.2);
+      ctx.restore();
       ctx.fillStyle = txtCol;
       const fSize = opts.fontSize || 23;
       ctx.font = `bold ${fSize}px system-ui, sans-serif`;
@@ -1588,13 +1641,25 @@
       const ctx = mainSurf.ctx, W = MAIN_CW, H = MAIN_CH;
       ctx.clearRect(0, 0, W, H);
 
+      // Holographic glass body: deep translucent teal with a bright cyan rim
       const bg = ctx.createLinearGradient(0, 0, 0, H);
-      bg.addColorStop(0, 'rgba(22, 36, 62, 0.96)');
-      bg.addColorStop(1, 'rgba(13, 22, 40, 0.98)');
-      drawRoundRect(ctx, 6, 6, W - 12, H - 12, 36, bg, '#38bdf8', 4.5);
+      bg.addColorStop(0, 'rgba(6, 30, 52, 0.62)');
+      bg.addColorStop(1, 'rgba(3, 14, 28, 0.74)');
+      drawRoundRect(ctx, 6, 6, W - 12, H - 12, 36, bg, 'rgba(56, 232, 255, 0.85)', 3.5);
 
-      // Header Pill
-      ctx.fillStyle = '#7dd3fc';
+      // Inner hairline + corner brackets (sci-fi HUD look)
+      drawRoundRect(ctx, 18, 18, W - 36, H - 36, 28, null, 'rgba(56, 232, 255, 0.18)', 2);
+      ctx.strokeStyle = '#7ff6ff';
+      ctx.lineWidth = 5;
+      const cb = 46;
+      [[14, 14, 1, 1], [W - 14, 14, -1, 1], [14, H - 14, 1, -1], [W - 14, H - 14, -1, -1]].forEach(([cx, cy, sx, sy]) => {
+        ctx.beginPath();
+        ctx.moveTo(cx, cy + sy * cb); ctx.lineTo(cx, cy); ctx.lineTo(cx + sx * cb, cy);
+        ctx.stroke();
+      });
+
+      // Header label
+      ctx.fillStyle = '#9ff3ff';
       ctx.font = 'bold 26px system-ui, sans-serif';
       drawText(ctx, '🧸 لوحة التحكم السهلة', W - 34, 42, 'right', 420);
 
@@ -1687,9 +1752,10 @@
       ctx.clearRect(0, 0, W, H);
 
       const bg = ctx.createLinearGradient(0, 0, 0, H);
-      bg.addColorStop(0, 'rgba(24, 38, 66, 0.97)');
-      bg.addColorStop(1, 'rgba(15, 25, 46, 0.98)');
-      drawRoundRect(ctx, 6, 6, W - 12, H - 12, 34, bg, def.accent, 5);
+      bg.addColorStop(0, 'rgba(6, 30, 52, 0.62)');
+      bg.addColorStop(1, 'rgba(3, 14, 28, 0.74)');
+      drawRoundRect(ctx, 6, 6, W - 12, H - 12, 34, bg, def.accent, 3.5);
+      drawRoundRect(ctx, 18, 18, W - 36, H - 36, 26, null, 'rgba(56, 232, 255, 0.18)', 2);
 
       // Header
       ctx.fillStyle = def.accent;
@@ -1909,12 +1975,57 @@
       return { hp, flat, right };
     }
 
-    function placeMainInFront() {
+    // ------------------------------------------------------------------
+    // HEAD-ANCHORED PLACEMENT
+    //   The panel floats FOLLOW_DIST metres in front of the eyes, a little
+    //   below eye level, facing the user. It glides back into that slot when
+    //   the head turns past FOLLOW_MAX_YAW or the user walks away from it.
+    //   If the user grabs a corner to place it, it stays there until reopened.
+    // ------------------------------------------------------------------
+    const followSlotPos = new V3(), followHeadPos = new V3(), followDir = new V3();
+    const followMat = new THREE.Matrix4(), followQuat = new THREE.Quaternion();
+
+    // Fills followSlotPos / followHeadPos; returns the head's flat forward.
+    function computeFollowSlot() {
       const { hp, flat } = getHeadPose();
-      root.position.copy(hp).addScaledVector(flat, 0.88);
-      root.position.y = Math.max(0.76, hp.y - 0.24);
-      root.lookAt(hp.x, root.position.y, hp.z);
+      followHeadPos.copy(hp);
+      followSlotPos.set(hp.x + flat.x * FOLLOW_DIST, hp.y - FOLLOW_DROP, hp.z + flat.z * FOLLOW_DIST);
+      return flat;
+    }
+
+    // Level orientation so the panel's visible +Z face looks straight at the eyes.
+    function orientPanelToHead(panelPos) {
+      followMat.lookAt(new V3(followHeadPos.x, panelPos.y, followHeadPos.z), panelPos, UP);
+      return followQuat.setFromRotationMatrix(followMat);
+    }
+
+    function placeMainInFront() {
+      computeFollowSlot();
+      root.position.copy(followSlotPos);
+      root.quaternion.copy(orientPanelToHead(followSlotPos));
       board.placedOnce = true;
+    }
+
+    function followHeadLazy(dt) {
+      if (!root.visible || board.followLock) return; // the minimized orb follows too
+      if (cornerHoldByHand.size || twoHandBoardState.size) return;
+
+      const flat = computeFollowSlot();
+      followDir.set(root.position.x - followHeadPos.x, 0, root.position.z - followHeadPos.z);
+      const horizD = followDir.length();
+      let needsMove = horizD < 1e-3;
+      if (!needsMove) {
+        followDir.divideScalar(horizD);
+        const yawErr = Math.acos(clamp(followDir.dot(flat), -1, 1));
+        const distErr = Math.abs(horizD - FOLLOW_DIST);
+        const heightErr = Math.abs(root.position.y - followSlotPos.y);
+        needsMove = yawErr > FOLLOW_MAX_YAW || distErr > 0.15 || heightErr > 0.12;
+      }
+      if (!needsMove) return;
+
+      const k = 1 - Math.exp(-clamp(dt, 0, 0.05) * 4.0);
+      root.position.lerp(followSlotPos, k);
+      root.quaternion.slerp(orientPanelToHead(followSlotPos), k);
     }
 
     function setMiniOpen(miniId, open) {
@@ -1961,6 +2072,7 @@
     }
 
     function show(placeFresh = true) {
+      board.followLock = false; // reopening always returns the panel to the user
       if (placeFresh !== false || !board.placedOnce) placeMainInFront();
       board.setOpen(true);
       syncPokeTargets();
@@ -1987,6 +2099,7 @@
       const ch = desktopRay.intersectObjects([cL.hitSphere, cR.hitSphere], false);
       if (ch.length) {
         desktopCornerDrag = { dist: ch[0].distance, offset: root.position.clone().sub(ch[0].point) };
+        board.followLock = true; // user is placing it: stop auto-follow until reopened
         e.stopImmediatePropagation(); e.preventDefault();
         return;
       }
@@ -2064,6 +2177,7 @@
     window.addEventListener('pointerup', onDesktopUp, { passive: true });
 
     function updateInteraction(dt, elapsed) {
+      HOLO_UNIFORMS.uTime.value = elapsed;
       stepJoystickLocomotionAndGrabPush(dt);
       releaseStuckGrabs(false);
       menuBlockedHands.clear();
@@ -2147,6 +2261,8 @@
           board.hoverCorner = h.corner;
         }
 
+        if (!holds.length) followHeadLazy(dt); // keep the panel close to the user
+
         let nextMainHov = null, nextMiniHov = null;
 
         for (const [hk, hand] of Object.entries(hands)) {
@@ -2165,6 +2281,7 @@
                 if (hand.heldEntity) { try { APP.releaseEntity?.(hand); } catch (_) {} }
                 const hQuat = hand.quat || new THREE.Quaternion();
                 const invQ = hQuat.clone().invert();
+                board.followLock = true; // user is placing it: stop auto-follow until reopened
                 cornerHoldByHand.set(hk, {
                   corner: cCode, isRay: false, rayDist: 0,
                   localOffPos: root.position.clone().sub(pinchPos).applyQuaternion(invQ),
@@ -2260,6 +2377,7 @@
                     if (hand.heldEntity) { try { APP.releaseEntity?.(hand); } catch (_) {} }
                     const hQuat = hand.quat || new THREE.Quaternion();
                     const invQ = hQuat.clone().invert();
+                    board.followLock = true; // user is placing it: stop auto-follow until reopened
                     cornerHoldByHand.set(hk, {
                       corner: cCode, isRay: true, rayDist: hit.distance,
                       localOffPos: root.position.clone().sub(hit.point).applyQuaternion(invQ),
