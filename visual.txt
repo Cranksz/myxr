@@ -1,6 +1,8 @@
 
 # ======================================================================
 # visual.txt — Fast Phone-Camera Visual Realism Engine (Browser & WebXR)
+#              (v19: starts with Realism OFF; local mist, light shafts, rim edges,
+#               light-bleed halos, film grain — all zero extra render passes)
 #              Zero-Lag Glossy Floor Reflections, Light Bleed & Edges,
 #              Subtle Sensor Grain, Color Bounce, Real-Floor Shadows,
 #              Clean White Ceramic "تدريب" Stage, 360° & Gaussian Splats
@@ -9,7 +11,7 @@
 @ability: visual_world_fx
 @autorun
 @desc: Lightweight phone-camera realism without lag: environment-aware SH lighting, zero-lag stereo-safe floor reflections, soft light bleed and bright edges, mutual object color bounce, subtle sensor grain, real-floor shadows, clean white ceramic تدريب platform, 360° photos/videos, GLB & Gaussian splats.
-@match: environment | passthrough | matrix mode | matrix black | training environment | training mode | تدريب | construct mode | construct gray | default room | 360 | glb scene | splat | ply | spz | sog | scene | realism | photorealism | smoke | clouds | الواقعية | بيئة ماتريكس | الغرفة البيضاء | الواقع المعزز
+@match: environment | passthrough | matrix mode | matrix black | training environment | training mode | تدريب | construct mode | construct gray | default room | 360 | glb scene | splat | ply | spz | sog | scene | realism | photorealism | smoke | clouds | mist | fog | grain | bleed | glow | light edges | rim light | light shafts | god rays | الواقعية | بيئة ماتريكس | الغرفة البيضاء | الواقع المعزز
 @code:
 (function () {
   const APP = window.APP || (window.APP = {});
@@ -20,7 +22,7 @@
   const ENV_MODES = ['default', 'matrix_black', 'training'];
   let currentEnv = APP.activeEnv || 'default', current360Name = '', currentGLBEnvName = '', currentSplatEnvName = '';
   if (currentEnv === 'construct_gray') currentEnv = 'training';
-  let realismEnabled = true, smokeEnabled = true;
+  let realismEnabled = false, smokeEnabled = true; // ALWAYS starts OFF; user turns it on with the button / voice
 
   if (typeof APP._visualCleanup === 'function') {
     try { APP._visualCleanup(); } catch (err) { console.warn('[VisualRealism] Cleanup warning:', err); }
@@ -30,13 +32,13 @@
   const isMobileLike = /Quest|Android|Mobile|Oculus/i.test(navigator.userAgent || '');
 
   const diag = {
-    initialized: false, realismEnabled: true, xrActive: false,
+    initialized: false, realismEnabled: false, xrActive: false,
     toneMapping: 'none', pmremReady: false, iblActive: false, iblSource: 'none',
     lightAnalyzerSource: 'procedural', adaptedExposure: 1.04, brightLum: 1.0,
     activeGLBEnv: '', activeSplatEnv: '', sparkReady: false, splatsLoaded: 0,
     patchedMaterialsCount: 0, convertedUnlitCount: 0, giProbesActive: 0,
     contactShadowsActive: 0, reflectionActive: false, realFloorY: 0, localSmokeCloudsActive: false,
-    postMode: 'fast_native_camera_realism', lastError: null
+    postMode: 'fast_native_camera_realism', perfLevel: 0, lastError: null
   };
   function logDiag(tag, extra) { console.info(`[VisualRealism:${tag}]`, Object.assign({}, diag, extra || {})); }
 
@@ -65,7 +67,20 @@
   const emptyTex = new THREE.DataTexture(new Uint8Array([4, 10, 14, 255]), 1, 1, THREE.RGBAFormat);
   emptyTex.needsUpdate = true;
 
-  const TUNE = { exposureAdaptSpeed: 1.85, grainScale: 0.42, floorOffset: -0.04 };
+  const TUNE = { exposureAdaptSpeed: 1.85, grainScale: 0.42, floorOffset: -0.04, edge: 1.0, bleed: 1.0, grain: 1.0, shafts: true, smokeDensity: 1.0 };
+  let perfLevel = 0; // 0 = full FX | 1 = no shafts / sky glow | 2 = also no mist / halos (auto, driven by frame time)
+  const sharedFX = { uGrain: { value: 1.0 }, uBleed: { value: 1.0 }, uEdgeK: { value: 1.0 }, uBleedK: { value: 1.0 } };
+  // Film grain applied AFTER tone-mapping / colour-space so it is identical on sky, floor and objects
+  const GRAIN_FN = [
+    'float wxrH(vec2 p){ vec3 p3=fract(vec3(p.xyx)*0.1031); p3+=dot(p3,p3.yzx+33.33); return fract((p3.x+p3.y)*p3.z); }',
+    'vec3 wxrGrain(vec3 c, vec2 fc, float t, float k){',
+    '  vec2 cell=floor(fc*0.62); float s=fract(t*23.7)*97.0;',
+    '  float gl=wxrH(cell+s+13.7)-0.5, gc=wxrH(cell*1.3+s+41.2)-0.5;',
+    '  float lum=dot(c,vec3(0.299,0.587,0.114));',
+    '  float amp=mix(0.058,0.020,clamp(lum*1.3,0.0,1.0))*k;',
+    '  return clamp(c+(vec3(gl)+vec3(gc,-gc*0.5,gc*0.5)*0.25)*amp,0.0,1.0);',
+    '}'
+  ].join('\n');
 
   // ====================================================================
   // 0. PROCEDURAL TEXTURES (Matrix Glyphs, Micro-Surface, Smoke, Shadows)
@@ -420,7 +435,7 @@
   function updateMutualGIProbes(now) {
     if (!realismEnabled || !APP.entities || !APP.entities.length) {
       for (let i = 0; i < MAX_OCC_PROBES; i++) { occPosArray[i].set(0, -100, 0, 0.5); occColArray[i].set(0, 0, 0, 0); occSizeArray[i].set(0.35, 0.5, 0.35, 0); }
-      diag.giProbesActive = 0; return;
+      diag.giProbesActive = 0; bleedTargets.length = 0; return;
     }
     const interval = (renderer && renderer.xr && renderer.xr.isPresenting) ? 0.22 : 0.12;
     if (now - lastGiProbeTs < interval) return;
@@ -437,9 +452,11 @@
         ent.meta._giHalfExt = tmpProbeSize.clone().multiplyScalar(0.5).max(new THREE.Vector3(0.14, 0.18, 0.14));
         ent.meta._giLocalOffset = tmpProbeCenter.clone().sub(ent.group.position);
       } else tmpProbeCenter.copy(ent.group.position).add(ent.meta._giLocalOffset);
-      candidates.push({ cx: tmpProbeCenter.x, cy: tmpProbeCenter.y, cz: tmpProbeCenter.z, rad: ent.meta._giRadius, ext: ent.meta._giHalfExt, distSq: tmpProbeCenter.distanceToSquared(refPos), col: sampleEntityColorAndOpacity(ent) });
+      candidates.push({ cx: tmpProbeCenter.x, cy: tmpProbeCenter.y, cz: tmpProbeCenter.z, rad: ent.meta._giRadius, ext: ent.meta._giHalfExt, distSq: tmpProbeCenter.distanceToSquared(refPos), col: sampleEntityColorAndOpacity(ent), ent });
     }
     candidates.sort((a, b) => a.distSq - b.distSq);
+    bleedTargets.length = 0;
+    for (let i = 0; i < Math.min(MAX_BLEED, candidates.length); i++) bleedTargets.push({ ent: candidates[i].ent, rad: candidates[i].rad });
     const activeCount = Math.min(MAX_OCC_PROBES, candidates.length);
     for (let i = 0; i < MAX_OCC_PROBES; i++) {
       if (i < activeCount) {
@@ -459,7 +476,7 @@
   // ====================================================================
   const skyUniforms = {
     uTime: { value: 0 }, uProgress: { value: 1.0 }, uModeA: { value: 0 }, uModeB: { value: 0 },
-    uIsAR: { value: 0.0 }, uRealism: { value: 1.0 }, uVRGrain: { value: 1.0 }, uApplyOutput: { value: 1.0 },
+    uIsAR: { value: 0.0 }, uRealism: { value: 0.0 }, uBleed: sharedFX.uBleed, uGrain: sharedFX.uGrain, uVRGrain: { value: 1.0 }, uApplyOutput: { value: 1.0 },
     uTex360A: { value: emptyTex }, uTex360B: { value: emptyTex }, uGlyphTex: { value: matrixGlyphTex },
     uSweepDir: { value: new THREE.Vector3(0.25, 0.92, 0.28).normalize() },
     uEdgeColA: { value: new THREE.Color(0x00ff9d) }, uEdgeColB: { value: new THREE.Color(0x38bdf8) }
@@ -469,26 +486,27 @@
     uniforms: skyUniforms, side: THREE.BackSide, transparent: true, depthWrite: false, toneMapped: true,
     vertexShader: 'varying vec3 vDir;\nvoid main(){\n  vDir = normalize(position);\n  gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);\n}',
     fragmentShader: [
-      'uniform float uTime, uProgress, uModeA, uModeB, uIsAR, uRealism, uVRGrain, uApplyOutput;',
+      'uniform float uTime, uProgress, uModeA, uModeB, uIsAR, uRealism, uVRGrain, uApplyOutput, uBleed, uGrain;',
       'uniform sampler2D uTex360A, uTex360B, uGlyphTex; uniform vec3 uSweepDir, uEdgeColA, uEdgeColB; varying vec3 vDir;',
       'const float PI = 3.14159265359;',
+      GRAIN_FN,
       'float hash31(vec3 p){ p=fract(p*vec3(443.897,441.423,437.195)); p+=dot(p,p.yzx+19.19); return fract((p.x+p.y)*p.z); }',
       'float screenHash(vec2 p){ vec3 p3=fract(vec3(p.xyx)*0.1031); p3+=dot(p3,p3.yzx+33.33); return fract((p3.x+p3.y)*p3.z); }',
       'float noise3(vec3 p){ vec3 i=floor(p),f=fract(p); f=f*f*(3.0-2.0*f); return mix(mix(mix(hash31(i),hash31(i+vec3(1,0,0)),f.x),mix(hash31(i+vec3(0,1,0)),hash31(i+vec3(1,1,0)),f.x),f.y),mix(mix(hash31(i+vec3(0,0,1)),hash31(i+vec3(1,0,1)),f.x),mix(hash31(i+vec3(0,1,1)),hash31(i+vec3(1,1,1)),f.x),f.y),f.z); }',
-      'vec3 sampleGlyphLayer(float ang,float elev,float cols,float rows,float speedScale,float t,float brightnessBoost){',
+      'vec3 sampleGlyphLayer(float ang,float elev,float cols,float rows,float speedScale,float t,float brightnessBoost,float glowAmt){',
       '  float colIdx=floor(ang*cols), rowIdx=floor(elev*rows), colRnd=hash31(vec3(colIdx,7.1,cols)), colBright=0.55+0.90*hash31(vec3(colIdx,31.4,rows));',
       '  float speed=(0.12+colRnd*0.24)*speedScale; vec2 cellUV=vec2(fract(ang*cols),fract(elev*rows));',
       '  float borderMask=smoothstep(0.05,0.14,cellUV.x)*(1.0-smoothstep(0.86,0.95,cellUV.x))*smoothstep(0.05,0.14,cellUV.y)*(1.0-smoothstep(0.86,0.95,cellUV.y));',
       '  vec2 safeUV=clamp(cellUV,0.08,0.92); float tick=floor(t*(3.6+colRnd*5.8)+rowIdx*1.37+colIdx*0.71);',
       '  float gIdx=floor(hash31(vec3(colIdx,rowIdx,tick))*64.0); vec2 atlasUV=(vec2(mod(gIdx,8.0),floor(gIdx/8.0))+safeUV)/8.0;',
-      '  float glyph=texture2D(uGlyphTex,atlasUV).r*borderMask; float stream=fract(elev*(1.6+colRnd*1.4)+t*speed+colRnd*14.0);',
+      '  float glyph=texture2D(uGlyphTex,atlasUV).r*borderMask; float gBlur=0.0; if(glowAmt>0.001) gBlur=texture2D(uGlyphTex,atlasUV,3.0).r*borderMask*glowAmt; float stream=fract(elev*(1.6+colRnd*1.4)+t*speed+colRnd*14.0);',
       '  float head=smoothstep(0.94,0.996,stream), tail=pow(smoothstep(0.22,0.95,stream),1.7)*0.95, colActive=step(0.16,hash31(vec3(colIdx,13.7,2.3)));',
-      '  return ((vec3(0.04,0.98,0.48)*tail+vec3(0.95,1.0,0.97)*head*(1.80+0.65*uRealism))*glyph)*colActive*colBright*brightnessBoost;',
+      '  return ((vec3(0.04,0.98,0.48)*tail+vec3(0.95,1.0,0.97)*head*(1.80+0.65*uRealism))*(glyph+gBlur*1.1))*colActive*colBright*brightnessBoost;',
       '}',
       'vec4 sampleMatrixSky(vec3 d,float t){',
       '  float ang=atan(d.z,d.x)/(2.0*PI)+0.5, elev=d.y, horizMask=smoothstep(-0.30,0.04,elev)*(1.0-smoothstep(0.64,0.95,elev));',
-      '  vec3 fg=sampleGlyphLayer(ang,elev,96.0,42.0,1.0,t,1.35), bg=sampleGlyphLayer(ang+0.013,elev+0.019,165.0,72.0,0.62,t,0.48);',
-      '  float horizGlow=exp(-abs(elev+0.02)*14.0)*0.22;',
+      '  vec3 fg=sampleGlyphLayer(ang,elev,96.0,42.0,1.0,t,1.35,(uRealism>0.5)?uBleed:0.0), bg=sampleGlyphLayer(ang+0.013,elev+0.019,165.0,72.0,0.62,t,0.48,0.0);',
+      '  float horizGlow=exp(-abs(elev+0.02)*14.0)*0.10;',
       '  vec3 baseVoid=mix(vec3(0.0004,0.0014,0.0008),vec3(0.005,0.042,0.022),horizGlow);',
       '  return vec4(baseVoid+(fg+bg)*horizMask,1.0);',
       '}',
@@ -503,17 +521,17 @@
       '  if(uProgress<0.998){',
       '    vec4 colA=sampleEnv(uModeA,d,uTex360A); float wave=(dot(d,uSweepDir)*0.5+0.5)*0.58+noise3(d*5.8+vec3(0.0,uTime*0.08,0.0))*0.42;',
       '    float dist=wave-mix(-0.14,1.14,uProgress), mixMask=1.0-smoothstep(-0.015,0.015,dist), razor=exp(-pow(dist*75.0,2.0)), halo=1.0-smoothstep(0.0,0.075,abs(dist));',
-      '    vec3 seamGlyphs=sampleGlyphLayer(atan(d.z,d.x)/(2.0*PI)+0.5,d.y,120.0,52.0,1.2,uTime,1.0); vec4 blended=mix(colA,outCol,mixMask);',
+      '    vec3 seamGlyphs=sampleGlyphLayer(atan(d.z,d.x)/(2.0*PI)+0.5,d.y,120.0,52.0,1.2,uTime,1.0,0.0); vec4 blended=mix(colA,outCol,mixMask);',
       '    outCol=vec4(blended.rgb+mix(uEdgeColB,uEdgeColA,razor)*(halo*0.95+razor*2.2)+seamGlyphs*halo*1.4,max(blended.a,halo*0.95));',
       '  }',
       '  if(outCol.a<0.01) discard;',
-      '  if(uVRGrain>0.5&&uRealism>0.5&&uModeB<2.5) outCol.rgb=max(vec3(0.0),outCol.rgb+vec3((screenHash(floor(gl_FragCoord.xy*0.65)+fract(uTime*23.7)*97.0)-0.5)*0.012));',
       '  gl_FragColor=outCol;',
       '  if(uApplyOutput>0.5){',
       '    if(uModeB<2.5||uProgress<0.998){',
       '#include <tonemapping_fragment>',
       '    }',
       '#include <colorspace_fragment>',
+      '    if(uVRGrain>0.5&&uRealism>0.5&&uModeB<2.5) gl_FragColor.rgb=wxrGrain(gl_FragColor.rgb,gl_FragCoord.xy,uTime,uGrain);',
       '  }',
       '}'
     ].join('\n')
@@ -558,7 +576,7 @@
 
   function createTechFloorMaterial(opts) {
     const uniforms = {
-      uTime: { value: 0 }, uOpacity: { value: 1.0 }, uRealism: { value: 1.0 }, uVRGrain: { value: 1.0 }, uApplyOutput: { value: 1.0 },
+      uTime: { value: 0 }, uOpacity: { value: 1.0 }, uRealism: { value: 0.0 }, uGrain: sharedFX.uGrain, uVRGrain: { value: 1.0 }, uApplyOutput: { value: 1.0 },
       uBase: { value: new THREE.Color(opts.baseHex) }, uMajor: { value: new THREE.Color(opts.majorHex) },
       uMinor: { value: new THREE.Color(opts.minorHex) }, uHorizonBg: { value: new THREE.Color(opts.horizonHex) },
       uPulseSpeed: { value: opts.pulseSpeed }, uGridOpacity: { value: opts.gridOpacity },
@@ -571,13 +589,15 @@
       uniforms, transparent: false, depthWrite: true, toneMapped: true,
       vertexShader: 'varying vec3 vWPos;\nvoid main(){\n  vec4 wp=modelMatrix*vec4(position,1.0); vWPos=wp.xyz; gl_Position=projectionMatrix*viewMatrix*wp;\n}',
       fragmentShader: [
-        'uniform float uTime, uOpacity, uRealism, uVRGrain, uApplyOutput, uPulseSpeed, uGridOpacity, uReflStrength, uEnvMode;',
+        'uniform float uTime, uOpacity, uRealism, uVRGrain, uApplyOutput, uPulseSpeed, uGridOpacity, uReflStrength, uEnvMode, uGrain;',
         'uniform vec3 uBase, uMajor, uMinor, uHorizonBg, uKeyDir, uBrightDir; uniform vec2 uCenterXZ;',
         'uniform sampler2D uDetailTex; uniform vec4 uOccPos[4], uOccCol[4], uOccSize[4]; varying vec3 vWPos;',
+        GRAIN_FN,
         'float hash21(vec2 p){ p=fract(p*vec2(123.34,456.21)); p+=dot(p,p+45.32); return fract(p.x*p.y); }',
         'float screenHash(vec2 p){ vec3 p3=fract(vec3(p.xyx)*0.1031); p3+=dot(p3,p3.yzx+33.33); return fract((p3.x+p3.y)*p3.z); }',
         'float gridLine(vec2 p,float s,float t){ vec2 g=abs(fract(p*s-0.5)-0.5)/(fwidth(p*s)+0.0001); return 1.0-clamp(min(g.x,g.y)/t,0.0,1.0); }',
         'float gridBloom(vec2 p,float s){ vec2 g=abs(fract(p*s-0.5)-0.5); return exp(-min(g.x,g.y)*22.0); }',
+        'float gridGlow(vec2 p,float s){ vec2 g=abs(fract(p*s-0.5)-0.5); return exp(-min(g.x,g.y)*6.5); }',
         'void main(){',
         '  float distXZ=length(vWPos.xz-uCenterXZ), fade=1.0-smoothstep(28.0,78.0,distXZ); if(uOpacity<0.01) discard;',
         '  float gMaj=gridLine(vWPos.xz,1.0,1.25), gMin=gridLine(vWPos.xz,4.0,0.90)*0.22;',
@@ -629,13 +649,14 @@
         '      col=mix(col,col*mix(vec3(0.30),uOccCol[i].rgb*0.88,0.48),cm*0.48*uOccCol[i].w);',
         '    }}',
         '  }',
-        '  col+=uMajor*gridBloom(vWPos.xz,1.0)*0.38*uRealism*uGridOpacity*(0.70+pulse*0.95);',
+        '  col+=uMajor*gridBloom(vWPos.xz,1.0)*0.46*uRealism*uGridOpacity*(0.70+pulse*0.95);',
+        '  col+=uMajor*gridGlow(vWPos.xz,1.0)*0.17*uRealism*uGridOpacity*(0.70+pulse*0.95)*(1.0-smoothstep(8.0,26.0,distXZ));',
         '  col=mix(uHorizonBg,mix(col,uMajor*(0.92+pulse*0.95),gMaj*0.90*uGridOpacity),fade*uOpacity);',
-        '  if(uVRGrain>0.5&&uRealism>0.5) col=max(vec3(0.0),col+vec3((screenHash(floor(gl_FragCoord.xy*0.65)+fract(uTime*23.7)*97.0)-0.5)*0.014));',
         '  gl_FragColor=vec4(col,1.0);',
         '  if(uApplyOutput>0.5){',
         '#include <tonemapping_fragment>',
         '#include <colorspace_fragment>',
+        '    if(uVRGrain>0.5&&uRealism>0.5) gl_FragColor.rgb=wxrGrain(gl_FragColor.rgb,gl_FragCoord.xy,uTime,uGrain);',
         '  }',
         '}'
       ].join('\n')
@@ -647,7 +668,7 @@
   const studioFloor = new THREE.Mesh(new THREE.CircleGeometry(95, 48), studioDeck.mat);
   studioFloor.rotation.x = -Math.PI / 2; studioFloor.position.y = TUNE.floorOffset - 0.003; studioFloor.renderOrder = -2; studioFloor.userData.skipRealism = true; envGroup.add(studioFloor);
 
-  const matrixDeck = createTechFloorMaterial({ baseHex: 0x010603, majorHex: 0x00ff92, minorHex: 0x064226, horizonHex: 0x000301, pulseSpeed: 0.16, gridOpacity: 0.94, reflStrength: 0.72, envMode: 1 });
+  const matrixDeck = createTechFloorMaterial({ baseHex: 0x010603, majorHex: 0x00ff92, minorHex: 0x064226, horizonHex: 0x000301, pulseSpeed: 0.16, gridOpacity: 0.94, reflStrength: 0.90, envMode: 1 });
   const matrixFloor = new THREE.Mesh(new THREE.CircleGeometry(95, 48), matrixDeck.mat);
   matrixFloor.rotation.x = -Math.PI / 2; matrixFloor.position.y = TUNE.floorOffset - 0.003; matrixFloor.visible = false; matrixFloor.renderOrder = -2; matrixFloor.userData.skipRealism = true; envGroup.add(matrixFloor);
 
@@ -710,17 +731,20 @@
   const localCloudsGroup = new THREE.Group(); localCloudsGroup.name = 'APP_LOCALIZED_SMOKE_CLOUDS'; localCloudsGroup.visible = false; scene.add(localCloudsGroup);
   const smokeUniforms = { uTime: { value: 0 }, uOpacity: { value: 1.0 }, uEnvTint: { value: new THREE.Color(0x88f7c8) }, uApplyOutput: { value: 1.0 }, uSmokeTex: { value: smokeTex } };
   function createTurbulentSmokeMat(seedOffset, densityScale) {
-    return new THREE.ShaderMaterial({
-      uniforms: { uTime: smokeUniforms.uTime, uOpacity: smokeUniforms.uOpacity, uEnvTint: smokeUniforms.uEnvTint, uApplyOutput: smokeUniforms.uApplyOutput, uSmokeTex: smokeUniforms.uSmokeTex, uSeed: { value: seedOffset }, uDensity: { value: densityScale } },
+    const mat = new THREE.ShaderMaterial({
+      uniforms: { uTime: smokeUniforms.uTime, uOpacity: smokeUniforms.uOpacity, uEnvTint: smokeUniforms.uEnvTint, uApplyOutput: smokeUniforms.uApplyOutput, uSmokeTex: smokeUniforms.uSmokeTex, uSeed: { value: seedOffset }, uDensity: { value: densityScale }, uMaxA: { value: 0.30 } },
       transparent: true, depthWrite: false, side: THREE.DoubleSide, blending: THREE.AdditiveBlending, toneMapped: true,
-      vertexShader: 'varying vec2 vUv;\nvoid main(){ vUv=uv; gl_Position=projectionMatrix*modelViewMatrix*vec4(position,1.0); }',
+      vertexShader: 'varying vec2 vUv;\nvarying float vCamD;\nvoid main(){ vUv=uv; vec4 wp=modelMatrix*vec4(position,1.0); vCamD=distance(wp.xyz,cameraPosition); gl_Position=projectionMatrix*viewMatrix*wp; }',
       fragmentShader: [
-        'uniform float uTime, uOpacity, uApplyOutput, uSeed, uDensity; uniform vec3 uEnvTint; uniform sampler2D uSmokeTex; varying vec2 vUv;',
+        'uniform float uTime, uOpacity, uApplyOutput, uSeed, uDensity, uMaxA; uniform vec3 uEnvTint; uniform sampler2D uSmokeTex; varying vec2 vUv; varying float vCamD;',
         'void main(){',
         '  float r=length(vUv-0.5)*2.0; if(r>1.0) discard;',
+        // fades out when the viewer gets close, so walking into a pocket never fills the whole view with haze
+        '  float prox=smoothstep(1.0,2.6,vCamD); if(prox<0.01) discard;',
         '  vec3 sA=texture2D(uSmokeTex,vUv*1.20+vec2(uTime*0.032+uSeed*0.37,-uTime*0.018+uSeed*0.19)).rgb;',
         '  vec3 sB=texture2D(uSmokeTex,vUv*1.75+(sA.rb-0.5)*0.34+vec2(-uTime*0.026,uTime*0.020+uSeed*0.53)).rgb;',
-        '  float fil=sA.g*0.52+sB.g*0.48, alpha=pow(clamp(1.0-r,0.0,1.0),2.05)*smoothstep(0.02,0.32,vUv.y)*smoothstep(0.24,0.85,fil*0.55+(sA.r*0.45+sB.b*0.55)*0.45)*uDensity*uOpacity;',
+        '  float fil=sA.g*0.52+sB.g*0.48, alpha=pow(clamp(1.0-r,0.0,1.0),2.2)*smoothstep(0.02,0.32,vUv.y)*smoothstep(0.30,0.85,fil*0.55+(sA.r*0.45+sB.b*0.55)*0.45)*uDensity*uOpacity*prox;',
+        '  alpha=min(alpha,uMaxA);',
         '  if(alpha<0.004) discard;',
         '  gl_FragColor=vec4(mix(uEnvTint*0.45,mix(vec3(0.90,1.0,0.95),uEnvTint*1.12,0.45),smoothstep(0.16,0.88,clamp(vUv.y*0.65+fil*0.45-0.08,0.0,1.0))),alpha);',
         '  if(uApplyOutput>0.5){',
@@ -730,19 +754,23 @@
         '}'
       ].join('\n')
     });
+    mat.userData.baseDensity = densityScale;
+    return mat;
   }
   const smokePatchGeo = new THREE.PlaneGeometry(1, 1), smokeMatList = [], smokePuffs = [];
-  // Strictly localized peripheral floor mist pockets (leaves center stage crisp and clear!)
+  // Mist lives ONLY in a few ground-hugging pockets around the edges of the stage. The centre and the sky stay clear.
   [
-    { cx: -2.9, cy: 0.16, cz: -3.4, sx: 1.65, sy: 0.62 },
-    { cx: 3.1, cy: 0.16, cz: -3.1, sx: 1.70, sy: 0.64 },
-    { cx: -0.3, cy: 0.18, cz: -5.2, sx: 2.10, sy: 0.68 }
+    { cx: -2.9, cz: -3.4, s: 1.00 }, { cx: 3.1, cz: -3.1, s: 1.05 }, { cx: -0.3, cz: -5.2, s: 1.25 },
+    { cx: -4.7, cz: -1.0, s: 0.90 }, { cx: 4.9, cz: -1.3, s: 0.95 }
   ].forEach((cl, cIdx) => {
-    const smMat = createTurbulentSmokeMat(cIdx * 3.1, 0.28); smokeMatList.push(smMat);
-    const m = new THREE.Mesh(smokePatchGeo, smMat);
-    m.position.set(cl.cx, cl.cy, cl.cz); m.scale.set(cl.sx, cl.sy, 1);
-    m.renderOrder = 3; m.userData.skipRealism = true;
-    localCloudsGroup.add(m); smokePuffs.push({ mesh: m, basePos: new THREE.Vector3(cl.cx, cl.cy, cl.cz), phase: cIdx * 1.9 });
+    [{ dx: 0.0, dz: 0.0, sx: 1.65, sy: 0.60, tier: 0 }, { dx: 0.55, dz: 0.35, sx: 1.15, sy: 0.46, tier: 1 }].forEach((pf, pIdx) => {
+      const smMat = createTurbulentSmokeMat(cIdx * 3.1 + pIdx * 1.7, 0.30 - pIdx * 0.06); smokeMatList.push(smMat);
+      const m = new THREE.Mesh(smokePatchGeo, smMat);
+      m.position.set(cl.cx + pf.dx, 0.16, cl.cz + pf.dz); m.scale.set(pf.sx * cl.s, pf.sy * cl.s, 1);
+      m.renderOrder = 3; m.userData.skipRealism = true; m.raycast = function () {};
+      localCloudsGroup.add(m);
+      smokePuffs.push({ mesh: m, basePos: new THREE.Vector3(cl.cx + pf.dx, 0.16 + (pIdx ? 0.02 : 0), cl.cz + pf.dz), phase: cIdx * 1.9 + pIdx * 0.8, tier: pf.tier });
+    });
   });
 
   const matrixAtmoGroup = new THREE.Group(); matrixAtmoGroup.name = 'APP_MATRIX_ATMOSPHERE'; matrixAtmoGroup.visible = false; scene.add(matrixAtmoGroup);
@@ -756,6 +784,118 @@
     fragmentShader: 'uniform float uOpacity; varying float vAlpha;\nvoid main(){ float d=length(gl_PointCoord-vec2(0.5))*2.0; if(d>1.0) discard; float core=pow(1.0-d,2.6); gl_FragColor=vec4(mix(vec3(0.06,0.98,0.58),vec3(0.95,1.0,0.97),core),core*vAlpha*uOpacity*0.85); }'
   });
   const motePts = new THREE.Points(moteGeo, moteMat); motePts.frustumCulled = false; motePts.renderOrder = 4; motePts.userData.skipRealism = true; matrixAtmoGroup.add(motePts);
+
+  // ====================================================================
+  // 5b. LOCAL LIGHT SHAFTS + LIGHT-BLEED HALOS (a handful of additive quads, zero post-processing)
+  // ====================================================================
+  const shaftGroup = new THREE.Group(); shaftGroup.name = 'APP_LOCAL_LIGHT_SHAFTS'; shaftGroup.visible = false; shaftGroup.userData.skipRealism = true; scene.add(shaftGroup);
+  const shaftTint = new THREE.Color(0x34ffa8), shaftGeo = new THREE.PlaneGeometry(1, 1), shaftMeshes = [], shaftMatList = [];
+  function createShaftMat(seed, gain) {
+    return new THREE.ShaderMaterial({
+      uniforms: { uTime: smokeUniforms.uTime, uOpacity: smokeUniforms.uOpacity, uApplyOutput: smokeUniforms.uApplyOutput, uTint: { value: shaftTint }, uSeed: { value: seed }, uGain: { value: gain } },
+      transparent: true, depthWrite: false, side: THREE.DoubleSide, blending: THREE.AdditiveBlending, toneMapped: true,
+      vertexShader: 'varying vec2 vUv;\nvarying float vCamD;\nvoid main(){ vUv=uv; vec4 wp=modelMatrix*vec4(position,1.0); vCamD=distance(wp.xyz,cameraPosition); gl_Position=projectionMatrix*viewMatrix*wp; }',
+      fragmentShader: [
+        'uniform float uTime, uOpacity, uApplyOutput, uSeed, uGain; uniform vec3 uTint; varying vec2 vUv; varying float vCamD;',
+        'void main(){',
+        '  float y=vUv.y, widen=0.42+0.78*(1.0-y);',
+        '  float x=abs(vUv.x-0.5)*2.0/widen;',
+        '  float core=pow(clamp(1.0-x,0.0,1.0),2.3);',
+        '  float along=pow(y,1.15)*smoothstep(0.0,0.10,y)*(1.0-smoothstep(0.93,1.0,y));',
+        '  float shimmer=0.78+0.22*sin(uTime*0.55+y*7.0+uSeed)+0.10*sin(uTime*1.3+uSeed*2.0);',
+        '  float prox=smoothstep(1.1,3.2,vCamD);',
+        '  float a=core*along*shimmer*uGain*uOpacity*prox;',
+        '  if(a<0.003) discard;',
+        '  gl_FragColor=vec4(uTint*(0.7+0.5*core),a);',
+        '  if(uApplyOutput>0.5){',
+        '#include <tonemapping_fragment>',
+        '#include <colorspace_fragment>',
+        '  }',
+        '}'
+      ].join('\n')
+    });
+  }
+  [{ cx: -1.9, cz: -4.1, w: 1.3, h: 5.2 }, { cx: 1.6, cz: -4.6, w: 1.7, h: 5.6 }, { cx: 3.9, cz: -2.6, w: 1.1, h: 4.8 }].forEach((sh, i) => {
+    const mt = createShaftMat(i * 2.3, 0.10); shaftMatList.push(mt);
+    const m = new THREE.Mesh(shaftGeo, mt); m.scale.set(sh.w, sh.h, 1); m.position.set(sh.cx, sh.h * 0.5, sh.cz);
+    m.renderOrder = 2; m.userData.skipRealism = true; m.userData.h = sh.h; m.raycast = function () {};
+    shaftGroup.add(m); shaftMeshes.push(m);
+  });
+
+  // Light-bleed halos: one soft additive glow sprite behind each of the 3 nearest objects (bleeds light over their silhouette)
+  const bleedGroup = new THREE.Group(); bleedGroup.name = 'APP_LIGHT_BLEED'; bleedGroup.visible = false; bleedGroup.userData.skipRealism = true; scene.add(bleedGroup);
+  const bleedTint = new THREE.Color(0x22ff99), MAX_BLEED = 3, bleedSprites = [], bleedTargets = [];
+  const bleedTex = (function () {
+    const sz = 128, c = document.createElement('canvas'); c.width = sz; c.height = sz;
+    const ctx = c.getContext('2d'), g = ctx.createRadialGradient(sz / 2, sz / 2, 0, sz / 2, sz / 2, sz / 2);
+    g.addColorStop(0.0, 'rgba(255,255,255,0.60)'); g.addColorStop(0.22, 'rgba(255,255,255,0.28)'); g.addColorStop(0.55, 'rgba(255,255,255,0.08)'); g.addColorStop(1.0, 'rgba(255,255,255,0)');
+    ctx.fillStyle = g; ctx.fillRect(0, 0, sz, sz);
+    const t = new THREE.CanvasTexture(c); t.needsUpdate = true; return t;
+  })();
+  for (let i = 0; i < MAX_BLEED; i++) {
+    const sp = new THREE.Sprite(new THREE.SpriteMaterial({ map: bleedTex, color: 0xffffff, transparent: true, opacity: 0.0, blending: THREE.AdditiveBlending, depthWrite: false }));
+    sp.visible = false; sp.frustumCulled = false; sp.renderOrder = 2; sp.userData.skipRealism = true; sp.raycast = function () {};
+    bleedGroup.add(sp); bleedSprites.push(sp);
+  }
+
+  function setPerfLevel(lv) {
+    if (lv === perfLevel) return;
+    perfLevel = lv; diag.perfLevel = lv;
+    syncFloorVisibility(envTransition.active ? skyUniforms.uProgress.value : 1.0);
+  }
+  const perfState = { ema: 0.0139, slowT: 0, fastT: 0, promoteDelay: 12, lastPromote: -100 };
+  const tmpBleedPos = new THREE.Vector3(), tmpBleedDir = new THREE.Vector3();
+  let fxErrorLogged = false;
+  function updateFXExtras(now, delta, floorBaseY) {
+    try {
+      sharedFX.uGrain.value = TUNE.grain; sharedFX.uEdgeK.value = TUNE.edge; sharedFX.uBleedK.value = TUNE.bleed;
+      sharedFX.uBleed.value = perfLevel >= 1 ? 0.0 : TUNE.bleed;
+      // Frame-time governor: if the headset can't hold frame rate, the optional FX switch themselves off (no manual tuning needed)
+      if (realismEnabled) {
+        perfState.ema += (delta - perfState.ema) * 0.05;
+        if (perfState.ema > 0.0245) { perfState.slowT += delta; perfState.fastT = 0; }
+        else if (perfState.ema < 0.0185) { perfState.fastT += delta; perfState.slowT = 0; }
+        else { perfState.slowT = 0; perfState.fastT = 0; }
+        if (perfState.slowT > 2.5 && perfLevel < 2) {
+          perfState.slowT = 0;
+          if (now - perfState.lastPromote < 25) perfState.promoteDelay = Math.min(96, perfState.promoteDelay * 2);
+          setPerfLevel(perfLevel + 1);
+        } else if (perfState.fastT > perfState.promoteDelay && perfLevel > 0) {
+          perfState.fastT = 0; perfState.lastPromote = now; setPerfLevel(perfLevel - 1);
+        }
+      } else { perfState.slowT = 0; perfState.fastT = 0; }
+      if (!realismEnabled) return;
+
+      if (localCloudsGroup.visible) {
+        for (let i = 0; i < smokeMatList.length; i++) smokeMatList[i].uniforms.uDensity.value = smokeMatList[i].userData.baseDensity * TUNE.smokeDensity;
+        for (let i = 0; i < smokePuffs.length; i++) smokePuffs[i].mesh.visible = !(smokePuffs[i].tier === 1 && perfLevel >= 1);
+      }
+      if (shaftGroup.visible) {
+        for (let i = 0; i < shaftMeshes.length; i++) {
+          const sm = shaftMeshes[i]; sm.position.y = floorBaseY + sm.userData.h * 0.5;
+          sm.lookAt(tmpCamPos.x, sm.position.y, tmpCamPos.z);
+        }
+      }
+      if (bleedGroup.visible) {
+        const inAR = APP.xrMode === 'ar' || !!APP.isAR, k = (inAR ? 0.7 : 1.0) * TUNE.bleed;
+        for (let i = 0; i < MAX_BLEED; i++) {
+          const sp = bleedSprites[i], t = bleedTargets[i], g = t && t.ent && t.ent.group;
+          if (!g || !g.visible || !g.parent || k < 0.01) { sp.visible = false; continue; }
+          tmpBleedPos.copy(g.position); const off = t.ent.meta && t.ent.meta._giLocalOffset; if (off) tmpBleedPos.add(off);
+          tmpBleedDir.copy(tmpBleedPos).sub(tmpCamPos); const dist = tmpBleedDir.length();
+          if (dist < 0.4) { sp.visible = false; continue; }
+          tmpBleedDir.multiplyScalar(1.0 / dist);
+          sp.position.copy(tmpBleedPos).addScaledVector(tmpBleedDir, t.rad * 0.9);
+          const sc = Math.max(0.5, t.rad * 3.4); sp.scale.set(sc, sc, 1);
+          sp.material.color.copy(bleedTint);
+          sp.material.opacity = 0.30 * k * (0.92 + 0.08 * Math.sin(now * 1.7 + i * 2.1));
+          sp.visible = true;
+        }
+      }
+    } catch (err) {
+      if (!fxErrorLogged) { fxErrorLogged = true; diag.lastError = 'fx: ' + err.message; console.warn('[VisualRealism] FX extras error:', err); }
+    }
+  }
 
   // ====================================================================
   // 6. HIGH-CONTRAST NATURAL PHYSICAL LIGHTING RIG
@@ -814,7 +954,7 @@
   // 7. FAST PHONE-CAMERA SHADER (Detail + Crisp Light Edges + Bleed + Grain)
   // ====================================================================
   const globalRealismUniforms = {
-    uRealism: { value: 1.0 }, uTime: { value: 0.0 },
+    uRealism: { value: 0.0 }, uTime: { value: 0.0 },
     uEnvBounceCol: { value: new THREE.Color(0x00e676) }, uEnvRimCol: { value: new THREE.Color(0x4dffad) },
     uHorizonFogCol: { value: new THREE.Color(0x04120c) },
     uBounceStrength: { value: 0.85 }, uRimStrength: { value: 0.72 }, uKeyLightDir: { value: new THREE.Vector3(0.45, 0.80, 0.38).normalize() },
@@ -858,7 +998,7 @@
     const matProfile = classifyMaterialProfile(mat);
     const prevCompile = mat.onBeforeCompile;
     const prevKey = typeof mat.customProgramCacheKey === 'function' ? mat.customProgramCacheKey() : '';
-    mat.customProgramCacheKey = function () { return (prevKey ? prevKey + '|' : '') + 'wxr_phone_realism_v18_' + (isStd ? 'std' : (isLit ? 'lit' : 'bas')); };
+    mat.customProgramCacheKey = function () { return (prevKey ? prevKey + '|' : '') + 'wxr_phone_realism_v19_' + (isStd ? 'std' : (isLit ? 'lit' : 'bas')); };
 
     mat.onBeforeCompile = function (shader, r) {
       if (prevCompile && prevCompile !== mat.onBeforeCompile) { try { prevCompile.call(mat, shader, r); } catch (_) {} }
@@ -870,7 +1010,7 @@
         uKeyLightDir: globalRealismUniforms.uKeyLightDir, uSh0: globalRealismUniforms.uSh0, uSh1x: globalRealismUniforms.uSh1x,
         uSh1y: globalRealismUniforms.uSh1y, uSh1z: globalRealismUniforms.uSh1z, uBrightDir: globalRealismUniforms.uBrightDir,
         uBrightCol: globalRealismUniforms.uBrightCol, uDarkDir: globalRealismUniforms.uDarkDir, uDarkCol: globalRealismUniforms.uDarkCol,
-        uVRGrain: globalRealismUniforms.uVRGrain, uDetailTex: globalRealismUniforms.uDetailTex,
+        uVRGrain: globalRealismUniforms.uVRGrain, uEdgeK: sharedFX.uEdgeK, uBleedK: sharedFX.uBleedK, uGrainK: sharedFX.uGrain, uDetailTex: globalRealismUniforms.uDetailTex,
         uOccPos: globalRealismUniforms.uOccPos, uOccCol: globalRealismUniforms.uOccCol, uMatProfile: { value: matProfile }
       });
 
@@ -893,7 +1033,8 @@
 
       const fragCommon = [
         '#include <common>',
-        'uniform float uRealism, uRealTime, uBounceStrength, uRimStrength, uVRGrain;',
+        'uniform float uRealism, uRealTime, uBounceStrength, uRimStrength, uVRGrain, uEdgeK, uBleedK, uGrainK;',
+        GRAIN_FN,
         'uniform vec3 uEnvBounceCol, uEnvRimCol, uHorizonFogCol, uKeyLightDir, uSh0, uSh1x, uSh1y, uSh1z, uBrightDir, uBrightCol, uDarkDir, uDarkCol;',
         'uniform vec4 uMatProfile, uOccPos[4], uOccCol[4]; uniform sampler2D uDetailTex;',
         'varying vec3 vRealWPos, vRealLPos, vRealWNorm;',
@@ -945,17 +1086,21 @@
         '  float wrapK = 0.28 + uMatProfile.y, wrapB = pow(clamp((nDotB + wrapK) / (1.0 + wrapK), 0.0, 1.0), 1.35);',
         '  float wrapBleed = smoothstep(-0.42, 0.32, nDotB) * (1.0 - smoothstep(0.18, 0.88, nDotB));',
         '  reflectedLight.directDiffuse += diffuseColor.rgb * uBrightCol * wrapB * realBrightVis * 0.32;',
-        '  reflectedLight.indirectDiffuse += mix(uBrightCol, diffuseColor.rgb * uBrightCol, 0.42) * wrapBleed * 0.24 * realBrightVis;',
-        // Crisp Fresnel Light Edges (specular + diffuse silhouette halation)
-        '  float fresEdge = pow(1.0 - NdotV, 2.5);',
-        '  float keyEdgeMask = 0.42 + 0.58 * smoothstep(-0.35, 0.75, nDotB);',
-        '  float edgeVis = mix(0.45, 1.0, realBrightVis);',
-        '  vec3 edgeLightCol = mix(uEnvRimCol, uBrightCol, 0.46);',
-        '  reflectedLight.indirectSpecular += edgeLightCol * fresEdge * (0.28 + uRimStrength * 0.72) * keyEdgeMask * edgeVis;',
-        '  reflectedLight.indirectDiffuse += edgeLightCol * mix(vec3(0.42), diffuseColor.rgb, 0.40) * pow(1.0 - NdotV, 3.0) * (0.24 + uRimStrength * 0.68) * keyEdgeMask * edgeVis;',
+        '  reflectedLight.indirectDiffuse += mix(uBrightCol, diffuseColor.rgb * uBrightCol, 0.42) * wrapBleed * 0.34 * realBrightVis * uBleedK;',
+        // Cheap warm sub-surface glow on skin / fur / fabric (what makes it stop looking like plastic)
+        '  float sssT = pow(clamp(1.0 - abs(nDotB), 0.0, 1.0), 2.0) * clamp(uMatProfile.y * 1.6, 0.0, 0.9);',
+        '  reflectedLight.indirectDiffuse += diffuseColor.rgb * mix(vec3(1.0, 0.62, 0.45), uBrightCol, 0.35) * sssT * 0.30 * realBrightVis * uBleedK;',
+        // Light edges: thin crisp contour light + wide soft light-wrap (bleed)
+        '  float edgeF = 1.0 - NdotV;',
+        '  float edgeThin = pow(edgeF, 4.2), edgeWide = pow(edgeF, 1.7);',
+        '  float keyEdgeMask = 0.55 + 0.45 * smoothstep(-0.35, 0.75, nDotB);',
+        '  float edgeVis = mix(0.55, 1.0, realBrightVis);',
+        '  vec3 edgeLightCol = mix(uEnvRimCol, uBrightCol, 0.40);',
+        '  reflectedLight.indirectSpecular += edgeLightCol * pow(edgeF, 2.5) * (0.18 + uRimStrength * 0.35) * keyEdgeMask * edgeVis * uEdgeK;',
+        '  reflectedLight.indirectDiffuse += edgeLightCol * mix(vec3(0.38), diffuseColor.rgb, 0.45) * edgeWide * (0.16 + uRimStrength * 0.30) * keyEdgeMask * edgeVis * uBleedK;',
         // Floor light bounce / colored light bleed up onto lower object surfaces
         '  float floorProx = 1.0 - smoothstep(-0.04, 1.25, vRealWPos.y), downward = clamp(-wn.y * 0.75 + 0.25, 0.0, 1.0);',
-        '  reflectedLight.indirectDiffuse += uEnvBounceCol * mix(vec3(0.32), diffuseColor.rgb, 0.62) * floorProx * downward * (0.34 + 0.52 * uBounceStrength);',
+        '  reflectedLight.indirectDiffuse += uEnvBounceCol * mix(vec3(0.32), diffuseColor.rgb, 0.62) * floorProx * downward * (0.34 + 0.52 * uBounceStrength) * uBleedK;',
         // Mutual color bleeding between nearby objects
         '  vec3 mutualGI = vec3(0.0);',
         '  for (int i = 0; i < 4; i++) {',
@@ -969,6 +1114,8 @@
         '  float horizOcc = clamp(wn.y * 0.45 + 0.75, 0.28, 1.0) * mix(0.55, 1.0, realBrightVis);',
         '  reflectedLight.indirectSpecular *= horizOcc * uMatProfile.w;',
         '  reflectedLight.directSpecular *= mix(0.36, 1.0, realBrightVis) * uMatProfile.w;',
+        // Final crisp contour light (added last so no material profile can dim it)
+        '  reflectedLight.indirectDiffuse += edgeLightCol * edgeThin * (0.55 + uRimStrength) * keyEdgeMask * edgeVis * uEdgeK;',
         '}'
       ].join('\n');
 
@@ -977,7 +1124,7 @@
         '  vec3 lgV = normalize(cameraPosition - vRealWPos);',
         '  float lgNV = clamp(abs(dot(realSmoothWN, lgV)), 0.0, 1.0);',
         '  float lgRim = pow(1.0 - lgNV, 2.8) * (0.42 + 0.58 * smoothstep(-0.30, 0.7, dot(realSmoothWN, uBrightDir)));',
-        '  gl_FragColor.rgb += mix(uEnvRimCol, uBrightCol, 0.45) * lgRim * (0.35 + uRimStrength) + uEnvBounceCol * mix(vec3(0.28), gl_FragColor.rgb, 0.65) * (1.0 - smoothstep(-0.04, 1.15, vRealWPos.y)) * clamp(-realSmoothWN.y * 0.72 + 0.28, 0.0, 1.0) * 0.55 * uBounceStrength;',
+        '  gl_FragColor.rgb += mix(uEnvRimCol, uBrightCol, 0.45) * lgRim * (0.35 + uRimStrength) * uEdgeK + uEnvBounceCol * mix(vec3(0.28), gl_FragColor.rgb, 0.65) * (1.0 - smoothstep(-0.04, 1.15, vRealWPos.y)) * clamp(-realSmoothWN.y * 0.72 + 0.28, 0.0, 1.0) * 0.55 * uBounceStrength;',
         '}'
       ].join('\n');
 
@@ -985,20 +1132,11 @@
       const fragVRGrainHook = [
         'if (uRealism > 0.5) {',
         '  float camDist = length(cameraPosition - vRealWPos);',
-        '  float depthFog = smoothstep(9.0, 52.0, camDist) * 0.12;',
+        '  float depthFog = smoothstep(16.0, 70.0, camDist) * 0.05;',
         '  gl_FragColor.rgb = mix(gl_FragColor.rgb, uHorizonFogCol, depthFog);',
         '  vec3 sc = gl_FragColor.rgb;',
-        '  gl_FragColor.rgb = mix(sc, sc * sc * (3.0 - 2.0 * sc), 0.16);',
-        '  if (uVRGrain > 0.5) {',
-        '    vec2 cell = floor(gl_FragCoord.xy * 0.65);',
-        '    float tSeed = fract(uRealTime * 23.7) * 97.0;',
-        '    float gLuma = realScreenHash(cell + tSeed + 13.7) - 0.5;',
-        '    float gChroma = realScreenHash(cell * 1.3 + tSeed + 41.2) - 0.5;',
-        '    float lum = dot(gl_FragColor.rgb, vec3(0.299, 0.587, 0.114));',
-        '    float amp = mix(0.026, 0.008, clamp(lum * 1.25, 0.0, 1.0));',
-        '    vec3 grainVec = vec3(gLuma) + vec3(gChroma, -gChroma * 0.5, gChroma * 0.5) * 0.22;',
-        '    gl_FragColor.rgb = clamp(gl_FragColor.rgb + grainVec * amp, 0.0, 1.0);',
-        '  }',
+        '  gl_FragColor.rgb = mix(sc, sc * sc * (3.0 - 2.0 * sc), 0.20);',
+        '  if (uVRGrain > 0.5) gl_FragColor.rgb = wxrGrain(gl_FragColor.rgb, gl_FragCoord.xy, uRealTime, uGrainK);',
         '}',
         '#include <dithering_fragment>'
       ].join('\n');
@@ -1291,11 +1429,14 @@
     deckShadowFloor.visible = (showStudio || showMatrix || showTraining) && realismEnabled;
     deckShadowMat.opacity = (showMatrix ? 0.52 : (showTraining ? 0.28 : 0.46)) * progress;
 
-    const showLocalSmoke = smokeEnabled && realismEnabled && showMatrix;
+    const showLocalSmoke = smokeEnabled && realismEnabled && showMatrix && perfLevel < 2;
     localCloudsGroup.visible = showLocalSmoke; diag.localSmokeCloudsActive = showLocalSmoke;
     smokeUniforms.uOpacity.value = progress;
     smokeUniforms.uEnvTint.value.setHex(0x34ffa8);
     matrixAtmoGroup.visible = showMatrix && realismEnabled; moteUniforms.uOpacity.value = progress;
+    shaftGroup.visible = showMatrix && realismEnabled && TUNE.shafts && perfLevel < 1;
+    bleedGroup.visible = realismEnabled && perfLevel < 2 && !is360;
+    if (showMatrix) bleedTint.setHex(0x22ff99); else if (showTraining) bleedTint.setHex(0xcfe6ff); else if (is3DEnv && envField.hasCustomImage) bleedTint.copy(envField.tRim); else bleedTint.setHex(0x7fb2ff);
 
     if ((is360 || String(currentEnv).startsWith('glb:')) && envField.hasCustomImage) {
       globalRealismUniforms.uEnvBounceCol.value.copy(envField.tGround); globalRealismUniforms.uEnvRimCol.value.copy(envField.tRim);
@@ -1804,6 +1945,7 @@
     getActiveCameraInfo(activeCam);
     updateEnvironmentAnalyzer(now, delta);
     stepObjectScaling(delta);
+    updateFXExtras(now, delta, floorBaseY);
 
     if (localCloudsGroup.visible) {
       for (let i = 0; i < smokePuffs.length; i++) {
@@ -1878,7 +2020,7 @@
   if (!unsubFrame && APP.frameHooks) APP.frameHooks.add(update);
   const unsubEntity = APP.on ? APP.on('entity:created', (ent) => {
     if (ent && ent.group) {
-      patchHierarchyMaterials(ent.group, ent);
+      if (realismEnabled) patchHierarchyMaterials(ent.group, ent);
       if (ent.meta) { ent.meta._matPatched = true; ent.meta._shadowFootprint = null; ent.meta._giColor = null; ent.meta._giRadius = null; }
       updateContactShadows(); lastGiProbeTs = 0; updateMutualGIProbes(performance.now() * 0.001);
     }
@@ -1905,12 +2047,13 @@
     trainingSet.disposables.forEach((d) => { try { d.dispose?.(); } catch (_) {} });
     trainingSet.disposables.length = 0; trainingSet.root = null; trainingSet.platform = null; trainingSet.built = false;
     if (sparkRendererRef?.parent) { sparkRendererRef.parent.remove(sparkRendererRef); sparkRendererRef = null; }
-    [skyDome, envGroup, glbEnvContainer, splatEnvContainer, genGroup, envLightGroup, matrixAtmoGroup, localCloudsGroup, contactShadowGroup].forEach((g) => { if (g.parent) g.parent.remove(g); });
+    [skyDome, envGroup, glbEnvContainer, splatEnvContainer, genGroup, envLightGroup, matrixAtmoGroup, localCloudsGroup, contactShadowGroup, shaftGroup, bleedGroup].forEach((g) => { if (g.parent) g.parent.remove(g); });
     if (envCubeCam?.parent) envCubeCam.parent.remove(envCubeCam);
     if (envCubeRT) { envCubeRT.dispose(); envCubeRT = null; }
     skyDome.geometry.dispose(); skyMat.dispose(); studioDeck.mat.dispose(); matrixDeck.mat.dispose(); trainingDeck.mat.dispose(); deckShadowMat.dispose();
     studioFloor.geometry.dispose(); matrixFloor.geometry.dispose(); trainingFloor.geometry.dispose(); deckShadowFloor.geometry.dispose(); arFloor.geometry.dispose();
     contactShadowGeo.dispose(); contactShadowPool.forEach((m) => m.material.dispose()); smokePatchGeo.dispose(); smokeMatList.forEach((m) => m.dispose());
+    shaftGeo.dispose(); shaftMatList.forEach((m) => m.dispose()); bleedSprites.forEach((sp) => sp.material.dispose()); bleedTex.dispose();
     moteGeo.dispose(); moteMat.dispose();
     matrixGlyphTex.dispose(); detailTex.dispose(); smokeTex.dispose(); contactShadowTex.dispose(); emptyTex.dispose();
     if (custom360PmremRT) { custom360PmremRT.dispose(); custom360PmremRT = null; }
@@ -1930,11 +2073,15 @@
     applyDissolveShader, dissolveAndRemove, materializeObject, dissolveObject, startGenerationFX, stopGenerationFX, update
   };
 
-  createRealismToggleButton(); scanExtendedRepoAssets(); setRealism(true); diag.initialized = true; logDiag('init_complete');
+  createRealismToggleButton(); scanExtendedRepoAssets(); setRealism(false); diag.initialized = true; logDiag('init_complete');
 
   APP.registerAbilityHandler?.('visual_world_fx', async function (text) {
     const low = String(text || '').toLowerCase();
-    if (low.includes('smoke') || low.includes('cloud')) {
+    const wantOff = /\boff\b|disable|remove|hide|stop/.test(low);
+    if (low.includes('grain')) { TUNE.grain = wantOff ? 0.0 : 1.0; return { ok: true, message: 'Film grain: ' + (wantOff ? 'OFF' : 'ON') }; }
+    if (low.includes('shaft') || low.includes('god ray') || low.includes('light ray')) { TUNE.shafts = !wantOff; syncFloorVisibility(envTransition.active ? skyUniforms.uProgress.value : 1.0); return { ok: true, message: 'Light shafts: ' + (TUNE.shafts ? 'ON' : 'OFF') }; }
+    if (low.includes('bleed') || low.includes('glow') || low.includes('light edge') || low.includes('rim')) { TUNE.bleed = wantOff ? 0.0 : 1.0; TUNE.edge = wantOff ? 0.0 : 1.0; return { ok: true, message: 'Light edges + bleed: ' + (wantOff ? 'OFF' : 'ON') }; }
+    if (low.includes('smoke') || low.includes('cloud') || low.includes('mist') || low.includes('fog')) {
       if (low.includes('off') || low.includes('hide') || low.includes('disable')) { setSmokeClouds(false); return { ok: true, message: 'Localized Smoke Clouds: OFF' }; }
       if (low.includes('on') || low.includes('show') || low.includes('enable')) { setSmokeClouds(true); return { ok: true, message: 'Localized Smoke Clouds: ON' }; }
       return { ok: true, message: 'Localized Smoke Clouds: ' + (setSmokeClouds(!smokeEnabled) ? 'ON' : 'OFF') };
