@@ -1,6 +1,5 @@
 
 
-
 # ======================================================================
 # hands.txt — Unified Swept Hand/Finger Collision (Zero Tunneling),
 #   Zero-Jitter/Twist Rig Solver, Locked Two-Hand Grab,
@@ -10,7 +9,7 @@
 @ability: vr_rigged_arms
 @autorun
 @pin: Toggle VR Arms
-@desc: Drives dual-arm .glb during WebXR Hand Tracking with calibrated mesh-thickness finger collision, continuous surface stopping, twist-free 1-DOF hinges, locked two-hand grab, drawing collision suppression, natural robot-body touch/grab compliance, and real mass/friction/torque physics.
+@desc: Drives dual-arm .glb during WebXR Hand Tracking with calibrated mesh-thickness finger collision, continuous surface stopping, twist-free 1-DOF hinges, locked two-hand grab, drawing collision suppression, and real mass/friction/torque physics.
 @match: vr arms | equip arms | load arms | toggle arms | hide arms | show arms | arms on | arms off | أذرع | تفعيل الأذرع
 @code:
 (function () {
@@ -942,6 +941,7 @@
         }
       }
 
+      // Symmetric check: other's sample points vs ent's BVH (catches thin/small meshes hitting flat faces)
       if (!ent.meta?.isStatic || ent.isHeld) {
         const { pts: oPts, rad: oRad } = getEntitySamplePointsW(other, oCol);
         for (let si = 0; si < oPts.length; si++) {
@@ -965,6 +965,8 @@
   }
 
   function applyContactPhysics(ent, hit, vHand, handDelta, compliance, allEntities, dt, gentleGrab = false) {
+    // A held entity is driven by its grab controller. Swept hand contacts must
+    // not also push it or inject velocity into its Cannon body.
     if (ent.isHeld || ent.heldByBot) return hit.pen;
     if (ent.meta?.isStatic) return hit.pen;
     const hasCannonBody = !!(ent.physics?.body && APP.CANNON);
@@ -1136,6 +1138,8 @@
     if (ent.physics) {
       ent.physics.enabled = g.prevPhysicsEnabled;
       ent.physics.gravity = g.prevWasGravity;
+      // Commit the final hand-driven transform before the physics loop changes
+      // the body from KINEMATIC back to DYNAMIC.
       APP.syncEntityToCannonBody?.(ent, false);
       if (ent.physics.body) ent.physics.body.aabbNeedsUpdate = true;
     }
@@ -1207,7 +1211,7 @@
     return out.copy(a).addScaledVector(_robSegVec, THREE.MathUtils.clamp(_robPtVec.subVectors(p, a).dot(_robSegVec) / l2, 0, 1));
   }
 
-  function resolveSweptHandObstacles(side, prevVW, vW, prevQW, qW, candidates, guards, vHand, handDelta, allInteractive, subDt, gentleGrab, robotTouchOut = null) {
+  function resolveSweptHandObstacles(side, prevVW, vW, prevQW, qW, candidates, guards, vHand, handDelta, allInteractive, subDt, gentleGrab) {
     const probesPrev = buildHandProbeSet(prevQW, guards);
     const probesCurr = buildHandProbeSet(qW, guards);
     const robotCaps = (APP.bot?.isEnabled?.() !== false && !APP.ik?.isGrabbingBodySide?.(side)) ? (APP.ik?.getRobotBodyCapsules?.() || []) : [];
@@ -1226,7 +1230,6 @@
       if (robotCaps.length) {
         for (let ci = 0; ci < robotCaps.length; ci++) {
           const cap = robotCaps[ci];
-          const isRobotArm = (cap.part === 'leftArm' || cap.part === 'rightArm');
           for (let pi = 3; pi < probesCurr.length; pi++) {
             const hp = probesCurr[pi];
             probeW.copy(vW).add(hp.off);
@@ -1235,18 +1238,9 @@
             const needR = cap.r + hp.r, dSq = _robCapDiff.lengthSq();
             if (dSq < needR * needR && dSq > 1e-8) {
               const d = Math.sqrt(dSq), pen = needR - d, nrm = _robCapDiff.divideScalar(d);
-              if (robotTouchOut && pen > robotTouchOut.pen) {
-                robotTouchOut.pen = pen;
-                robotTouchOut.part = cap.part;
-                robotTouchOut.probeW.copy(probeW);
-                robotTouchOut.normal.copy(nrm);
-              }
-              // Never apply force-field repulsion on the robot's arms/hands (so user can grab or shake hands naturally!).
-              // On torso/head/legs, allow natural skin touch & rubbing without slippery bounce!
-              if (!isRobotArm && pen > 0.014) {
-                const softStop = Math.min(0.012, (pen - 0.014) * 0.28);
-                vW.addScaledVector(nrm, softStop);
-              }
+              const react = APP.ik?.collideVRHandWithRobot?.(side, probeW, vHand);
+              const pushBack = react ? Math.min(pen, react.length() * 0.72 + pen * 0.35) : pen * 0.65;
+              vW.addScaledVector(nrm, Math.min(0.028, pushBack));
             }
           }
         }
@@ -1423,6 +1417,8 @@
     for (const side of ['left', 'right']) {
       const g = armState.curlGrab[side];
       const rp = realPose[side];
+      // A drawing pinch must immediately stop an existing object grab as well
+      // as bypassing new grabs and swept hand/finger collisions below.
       if (rp?.isDrawing && g.ent) { releaseCurlGrab(side, false); continue; }
       if (!g.ent) continue;
       if (!rp || !g.ent.group?.parent || !entsList.includes(g.ent)) {
@@ -1493,7 +1489,7 @@
       if (g.history.length > 8) g.history.shift();
     }
 
-    // 2. Locked Two-Hand Squeeze / Cradle Hold (allows static & dynamic grabbable meshes)
+    // 2. Locked Two-Hand Squeeze / Cradle Hold (also allows two-hand grabbing static meshes!)
     const activeSqueezedNow = new Set();
     for (const [ent, rec] of Array.from(armState.squeezedEnts.entries())) {
       if (!ent?.group?.parent || !entsList.includes(ent) || !realPose.left || !realPose.right ||
@@ -1595,15 +1591,6 @@
         continue;
       }
 
-      // If grabbing a robot limb/hand, let ik.txt drive the limb without hand-capsule fight!
-      if (APP.ik?.isGrabbingBodySide?.(side)) {
-        rp.vWrist.lerp(rp.wPos, 1 - Math.exp(-32 * dt));
-        armState.fingerGuards[side].length = 0;
-        armState.guardTTL[side] = 0;
-        rp.palmCenter.copy(rp.vWrist).addScaledVector(rp.palmFwd, 0.062).addScaledVector(rp.palmDown, 0.015);
-        continue;
-      }
-
       const slot = side === 'left' ? leftSlot : rightSlot;
       const isClosingSlowly = (rp.curl > 0.14 && rp.curl < 0.72) || !!slot?.pinching || rp.thumbIndexDist < 0.046;
       const gentleGrab = isClosingSlowly && armState.handVel[side].lengthSq() < 0.35;
@@ -1612,14 +1599,12 @@
         (e) => !e.isHeld || (e.heldBy && e.heldBy !== 'vr_arm_squeeze' && e.heldBy !== 'vr_arm_' + side)
       );
 
-      const robotTouchOut = { pen: 0, part: null, probeW: new THREE.Vector3(), normal: new THREE.Vector3() };
-
       if (inSqueeze) {
         const otherCandidates = candidates.filter((e) => !activeSqueezedNow.has(e));
         if (otherCandidates.length) {
           resolveSweptHandObstacles(
             side, armState.prevVirtualWrist[side], rp.vWrist, armState.prevWQuat[side], rp.wQuat,
-            otherCandidates, armState.fingerGuards[side], armState.handVel[side], armState.handDelta[side], allInteractive, dt, gentleGrab, robotTouchOut
+            otherCandidates, armState.fingerGuards[side], armState.handVel[side], armState.handDelta[side], allInteractive, dt, gentleGrab
           );
           clampWristTether(rp.vWrist, rp.wPos, 0.18);
         }
@@ -1642,21 +1627,13 @@
 
         const stepContacts = resolveSweptHandObstacles(
           side, stepPrevPos, rp.vWrist, stepPrevQ, stepCurrQ,
-          candidates, armState.fingerGuards[side], armState.handVel[side], subHandDelta, allInteractive, subDt, gentleGrab, robotTouchOut
+          candidates, armState.fingerGuards[side], armState.handVel[side], subHandDelta, allInteractive, subDt, gentleGrab
         );
 
         for (const [ent, hit] of stepContacts.entries()) {
           if (!entContacts.has(ent)) entContacts.set(ent, {});
           const prev = entContacts.get(ent)[side];
           if (!prev || hit.pen > prev.pen) entContacts.get(ent)[side] = hit;
-        }
-      }
-
-      // Call collideVRHandWithRobot ONCE per frame on the deepest contact!
-      if (robotTouchOut.pen > 0.001 && APP.ik?.collideVRHandWithRobot) {
-        const react = APP.ik.collideVRHandWithRobot(side, robotTouchOut.probeW, armState.handVel[side]);
-        if (react && react.lengthSq() > 1e-6) {
-          rp.vWrist.addScaledVector(react, 0.55);
         }
       }
 
@@ -1730,7 +1707,7 @@
     const now = performance.now();
     for (const side of ['left', 'right']) {
       const rp = realPose[side];
-      if (!rp || rp.isDrawing || drawingBlockedGlobal || armState.curlGrab[side].ent || APP.ik?.isGrabbingBodySide?.(side)) continue;
+      if (!rp || rp.isDrawing || drawingBlockedGlobal || armState.curlGrab[side].ent) continue;
 
       const g = armState.curlGrab[side];
       const slot = side === 'left' ? leftSlot : rightSlot;
@@ -1891,7 +1868,8 @@
       }
     }
   }
-// ====================================================================
+
+  // ====================================================================
   // 7. 2-BONE IK + TWIST-FREE HINGES + SMOOTH STABLE FINGER SOLVER
   // ====================================================================
   const tmpP = new THREE.Vector3(), tmpParentQ = new THREE.Quaternion(), tmpTargetQ = new THREE.Quaternion();
@@ -2114,12 +2092,10 @@
   const FRACS_BASE = [0.22, 0.48, 0.74, 1.0];
   const FRACS_DISTAL = [0.42, 0.62, 0.82, 1.0];
 
-  function segmentCollidesNearby(pStart, dir, segLen, rad, nearbyEnts, outHit, skipKnuckleRootEnt, skipBase, prevDir, handSide = null, allowRobotArmPass = false) {
+  function segmentCollidesNearby(pStart, dir, segLen, rad, nearbyEnts, outHit, skipKnuckleRootEnt, skipBase, prevDir) {
     const fracs = skipBase ? FRACS_DISTAL : FRACS_BASE;
-    let worstPen = 0, worstEnt = null, worstIsRobot = false;
+    let worstPen = 0, worstEnt = null;
     const worstPt = new THREE.Vector3(), worstN = new THREE.Vector3();
-    const skipRobotAll = !!(handSide && APP.ik?.isGrabbingBodySide?.(handSide));
-    const robotCaps = (!skipRobotAll && APP.bot?.isEnabled?.() !== false) ? (APP.ik?.getRobotBodyCapsules?.() || []) : [];
 
     for (let f = 0; f < fracs.length; f++) {
       const frac = fracs[f];
@@ -2129,20 +2105,20 @@
       if (segPt.y < rad) {
         const pen = rad - segPt.y;
         if (pen > worstPen) {
-          worstPen = pen; worstEnt = null; worstIsRobot = false;
+          worstPen = pen; worstEnt = null;
           worstPt.set(segPt.x, 0, segPt.z); worstN.set(0, 1, 0);
         }
       }
+      const robotCaps = APP.bot?.isEnabled?.() !== false ? (APP.ik?.getRobotBodyCapsules?.() || []) : [];
       for (let ci = 0; ci < robotCaps.length; ci++) {
         const cap = robotCaps[ci];
-        if (allowRobotArmPass && (cap.part === 'leftArm' || cap.part === 'rightArm')) continue;
         closestOnSeg(segPt, cap.a, cap.b, _robCapClosest);
         _robCapDiff.subVectors(segPt, _robCapClosest);
         const needR = cap.r + rad, dSq = _robCapDiff.lengthSq();
         if (dSq < needR * needR && dSq > 1e-8) {
           const d = Math.sqrt(dSq), pen = needR - d;
           if (pen > worstPen) {
-            worstPen = pen; worstEnt = null; worstIsRobot = true;
+            worstPen = pen; worstEnt = null;
             worstPt.copy(_robCapClosest); worstN.copy(_robCapDiff).divideScalar(d);
           }
         }
@@ -2152,7 +2128,7 @@
         if (ent === skipKnuckleRootEnt && frac < 0.62) continue;
         if (testMeshContactFast(segPt, rad, ent, outHit, true, prevDir ? prevSegPt : null)) {
           if (outHit.pen > worstPen) {
-            worstPen = outHit.pen; worstEnt = ent; worstIsRobot = false;
+            worstPen = outHit.pen; worstEnt = ent;
             worstPt.copy(outHit.point); worstN.copy(outHit.normal);
           }
         }
@@ -2160,15 +2136,14 @@
     }
 
     if (worstPen > 0) {
-      outHit.pen = worstPen; outHit.ent = worstEnt; outHit.isRobot = worstIsRobot;
+      outHit.pen = worstPen; outHit.ent = worstEnt;
       outHit.point.copy(worstPt); outHit.normal.copy(worstN);
       return true;
     }
-    outHit.isRobot = false;
     return false;
   }
 
-  function solveSweptJointAngle(side, fKey, jIdx, pStart, prevDir, hingeAxis, segLen, segRad, minBack, maxFwd, rawAng, prevSmoothedAng, nearbyEnts, heldKnuckleEnt, heldEnt, skipBase, dt, allowRobotArmPass = false) {
+  function solveSweptJointAngle(side, fKey, jIdx, pStart, prevDir, hingeAxis, segLen, segRad, minBack, maxFwd, rawAng, prevSmoothedAng, nearbyEnts, heldKnuckleEnt, heldEnt, skipBase, dt) {
     if (heldEnt) {
       const lockedMap = armState.heldFingerAngles[side];
       const lockedVal = lockedMap?.[fKey]?.[jIdx];
@@ -2181,14 +2156,13 @@
           targetHold = Math.min(maxFwd, lockedVal + Math.min(0.06, (rawAng - lockedVal) * 0.15));
         }
         const outHold = adaptiveFilterAngle(prevSmoothedAng, targetHold, dt, 18, 52);
-        return { ang: outHold, blockedAtLimit: false, touching: true, hitEnt: heldEnt, hitIsRobot: false, hitNormal: null, hitPen: 0, hitPt: null };
+        return { ang: outHold, blockedAtLimit: false, touching: true, hitEnt: heldEnt, hitNormal: null, hitPen: 0, hitPt: null };
       }
     }
 
-    const robotActive = APP.bot?.isEnabled?.() !== false && !APP.ik?.isGrabbingBodySide?.(side);
-    if (!nearbyEnts.length && !robotActive && pStart.y > segLen + segRad + 0.03) {
+    if (!nearbyEnts.length && pStart.y > segLen + segRad + 0.03) {
       const outA = adaptiveFilterAngle(prevSmoothedAng, rawAng, dt, 18, 72);
-      return { ang: outA, blockedAtLimit: false, touching: false, hitEnt: null, hitIsRobot: false, hitNormal: null, hitPen: 0, hitPt: null };
+      return { ang: outA, blockedAtLimit: false, touching: false, hitEnt: null, hitNormal: null, hitPen: 0, hitPt: null };
     }
 
     const qRot = new THREE.Quaternion();
@@ -2200,13 +2174,13 @@
       if (prevA !== undefined && prevA !== null) {
         qRot.setFromAxisAngle(hingeAxis, prevA);
         prevTryDir.copy(prevDir).applyQuaternion(qRot).normalize();
-        return segmentCollidesNearby(pStart, tryDir, segLen, radOverride || segRad, nearbyEnts, hitTmp, heldKnuckleEnt, skipBase, prevTryDir, side, allowRobotArmPass);
+        return segmentCollidesNearby(pStart, tryDir, segLen, radOverride || segRad, nearbyEnts, hitTmp, heldKnuckleEnt, skipBase, prevTryDir);
       }
-      return segmentCollidesNearby(pStart, tryDir, segLen, radOverride || segRad, nearbyEnts, hitTmp, heldKnuckleEnt, skipBase, null, side, allowRobotArmPass);
+      return segmentCollidesNearby(pStart, tryDir, segLen, radOverride || segRad, nearbyEnts, hitTmp, heldKnuckleEnt, skipBase, null);
     };
 
     let targetAng = rawAng, blockedAtLimit = false, touching = false, hitDuringSweep = false;
-    let hitEnt = null, hitIsRobot = false, hitNormal = null, hitPen = 0, hitPt = null;
+    let hitEnt = null, hitNormal = null, hitPen = 0, hitPt = null;
 
     if (!testAng(minBack)) {
       const span = Math.max(0, rawAng - minBack);
@@ -2216,7 +2190,7 @@
       for (let s = 1; s <= steps; s++) {
         const a = minBack + (span * s) / steps;
         if (testAng(a, segRad, prevClear)) {
-          hitAng = a; hitEnt = hitTmp.ent; hitIsRobot = !!hitTmp.isRobot; hitNormal = hitTmp.normal.clone(); hitPt = hitTmp.point.clone(); hitPen = hitTmp.pen;
+          hitAng = a; hitEnt = hitTmp.ent; hitNormal = hitTmp.normal.clone(); hitPt = hitTmp.point.clone(); hitPen = hitTmp.pen;
           break;
         }
         prevClear = a;
@@ -2227,7 +2201,7 @@
         for (let it = 0; it < 7; it++) {
           const mid = (lo + hi) * 0.5;
           if (testAng(mid, segRad, lo)) {
-            hi = mid; hitEnt = hitTmp.ent; hitIsRobot = !!hitTmp.isRobot; hitNormal = hitTmp.normal.clone(); hitPt = hitTmp.point.clone(); hitPen = Math.max(hitPen, hitTmp.pen);
+            hi = mid; hitEnt = hitTmp.ent; hitNormal = hitTmp.normal.clone(); hitPt = hitTmp.point.clone(); hitPen = Math.max(hitPen, hitTmp.pen);
           } else lo = mid;
         }
         targetAng = lo;
@@ -2236,11 +2210,11 @@
       } else {
         targetAng = rawAng;
         if (testAng(rawAng, segRad + 0.0045)) {
-          touching = true; hitEnt = hitTmp.ent; hitIsRobot = !!hitTmp.isRobot; hitNormal = hitTmp.normal.clone(); hitPt = hitTmp.point.clone(); hitPen = hitTmp.pen;
+          touching = true; hitEnt = hitTmp.ent; hitNormal = hitTmp.normal.clone(); hitPt = hitTmp.point.clone(); hitPen = hitTmp.pen;
         }
       }
     } else {
-      const minBackPen = hitTmp.pen, minBackEnt = hitTmp.ent, minBackIsRob = !!hitTmp.isRobot;
+      const minBackPen = hitTmp.pen, minBackEnt = hitTmp.ent;
       const minBackN = hitTmp.normal.clone(), minBackPt = hitTmp.point.clone();
       touching = true;
 
@@ -2258,11 +2232,11 @@
         }
         if (!foundClear) {
           targetAng = minBack; blockedAtLimit = true;
-          hitEnt = minBackEnt; hitIsRobot = minBackIsRob; hitNormal = minBackN; hitPen = minBackPen; hitPt = minBackPt;
+          hitEnt = minBackEnt; hitNormal = minBackN; hitPen = minBackPen; hitPt = minBackPt;
         }
       } else {
         targetAng = minBack; blockedAtLimit = true;
-        hitEnt = minBackEnt; hitIsRobot = minBackIsRob; hitNormal = minBackN; hitPen = minBackPen; hitPt = minBackPt;
+        hitEnt = minBackEnt; hitNormal = minBackN; hitPen = minBackPen; hitPt = minBackPt;
       }
     }
 
@@ -2280,7 +2254,7 @@
       }
     }
 
-    return { ang: outAng, blockedAtLimit, touching, hitEnt, hitIsRobot, hitNormal, hitPen, hitPt };
+    return { ang: outAng, blockedAtLimit, touching, hitEnt, hitNormal, hitPen, hitPt };
   }
 
   function solveArmAndHand(rig, slot, targetWristW, bodyRight, bodyFwd, headPos, dt) {
@@ -2317,11 +2291,9 @@
     const smoothF = armState.smoothFingers[rig.side];
     const sc = armState.smoothCurl[rig.side];
     const isClosingSlowly = !drawingActive && !heldEnt && ((sc.curl > 0.14 && sc.curl < 0.72) || !!slot.pinching || sc.thumbIndexDist < 0.046) && armState.handVel[rig.side].lengthSq() < 0.35;
-    // Allow fingers to curl smoothly around the robot's hands/arms without getting blocked!
-    const allowRobotArmPass = !drawingActive && (!!slot.pinching || sc.curl > 0.14 || sc.thumbIndexDist < 0.055 || !!APP.ik?.isGrabbingBodySide?.(rig.side));
 
     const solveAllFingersPass = (collectGuards) => {
-      let maxPushPen = 0, maxPushEnt = null, maxPushIsRobot = false;
+      let maxPushPen = 0, maxPushEnt = null;
       const maxPushNorm = new THREE.Vector3(), maxPushPt = new THREE.Vector3();
       const pCur = new THREE.Vector3(), qRot = new THREE.Quaternion();
       const localPads = { thumb: [], index: [], middle: [], ring: [], pinky: [] };
@@ -2412,7 +2384,7 @@
             const skipBase = i > knuckleIndex;
             const res = solveSweptJointAngle(
               rig.side, fKey, i, pCur, prevDir, hingeAxis, segLen, segRad, minBack, maxFwd, rawAng,
-              angleState[fKey][i], nearbyEnts, (i <= knuckleIndex ? heldEnt : null), heldEnt, skipBase, dt, allowRobotArmPass
+              angleState[fKey][i], nearbyEnts, (i <= knuckleIndex ? heldEnt : null), heldEnt, skipBase, dt
             );
             angleState[fKey][i] = res.ang;
 
@@ -2427,14 +2399,13 @@
             const tipPos = pCur.clone().addScaledVector(finalDir, segLen);
             const midPos = pCur.clone().addScaledVector(finalDir, segLen * 0.62);
 
+            // Always record finger tip & distal guards when free (enables poking, fist-pushing, and swept collision)
             if (collectGuards) {
               if (i === bones.length - 1) recordGuard(tipPos, segRad);
               if (i === knuckleIndex || res.touching || res.blockedAtLimit) recordGuard(midPos, segRad);
-              // Do NOT bounce targetWristW back when fingers touch the robot body/head/hands!
-              if (!res.hitIsRobot && (res.blockedAtLimit || res.touching) && res.hitNormal && res.hitPen > maxPushPen) {
+              if ((res.blockedAtLimit || res.touching) && res.hitNormal && res.hitPen > maxPushPen) {
                 maxPushPen = res.hitPen;
                 maxPushEnt = res.hitEnt;
-                maxPushIsRobot = !!res.hitIsRobot;
                 maxPushNorm.copy(res.hitNormal);
                 if (res.hitPt) maxPushPt.copy(res.hitPt);
               }
@@ -2481,8 +2452,8 @@
                 else dir0Target.copy(restThumbDir);
               }
 
-              const hitCMC = !drawingActive && segmentCollidesNearby(pCur, dir0Target, segLen, segRad, nearbyEnts, hitTmp, heldEnt, false, null, rig.side, allowRobotArmPass);
-              if (hitCMC && !hitTmp.isRobot && (!heldEnt || hitTmp.ent !== heldEnt)) {
+              const hitCMC = !drawingActive && segmentCollidesNearby(pCur, dir0Target, segLen, segRad, nearbyEnts, hitTmp, heldEnt, false, null);
+              if (hitCMC && (!heldEnt || hitTmp.ent !== heldEnt)) {
                 const pushDir = hitTmp.point.clone().addScaledVector(hitTmp.normal, segRad).sub(pCur);
                 if (pushDir.lengthSq() > 1e-8 && pushDir.normalize().dot(restThumbDir) > 0.25) dir0Target.copy(pushDir);
               }
@@ -2514,7 +2485,7 @@
 
               const res = solveSweptJointAngle(
                 rig.side, fKey, i, pCur, prevDir, thumbHingeAxis, segLen, segRad, minBack, maxFwd, rawAng,
-                angleState[fKey][i], nearbyEnts, null, heldEnt, true, dt, allowRobotArmPass
+                angleState[fKey][i], nearbyEnts, null, heldEnt, true, dt
               );
               angleState[fKey][i] = res.ang;
 
@@ -2532,8 +2503,8 @@
               if (collectGuards) {
                 if (i === bones.length - 1) recordGuard(tipPos, segRad);
                 if (res.touching || res.blockedAtLimit) recordGuard(midPos, segRad);
-                if (!res.hitIsRobot && (res.blockedAtLimit || res.touching) && res.hitNormal && res.hitPen > maxPushPen) {
-                  maxPushPen = res.hitPen; maxPushEnt = res.hitEnt; maxPushIsRobot = !!res.hitIsRobot; maxPushNorm.copy(res.hitNormal);
+                if ((res.blockedAtLimit || res.touching) && res.hitNormal && res.hitPen > maxPushPen) {
+                  maxPushPen = res.hitPen; maxPushEnt = res.hitEnt; maxPushNorm.copy(res.hitNormal);
                   if (res.hitPt) maxPushPt.copy(res.hitPt);
                 }
               }
@@ -2559,11 +2530,11 @@
         armState.fingerGuards[rig.side] = [];
         armState.guardTTL[rig.side] = 0;
       }
-      return { pen: maxPushPen, ent: maxPushEnt, isRobot: maxPushIsRobot, normal: maxPushNorm, pt: maxPushPt };
+      return { pen: maxPushPen, ent: maxPushEnt, normal: maxPushNorm, pt: maxPushPt };
     };
 
     const pushRes = solveAllFingersPass(!heldEnt && !drawingActive);
-    if (!drawingActive && nearbyEnts.length && pushRes.pen > 0.0006 && !heldEnt && !pushRes.isRobot) {
+    if (!drawingActive && nearbyEnts.length && pushRes.pen > 0.0006 && !heldEnt) {
       let backToWrist = pushRes.pen;
       const ent = pushRes.ent;
       const isMovable = ent && ent.grabbable !== false && !ent.meta?.isStatic && ent.category !== 'voronoi' && !ent.isHeld;
@@ -2905,3 +2876,4 @@
   return { ok: true, report };
 })();
 @end
+
