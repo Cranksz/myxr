@@ -1,5 +1,3 @@
-
-
 <!DOCTYPE html>
 <html lang="en">
 <head>
@@ -319,6 +317,27 @@
     floorBody.addShape(new CANNON.Plane());
     floorBody.quaternion.setFromEuler(-Math.PI / 2, 0, 0);
     physicsWorld.addBody(floorBody);
+
+    // Static ceiling so airborne bodies can't drift through the room top.
+    const PHYS_CEILING_Y = 2.6;
+    const ceilingBody = new CANNON.Body({ mass: 0, material: physFloorMat });
+    ceilingBody.addShape(new CANNON.Plane());
+    ceilingBody.quaternion.setFromEuler(Math.PI / 2, 0, 0); // normal points down
+    ceilingBody.position.set(0, PHYS_CEILING_Y, 0);
+    physicsWorld.addBody(ceilingBody);
+
+    // Gravity-off bodies get their counter-force before EVERY internal step,
+    // assigned (not added), so nothing can stack up.
+    physicsWorld.addEventListener('preStep', () => {
+      for (let i = 0; i < APP.entities.length; i++) {
+        const ent = APP.entities[i];
+        const b = ent.physics?.body;
+        if (!b || b.type !== CANNON.Body.DYNAMIC) continue;
+        if (!ent.physics.gravity && !ent.isHeld && !ent.heldByBot) {
+          b.force.set(0, b.mass * 9.81, 0);
+        }
+      }
+    });
 
     let tableBody = null;
     let tableSig = '';
@@ -701,8 +720,8 @@
         mass: massVal,
         type: isStatic ? CANNON.Body.STATIC : CANNON.Body.DYNAMIC,
         material: physDefaultMat,
-        linearDamping: ent.physics.gravity ? (isSmallObj ? 0.16 : 0.08) : 0.65,
-        angularDamping: ent.physics.gravity ? (isSmallObj ? 0.28 : 0.18) : 0.65,
+        linearDamping: ent.physics.gravity ? (isSmallObj ? 0.02 : 0.01) : 0.65,
+        angularDamping: ent.physics.gravity ? (isSmallObj ? 0.10 : 0.06) : 0.65,
         allowSleep: !isStatic,
         sleepSpeedLimit: isSmallObj ? 0.16 : 0.12,
         sleepTimeLimit: isSmallObj ? 0.35 : 0.45
@@ -968,6 +987,48 @@
       },
       bevelBox(w = 0.2, h = 0.2, d = 0.2, r = 0.02, segs = 3) { return new RoundedBoxGeometry(w, h, d, segs, r); }
     };
+
+    // Place a 3D UI object (toolbar, panel) in front of the eyes, slightly below eye level.
+    // Only use this on objects whose parent is the scene, not the camera.
+    APP.anchorUI = function anchorUI(obj, opts = {}) {
+      const dist = opts.distance ?? 0.7, drop = opts.drop ?? -0.24, side = opts.side ?? 0;
+      APP.updateHeadPose();
+      const flat = new THREE.Vector3(APP.headFwd.x, 0, APP.headFwd.z);
+      if (flat.lengthSq() < 1e-4) flat.set(0, 0, -1);
+      flat.normalize();
+      const right = new THREE.Vector3().crossVectors(flat, new THREE.Vector3(0, 1, 0)).normalize();
+      obj.position.copy(APP.headPos).addScaledVector(flat, dist).addScaledVector(right, side);
+      obj.position.y = APP.headPos.y + drop;
+      obj.lookAt(APP.headPos.x, obj.position.y, APP.headPos.z);
+      obj.userData._anchorYaw = Math.atan2(-flat.x, -flat.z);
+      return obj;
+    };
+
+    // Keep a 3D UI object anchored: re-place on every XR start/end, and re-place
+    // when the user turns more than maxYawDeg away from where it was put.
+    APP.followUI = function followUI(obj, opts = {}) {
+      const maxYaw = (opts.maxYawDeg ?? 40) * Math.PI / 180;
+      let pending = true;
+      const offStart = APP.on('xr:start', () => { pending = true; });
+      const offEnd = APP.on('xr:end', () => { pending = true; });
+      const offFrame = APP.onUpdate(() => {
+        if (!obj.parent || APP.xrMode === 'none') return;
+        if (pending) { APP.anchorUI(obj, opts); pending = false; return; }
+        APP.updateHeadPose();
+        const yawNow = Math.atan2(-APP.headFwd.x, -APP.headFwd.z);
+        let d = yawNow - (obj.userData._anchorYaw ?? yawNow);
+        d = Math.atan2(Math.sin(d), Math.cos(d));
+        if (Math.abs(d) > maxYaw) APP.anchorUI(obj, opts);
+      });
+      return () => { offStart(); offEnd(); offFrame(); };
+    };
+
+    // Console helper: APP.debugPhysics() lists every physics body and its state.
+    APP.debugPhysics = () => console.table(APP.entities.filter(e => e.physics?.body).map(e => ({
+      name: e.name, gravity: e.physics.gravity, held: !!e.isHeld,
+      y: +e.group.position.y.toFixed(2), vy: +(e.physics.body.velocity.y).toFixed(2),
+      sleeping: e.physics.body.sleepState === CANNON.Body.SLEEPING
+    })));
 
     APP.getSpawnPosition = function getSpawnPosition(dist = 1.15, groundY = true) {
       APP.updateHeadPose();
@@ -2244,12 +2305,12 @@
         }
 
         const isSmall = !!(ent.meta?.tubePointsLocal?.length || ent.meta?.halfHeight < 0.05);
+        // Gravity-off counter-force is handled in the physics 'preStep' listener (section 1).
         if (!ent.physics.gravity) {
           body.linearDamping = 0.65; body.angularDamping = 0.65;
-          if (body.sleepState !== CANNON.Body.SLEEPING) body.force.y += body.mass * 9.81;
         } else {
-          body.linearDamping = isSmall ? 0.16 : 0.06;
-          body.angularDamping = isSmall ? 0.28 : 0.16;
+          body.linearDamping = isSmall ? 0.02 : 0.01;
+          body.angularDamping = isSmall ? 0.10 : 0.06;
         }
       }
 
@@ -2263,6 +2324,12 @@
         if (!ent.physics.enabled || !ent.physics.body) continue;
 
         const b = ent.physics.body;
+        // Backstop: reset anything NaN, far above the ceiling, or fallen through the world.
+        if (!isFinite(b.position.x) || !isFinite(b.position.y) || !isFinite(b.position.z) ||
+            b.position.y > PHYS_CEILING_Y + 3 || b.position.y < -20) {
+          b.position.set(0, 1.0, -1.2);
+          b.velocity.set(0, 0, 0); b.angularVelocity.set(0, 0, 0); b.wakeUp();
+        }
         if (b.velocity.lengthSquared() > 144) b.velocity.scale(12 / b.velocity.length(), b.velocity);
         if (b.angularVelocity.lengthSquared() > 400) b.angularVelocity.scale(20 / b.angularVelocity.length(), b.angularVelocity);
 
@@ -2398,4 +2465,3 @@
   </script>
 </body>
 </html>
-
