@@ -1,3 +1,5 @@
+
+
 <!DOCTYPE html>
 <html lang="en">
 <head>
@@ -240,8 +242,6 @@
     scene.background = DEFAULT_STUDIO_BG;
 
     const camera = new THREE.PerspectiveCamera(65, window.innerWidth / window.innerHeight, 0.03, 120);
-    // Start farther back so the complete robot fits in the browser preview.
-    // This changes camera framing only; the robot's world scale is unchanged.
     camera.position.set(0, 1.55, 3.2);
     camera.rotation.order = 'YXZ';
     camera.rotation.x = -0.20;
@@ -318,23 +318,23 @@
     floorBody.quaternion.setFromEuler(-Math.PI / 2, 0, 0);
     physicsWorld.addBody(floorBody);
 
-    // Static ceiling so airborne bodies can't drift through the room top.
     const PHYS_CEILING_Y = 2.6;
     const ceilingBody = new CANNON.Body({ mass: 0, material: physFloorMat });
     ceilingBody.addShape(new CANNON.Plane());
-    ceilingBody.quaternion.setFromEuler(Math.PI / 2, 0, 0); // normal points down
+    ceilingBody.quaternion.setFromEuler(Math.PI / 2, 0, 0);
     ceilingBody.position.set(0, PHYS_CEILING_Y, 0);
     physicsWorld.addBody(ceilingBody);
 
-    // Gravity-off bodies get their counter-force before EVERY internal step,
-    // assigned (not added), so nothing can stack up.
+    // cannon-es adds world gravity (m * gravity.y) BEFORE dispatching 'preStep'
+    // and clears forces after integrate(). Subtracting (m * gravity.y) cancels gravity to 0.
     physicsWorld.addEventListener('preStep', () => {
+      const gy = physicsWorld.gravity.y;
       for (let i = 0; i < APP.entities.length; i++) {
         const ent = APP.entities[i];
         const b = ent.physics?.body;
         if (!b || b.type !== CANNON.Body.DYNAMIC) continue;
-        if (!ent.physics.gravity && !ent.isHeld && !ent.heldByBot) {
-          b.force.set(0, b.mass * 9.81, 0);
+        if (!ent.physics.gravity && !ent.isHeld && !ent.heldByBot && !ent._attachedToRobot) {
+          b.force.y -= b.mass * gy;
         }
       }
     });
@@ -343,7 +343,6 @@
     let tableSig = '';
     const xrPlaneBodies = [];
 
-    // Kinematic Robot Articulated Colliders in Cannon-es (Group 2 = body/arms/legs, Group 4 = hands)
     const robotColliderPool = new Map();
     const _rcYUp = new THREE.Vector3(0, 1, 0);
     const _rcMid = new THREE.Vector3();
@@ -720,8 +719,8 @@
         mass: massVal,
         type: isStatic ? CANNON.Body.STATIC : CANNON.Body.DYNAMIC,
         material: physDefaultMat,
-        linearDamping: ent.physics.gravity ? (isSmallObj ? 0.02 : 0.01) : 0.65,
-        angularDamping: ent.physics.gravity ? (isSmallObj ? 0.10 : 0.06) : 0.65,
+        linearDamping: ent.physics.gravity ? (isSmallObj ? 0.02 : 0.01) : 0.78,
+        angularDamping: ent.physics.gravity ? (isSmallObj ? 0.10 : 0.06) : 0.78,
         allowSleep: !isStatic,
         sleepSpeedLimit: isSmallObj ? 0.16 : 0.12,
         sleepTimeLimit: isSmallObj ? 0.35 : 0.45
@@ -818,6 +817,7 @@
       ent.physics._lastSyncedPos = ent.group.position.clone();
       ent.physics._lastSyncedQuat = ent.group.quaternion.clone();
       ent.physics._lastSyncedVel = ent.physics.vel ? ent.physics.vel.clone() : new THREE.Vector3();
+      ent.physics._lastGravity = !!ent.physics.gravity;
       ent.physics._wasHeld = false;
       ent.physics.body = body;
 
@@ -988,8 +988,6 @@
       bevelBox(w = 0.2, h = 0.2, d = 0.2, r = 0.02, segs = 3) { return new RoundedBoxGeometry(w, h, d, segs, r); }
     };
 
-    // Place a 3D UI object (toolbar, panel) in front of the eyes, slightly below eye level.
-    // Only use this on objects whose parent is the scene, not the camera.
     APP.anchorUI = function anchorUI(obj, opts = {}) {
       const dist = opts.distance ?? 0.7, drop = opts.drop ?? -0.24, side = opts.side ?? 0;
       APP.updateHeadPose();
@@ -1004,8 +1002,6 @@
       return obj;
     };
 
-    // Keep a 3D UI object anchored: re-place on every XR start/end, and re-place
-    // when the user turns more than maxYawDeg away from where it was put.
     APP.followUI = function followUI(obj, opts = {}) {
       const maxYaw = (opts.maxYawDeg ?? 40) * Math.PI / 180;
       let pending = true;
@@ -1023,7 +1019,6 @@
       return () => { offStart(); offEnd(); offFrame(); };
     };
 
-    // Console helper: APP.debugPhysics() lists every physics body and its state.
     APP.debugPhysics = () => console.table(APP.entities.filter(e => e.physics?.body).map(e => ({
       name: e.name, gravity: e.physics.gravity, held: !!e.isHeld,
       y: +e.group.position.y.toFixed(2), vy: +(e.physics.body.velocity.y).toFixed(2),
@@ -2208,7 +2203,6 @@
     }
 
     function stepPhysics(dt) {
-      // 1. Update user-hand held transforms
       for (const key of ['left', 'right', 'dhand']) {
         const slot = APP.hands[key];
         if (slot.active && slot.heldEntity) {
@@ -2228,7 +2222,6 @@
 
       syncStaticEnvColliders();
 
-      // 2. Run entity custom hooks & sync Three.js -> Cannon before step
       for (let i = 0; i < APP.entities.length; i++) {
         const ent = APP.entities[i];
         if (typeof ent.onUpdate === 'function') { try { ent.onUpdate(dt, ent); } catch (err) { console.error('[Entity onUpdate Error]', ent.name, err); } }
@@ -2239,15 +2232,13 @@
         const body = ent.physics.body;
         if (!body) continue;
 
-        const isHeldNow = !!(ent.isHeld || ent.heldByBot);
+        const isHeldNow = !!(ent.isHeld || ent.heldByBot || ent._attachedToRobot || APP.ik?.isAttachedToRobot?.(ent));
         if (isHeldNow) {
           if (body.type !== CANNON.Body.KINEMATIC) {
             body.type = CANNON.Body.KINEMATIC;
             body.mass = 0;
             body.updateMassProperties();
           }
-          // The grab controller owns this transform; Cannon must not solve
-          // contacts or accumulate impulses against it while it is held.
           body.collisionResponse = false;
           body.velocity.set(0, 0, 0);
           body.angularVelocity.set(0, 0, 0);
@@ -2272,6 +2263,7 @@
             syncGroupToCannonBody(ent, true);
             body.aabbNeedsUpdate = true;
             ent.physics._lastSyncedVel.copy(ent.physics.vel);
+            ent.physics._lastGravity = !!ent.physics.gravity;
             continue;
           } else {
             body.type = CANNON.Body.STATIC;
@@ -2286,14 +2278,17 @@
           }
         }
 
-        // Detect editor/AI/toolbar nudges for every entity, including static GLBs.
         const posMoved = !ent.physics._lastSyncedPos || ent.group.position.distanceToSquared(ent.physics._lastSyncedPos) > 1e-6;
         const quatDot = ent.physics._lastSyncedQuat ? Math.abs(ent.group.quaternion.dot(ent.physics._lastSyncedQuat)) : 0;
         if (posMoved || quatDot < 0.99995) syncGroupToCannonBody(ent, true);
 
         if (ent.meta?.isStatic) continue;
 
-        // While robot hand is actively wrapping onto this specific target, ignore only robot hands (group 4) while keeping body/legs (group 2) 100% solid!
+        if (ent.physics._lastGravity !== !!ent.physics.gravity) {
+          ent.physics._lastGravity = !!ent.physics.gravity;
+          if (ent.physics.gravity) body.wakeUp();
+        }
+
         const skipHandContact = !!(APP.ik?.isHandGraspingEntity?.(ent));
         const wantMask = skipHandContact ? ~4 : -1;
         if (body.collisionFilterMask !== wantMask) body.collisionFilterMask = wantMask;
@@ -2305,26 +2300,23 @@
         }
 
         const isSmall = !!(ent.meta?.tubePointsLocal?.length || ent.meta?.halfHeight < 0.05);
-        // Gravity-off counter-force is handled in the physics 'preStep' listener (section 1).
         if (!ent.physics.gravity) {
-          body.linearDamping = 0.65; body.angularDamping = 0.65;
+          body.linearDamping = 0.78;
+          body.angularDamping = 0.78;
         } else {
           body.linearDamping = isSmall ? 0.02 : 0.01;
           body.angularDamping = isSmall ? 0.10 : 0.06;
         }
       }
 
-      // 3. Step real physics world (robot's 15 kinematic colliders collide natively inside Cannon-es!)
       physicsWorld.step(1 / 60, Math.min(dt, 0.05), 5);
 
-      // 4. Sync Cannon -> Three.js cleanly (ZERO teleport-fighting!)
       for (let i = 0; i < APP.entities.length; i++) {
         const ent = APP.entities[i];
-        if (ent.isHeld || ent.heldByBot || ent._drawingInProgress || ent._drawingLocked || ent.meta?.verletRope || ent.meta?.isStatic) continue;
+        if (ent.isHeld || ent.heldByBot || ent._attachedToRobot || APP.ik?.isAttachedToRobot?.(ent) || ent._drawingInProgress || ent._drawingLocked || ent.meta?.verletRope || ent.meta?.isStatic) continue;
         if (!ent.physics.enabled || !ent.physics.body) continue;
 
         const b = ent.physics.body;
-        // Backstop: reset anything NaN, far above the ceiling, or fallen through the world.
         if (!isFinite(b.position.x) || !isFinite(b.position.y) || !isFinite(b.position.z) ||
             b.position.y > PHYS_CEILING_Y + 3 || b.position.y < -20) {
           b.position.set(0, 1.0, -1.2);
