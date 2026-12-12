@@ -652,6 +652,7 @@
     scenes.forEach((x) => addUniqueItem(catalog.splatScenes, { ...x, type: 'splat_scene' }));
     models.forEach((x) => addUniqueItem(catalog.splatModels, { ...x, type: 'splat_model' }));
     clips.forEach((x) => addUniqueItem(catalog.clips, { ...x, type: 'clip' }));
+    if (S.selectedClipIdx >= catalog.clips.length) S.selectedClipIdx = 0;
 
     if (APP.importedImages) {
       for (const rec of APP.importedImages.values()) {
@@ -697,6 +698,7 @@
     selectedPortalIdx: 0,
     selectedModelIdx: 0,
     selectedSceneIdx: 0,
+    selectedClipIdx: 0,
     portals: [],
     worldSplat: null,
     spawnedModels: [],
@@ -1496,24 +1498,21 @@
       // Prevent index.html registerEntity from turning shadow casting on for splat/hit meshes
       grp.traverse((c) => { if (c.isMesh) { c.castShadow = false; c.receiveShadow = false; } });
 
+      S.spawnedModels.push({ entity: ent, group: grp, obj: loaded.obj, name: item.name, isCharacter: loaded.isCharacter });
+      let animationError = '';
       if (loaded.isCharacter && catalog.clips.length && typeof loaded.obj.play === 'function') {
         try {
-          const lib = await getViggleSplatLib();
-          const clipItem = catalog.clips[0];
-          let clip = S.clipsCache.get(clipItem.url);
-          if (!clip && lib.SplatClipLoader) {
-            clip = await new lib.SplatClipLoader().loadAsync(clipItem.url);
-            S.clipsCache.set(clipItem.url, clip);
-          }
-          if (clip) loaded.obj.play(clip, { loop: true });
-        } catch (_) {}
+          const animation = await playVsplatAnimation(null, item.cleanName);
+          if (!animation.ok) animationError = animation.error;
+        } catch (error) {
+          animationError = error?.message || String(error);
+        }
+        if (animationError) console.warn('[inst1] Vsplat animation unavailable:', animationError);
       }
-
-      S.spawnedModels.push({ entity: ent, group: grp, obj: loaded.obj, name: item.name, isCharacter: loaded.isCharacter });
       APP.emit?.('entity:created', ent);
       setStatus(`Spawned: ${item.name}`);
-      toast(`🧍 Spawned ${item.name}`, 2200);
-      return { ok: true, entity: ent, name: item.name };
+      toast(animationError ? `Spawned ${item.name}; animation unavailable.` : `🧍 Spawned ${item.name}`, 2200);
+      return { ok: true, entity: ent, name: item.name, ...(animationError ? { animationError } : {}) };
     } catch (e) {
       console.error('[inst1] Spawn vsplat model error:', e);
       toast('Vsplat load error: ' + (e?.message || e), 3200);
@@ -1522,6 +1521,30 @@
     } finally {
       S.busy = false;
     }
+  }
+
+  async function playVsplatAnimation(animationQuery = null, modelQuery = null) {
+    const model = [...S.spawnedModels].reverse().find((entry) =>
+      (!modelQuery || String(entry.name || '').toLowerCase().includes(String(modelQuery).toLowerCase())) &&
+      entry.isCharacter && typeof entry.obj?.play === 'function'
+    );
+    if (!model) return { ok: false, error: 'No spawned Viggle character supports animation playback.' };
+
+    const clip = animationQuery
+      ? pickMatchingItem(catalog.clips, animationQuery)
+      : catalog.clips[S.selectedClipIdx % Math.max(1, catalog.clips.length)];
+    if (!clip) return { ok: false, error: `Animation "${animationQuery}" was not found in assets/splat/motions/.` };
+
+    const lib = await getViggleSplatLib();
+    if (!lib.SplatClipLoader) return { ok: false, error: 'Viggle SplatClipLoader is unavailable.' };
+    let loadedClip = S.clipsCache.get(clip.url);
+    if (!loadedClip) {
+      loadedClip = await new lib.SplatClipLoader().loadAsync(clip.url);
+      S.clipsCache.set(clip.url, loadedClip);
+    }
+    model.obj.play(loadedClip, { loop: true });
+    model.animation = clip.name;
+    return { ok: true, model: model.name, animation: clip.name };
   }
 
   function clearSpawnedModels() {
@@ -1701,6 +1724,9 @@
     '    <select id="i1-model-sel" style="flex:1;font-size:11px;padding:4px 6px;border-radius:8px;background:#09131d;color:#e0f2fe;border:1px solid #26465c;"></select>',
     '    <button id="i1-model-btn" style="padding:5px 9px;border-radius:8px;border:1px solid #00f0b4;background:rgba(0,240,180,0.18);color:#a7f3d0;cursor:pointer;font-weight:700;font-size:11px;">Spawn</button>',
     '  </div>',
+    '  <div style="font-size:10.5px;color:#94a3b8;margin:8px 0 3px;">Viggle Animation Clip (for supported characters)</div>',
+    '  <select id="i1-clip-sel" style="width:100%;font-size:11px;padding:4px 6px;border-radius:8px;background:#09131d;color:#e0f2fe;border:1px solid #26465c;"></select>',
+    '  <button id="i1-clip-btn" style="margin-top:5px;width:100%;padding:5px 9px;border-radius:8px;border:1px solid #38bdf8;background:rgba(56,189,248,0.16);color:#bae6fd;cursor:pointer;font-weight:700;font-size:11px;">Play on latest character</button>',
     '  <button id="i1-import-btn" style="margin-top:7px;width:100%;padding:6px;border-radius:9px;border:1px dashed #38bdf8;background:rgba(56,189,248,0.10);color:#bae6fd;cursor:pointer;font-weight:700;font-size:11px;">📂 Import .vsplat from device</button>',
     '  <input id="i1-import-file" type="file" multiple accept=".vsplat,.spz,.ply,.splat,.ksplat,.sog" style="display:none">',
     '  <div id="i1-status" style="margin-top:6px;font-size:10.5px;color:#7dd3fc;">Ready</div>',
@@ -1714,6 +1740,7 @@
   const elTrigBtn = hud.querySelector('#i1-trig-btn');
   const elSceneSel = hud.querySelector('#i1-scene-sel');
   const elModelSel = hud.querySelector('#i1-model-sel');
+  const elClipSel = hud.querySelector('#i1-clip-sel');
   const elStatus = hud.querySelector('#i1-status');
 
   elCol.onclick = () => {
@@ -1725,6 +1752,7 @@
   elPortalSel.onchange = (e) => { S.selectedPortalIdx = Math.max(0, e.target.selectedIndex); };
   elSceneSel.onchange = (e) => { S.selectedSceneIdx = Math.max(0, e.target.selectedIndex); };
   elModelSel.onchange = (e) => { S.selectedModelIdx = Math.max(0, e.target.selectedIndex); };
+  elClipSel.onchange = (e) => { S.selectedClipIdx = Math.max(0, e.target.selectedIndex); };
   elTrigBtn.onclick = () => togglePortalTriggerMode();
   hud.querySelector('#i1-open-btn').onclick = () => {
     const pos = headPos().addScaledVector(headFwdFlat(), 1.75);
@@ -1758,6 +1786,12 @@
     const item = catalog.splatModels[S.selectedModelIdx];
     spawnVsplatModel(item ? item.cleanName : null);
   };
+  hud.querySelector('#i1-clip-btn').onclick = async () => {
+    const clip = catalog.clips[S.selectedClipIdx];
+    const result = await playVsplatAnimation(clip?.cleanName || null);
+    if (!result.ok) toast(result.error, 2800);
+    else toast(`Playing ${result.animation} on ${result.model}`, 2200);
+  };
 
   function refreshHUD() {
     if (!hud) return;
@@ -1775,6 +1809,9 @@
     elModelSel.innerHTML = catalog.splatModels.length
       ? catalog.splatModels.map((o, i) => `<option value="${i}" ${i === S.selectedModelIdx ? 'selected' : ''}>${o.name}</option>`).join('')
       : '<option>(Empty: assets/splat/models)</option>';
+    elClipSel.innerHTML = catalog.clips.length
+      ? catalog.clips.map((o, i) => `<option value="${i}" ${i === S.selectedClipIdx ? 'selected' : ''}>${o.name}</option>`).join('')
+      : '<option>(Empty: assets/splat/motions)</option>';
 
     elTrigBtn.textContent = S.portalTriggerMode ? '🎯 Click Trigger: ON' : '🎯 Click Trigger: OFF';
     elTrigBtn.style.background = S.portalTriggerMode ? '#0f766e' : '#122434';
@@ -1844,12 +1881,13 @@
     APP.bot.registerTool(
       {
         name: 'vsplat_spawn',
-        description: 'Spawn a Viggle .vsplat character/model from assets/splat/models or load a world splat scene from assets/splat/scenes.',
+        description: 'Spawn a Viggle .vsplat character/model, load a splat world scene, or play a named motion clip on a spawned character.',
         parameters: {
           type: 'object',
           properties: {
-            kind: { type: 'string', description: 'model | scene | clear_scene' },
-            name: { type: 'string', description: 'Optional asset filename or keyword' }
+            kind: { type: 'string', description: 'model | scene | animation | clear_scene' },
+            name: { type: 'string', description: 'Optional asset filename, animation clip, or keyword' },
+            animation: { type: 'string', description: 'Optional Viggle animation clip to play on the spawned character' }
           },
           required: ['kind']
         }
@@ -1858,6 +1896,13 @@
         const k = String(args?.kind || 'model').toLowerCase();
         if (k === 'clear_scene') { clearSplatWorld(); return { ok: true }; }
         if (k === 'scene') return await loadSplatWorldScene(args?.name || null);
+        if (k === 'animation' || k === 'play_animation') return await playVsplatAnimation(args?.name || args?.animation || null);
+        if (k === 'model' && args?.animation) {
+          const spawned = await spawnVsplatModel(args?.name || null);
+          if (!spawned.ok) return spawned;
+          const animation = await playVsplatAnimation(args.animation, spawned.name);
+          return animation.ok ? { ...spawned, animation: animation.animation } : animation;
+        }
         return await spawnVsplatModel(args?.name || null);
       }
     );
@@ -1872,6 +1917,7 @@
     loadSplatWorldScene,
     clearSplatWorld,
     spawnVsplatModel,
+    playVsplatAnimation,
     clearSpawnedModels,
     scanAllAssets,
     catalog,
