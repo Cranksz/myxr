@@ -325,19 +325,8 @@
     ceilingBody.position.set(0, PHYS_CEILING_Y, 0);
     physicsWorld.addBody(ceilingBody);
 
-    // cannon-es adds world gravity (m * gravity.y) BEFORE dispatching 'preStep'
-    // and clears forces after integrate(). Subtracting (m * gravity.y) cancels gravity to 0.
-    physicsWorld.addEventListener('preStep', () => {
-      const gy = physicsWorld.gravity.y;
-      for (let i = 0; i < APP.entities.length; i++) {
-        const ent = APP.entities[i];
-        const b = ent.physics?.body;
-        if (!b || b.type !== CANNON.Body.DYNAMIC) continue;
-        if (!ent.physics.gravity && !ent.isHeld && !ent.heldByBot && !ent._attachedToRobot) {
-          b.force.y -= b.mass * gy;
-        }
-      }
-    });
+    // Per-body gravityScale is used instead of cancelling gravity with forces.
+    // This keeps floating/non-dynamic entities stationary without creating drift.
 
     let tableBody = null;
     let tableSig = '';
@@ -725,6 +714,7 @@
         sleepSpeedLimit: isSmallObj ? 0.16 : 0.12,
         sleepTimeLimit: isSmallObj ? 0.35 : 0.45
       });
+      body.gravityScale = ent.physics.gravity ? 1 : 0;
 
       if (isTubeCompound) {
         const tubeRad = Math.max(0.008, Number(ent.meta?.brushRadius) || 0.012);
@@ -1063,7 +1053,11 @@
         if (!box.isEmpty()) {
           const size = new THREE.Vector3(); box.getSize(size);
           const maxDim = Math.max(size.x, size.y, size.z);
-          if (!preserveScale && maxDim > 2.8) group.scale.multiplyScalar(1.1 / maxDim);
+          const semanticHeight = Number.isFinite(opts.targetHeight) && opts.targetHeight > 0
+            ? opts.targetHeight
+            : inferRealWorldModelHeight(opts.name || group.userData.name || group.userData.category);
+          if (!preserveScale && semanticHeight && size.y > 1e-5) group.scale.multiplyScalar(semanticHeight / size.y);
+          else if (!preserveScale && maxDim > 2.8) group.scale.multiplyScalar(1.1 / maxDim);
           else if (!preserveScale && maxDim < 0.02 && maxDim > 0) group.scale.multiplyScalar(0.25 / maxDim);
 
           group.updateMatrixWorld(true);
@@ -1829,7 +1823,7 @@
       APP.autorunHandles.forEach(fn => { try { fn(); } catch (_) {} }); APP.autorunHandles = [];
       APP.abilities.clear(); APP.abilityHandlers.clear(); APP.modules = {};
 
-      const coreOrder = ['ai_models.txt', 'visual.txt', 'toolbar.txt', 'bot.txt', 'ik.txt', 'motion.txt', 'brain.txt', 'hands.txt'];
+      const coreOrder = ['modeling.txt', 'ai_models.txt', 'visual.txt', 'toolbar.txt', 'bot.txt', 'ik.txt', 'motion.txt', 'brain.txt', 'hands.txt'];
       const instrFilesPromise = discoverInstructionFiles();
       const [persRaw, , coreTexts] = await Promise.all([fetchTextWithCache('personality.txt'), APP.trainingMemory.reload(), Promise.all(coreOrder.map(f => fetchTextWithCache(f)))]);
       if (persRaw) APP.modules['personality.txt'] = persRaw;
@@ -1858,6 +1852,22 @@
     // 11. REPO & LOCAL ASSET LOADER
     // =========================================================================
     const ASSET_EXT_GLB = /\.(glb|gltf)$/i, ASSET_EXT_IMG = /\.(png|jpe?g|webp)$/i, ASSET_EXT_VID = /\.(mp4|webm)$/i, ASSET_EXT_SPLAT = /\.(vsplat|ply|spz|sog|splat|ksplat)$/i;
+    function inferRealWorldModelHeight(name) {
+      const low = String(name || '').toLowerCase().replace(/[_-]+/g, ' ');
+      const sizes = [
+        [/\bgiraffe\b/, 4.5], [/\belephant\b/, 3.0], [/\btruck\b/, 2.8], [/\bplane\b/, 2.5],
+        [/\btractor\b/, 2.4], [/\bdoor\b/, 2.0], [/\bcamel\b/, 1.85], [/\bhorse\b/, 1.65],
+        [/\bcar\b/, 1.5], [/\b(cow|deer|lion)\b/, 1.2], [/\bbike\b/, 1.1],
+        [/\b(chair|sofa)\b/, 0.9], [/\btable\b/, 0.75], [/\bdog\b/, 0.5],
+        [/\b(tv|television)\b/, 0.55], [/\b(shark)\b/, 0.6], [/\b(cat)\b/, 0.28],
+        [/\b(bottle)\b/, 0.24], [/\b(clock|crown|chess king)\b/, 0.2],
+        [/\b(ball)\b/, 0.22], [/\b(axe)\b/, 0.7], [/\b(big gun)\b/, 0.9],
+        [/\b(gun|knife|shoe|spoon)\b/, 0.18], [/\b(cup|teapot)\b/, 0.12],
+        [/\b(light bulb)\b/, 0.1], [/\b(glasses)\b/, 0.045],
+        [/\b(bird|butterfly)\b/, 0.18], [/\b(snake)\b/, 0.12]
+      ];
+      return sizes.find(([pattern]) => pattern.test(low))?.[1] ?? null;
+    }
     function registerAssetRecord(name, url, ext, relPath = '') {
       const cleanName = name.replace(/\.[^.]+$/, '').toLowerCase().trim(), mapKey = relPath ? relPath.toLowerCase() : cleanName;
       const rec = { name, cleanName, relPath: relPath || name, url, ext: ext.toLowerCase() };
@@ -1951,8 +1961,12 @@
               group.add(model); group.updateMatrixWorld(true);
               const box = new THREE.Box3().setFromObject(model);
               if (!box.isEmpty() && isFinite(box.min.y)) {
-                const size = new THREE.Vector3(); box.getSize(size); const maxDim = Math.max(size.x, size.y, size.z) || 1;
-                model.scale.multiplyScalar((opts.targetSize || 0.52) / maxDim); group.updateMatrixWorld(true);
+                const size = new THREE.Vector3(); box.getSize(size);
+                const targetHeight = Number.isFinite(opts.targetHeight) && opts.targetHeight > 0
+                  ? opts.targetHeight
+                  : (inferRealWorldModelHeight(glbRec.cleanName) || opts.targetSize || 0.52);
+                const sourceHeight = size.y > 1e-5 ? size.y : Math.max(size.x, size.z);
+                model.scale.multiplyScalar(targetHeight / (sourceHeight || 1)); group.updateMatrixWorld(true);
                 const box2 = new THREE.Box3().setFromObject(model);
                 if (!box2.isEmpty() && isFinite(box2.min.y)) { model.position.y -= box2.min.y; const center = new THREE.Vector3(); box2.getCenter(center); model.position.x -= center.x; model.position.z -= center.z; }
               }
@@ -2244,6 +2258,7 @@
           body.angularVelocity.set(0, 0, 0);
           body.force.set(0, 0, 0);
           body.torque.set(0, 0, 0);
+          body.gravityScale = 0;
           syncGroupToCannonBody(ent, false);
           body.aabbNeedsUpdate = true;
           ent.physics._wasHeld = true;
@@ -2258,6 +2273,7 @@
             body.updateMassProperties();
             body.collisionResponse = true;
             body.wakeUp();
+            body.gravityScale = ent.physics.gravity ? 1 : 0;
             if (ent.physics.vel) body.velocity.set(ent.physics.vel.x, ent.physics.vel.y, ent.physics.vel.z);
             if (ent.physics.angVel) body.angularVelocity.set(ent.physics.angVel.x, ent.physics.angVel.y, ent.physics.angVel.z);
             syncGroupToCannonBody(ent, true);
@@ -2270,6 +2286,7 @@
             body.mass = 0;
             body.updateMassProperties();
             body.collisionResponse = true;
+            body.gravityScale = 0;
             body.velocity.set(0, 0, 0);
             body.angularVelocity.set(0, 0, 0);
             syncGroupToCannonBody(ent, false);
@@ -2286,6 +2303,7 @@
 
         if (ent.physics._lastGravity !== !!ent.physics.gravity) {
           ent.physics._lastGravity = !!ent.physics.gravity;
+          body.gravityScale = ent.physics.gravity ? 1 : 0;
           if (ent.physics.gravity) body.wakeUp();
         }
 
