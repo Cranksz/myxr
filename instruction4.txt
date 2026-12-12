@@ -56,6 +56,8 @@
     sceneScale: 1.0, scalingActive: false, scalePrevDist: 0, scalePrevVec: null,
     scalePrevMid: null, scalePrevQuatL: null, scalePrevQuatR: null, scaleTarget: null,
     scaleWaitRelease: false,
+    // First pinch decides the gesture: left = sculpt, right = two-hand resize.
+    pinchOrder: null, prevPinch: { L: false, R: false },
     state: 0, strokes: [], erasePts: [], cur: new Map(), rawGroup: null,
     undo: [], active: null, busy: false, jobId: 0,
     keyG: false, mouse: { down: false, x: 0, y: 0, depth: 0.7 },
@@ -1656,6 +1658,21 @@
     if (!S.rawGroup || !S.rawGroup.parent) newRawGroup();
     if (!S.rawGroup.visible && !S.busy) S.rawGroup.visible = true;
     const lh = readHand(APP.hands?.left, 'L'), rh = readHand(APP.hands?.right, 'R'), ins = [lh, rh].filter(Boolean);
+    // Hand tracking maps left pinch to grip and right pinch to trigger; controllers
+    // expose trigger on both sides. Record the first edge once per two-hand gesture.
+    const leftPinch = !!(lh && (lh.isHand ? lh.grip : lh.rawTrig));
+    const rightPinch = !!(rh && (rh.isHand ? rh.trig : rh.rawTrig));
+    if (S.sculptOn && !S.pinchOrder) {
+      if (leftPinch && !S.prevPinch.L) S.pinchOrder = 'L';
+      else if (rightPinch && !S.prevPinch.R) S.pinchOrder = 'R';
+    }
+    if (!leftPinch && !rightPinch && !S.scalingActive) S.pinchOrder = null;
+    S.prevPinch.L = leftPinch; S.prevPinch.R = rightPinch;
+    // Only the left pinch owns sculpt input. Suppress its hand collisions/grabs
+    // while the sculpt gesture is active; the right hand remains available.
+    if (!APP._drawingHands) APP._drawingHands = new Set();
+    if (S.sculptOn && leftPinch && S.pinchOrder === 'L') APP._drawingHands.add('left');
+    else APP._drawingHands.delete('left');
     unlockSculptedEntitiesAfterRelease(ins);
 
     if (S.busy) {
@@ -1663,11 +1680,16 @@
       endAllStrokes(); S.cursors.forEach((c) => (c.visible = false)); return;
     }
 
-    // Scale/rotate is available only outside Sculpt Mode, with two tracked controllers,
-    // and only when neither hand is simultaneously holding an object.
-    const bothControllersTracked = !!(lh && rh && lh.h?.active && rh.h?.active && !lh.isHand && !rh.isHand && lh.tip && rh.tip);
-    const sculptBlocksTransform = S.sculptOn || S.mode === 'COLOR' || S.state === 1 || S.busy;
-    const bothTriggersOn = !!(APP.xrMode !== 'none' && bothControllersTracked && !sculptBlocksTransform && !areBothHandsGrabbing() && lh.rawTrig && rh.rawTrig && !uiHoveredSides.has('L') && !uiHoveredSides.has('R'));
+    // Right-first pinch reserves the two-hand gesture for resize, even while
+    // Sculpt is ON. Left-first is always sculpt and can never become resize.
+    const bothHandsTracked = !!(lh && rh && lh.h?.active && rh.h?.active && lh.tip && rh.tip);
+    const handTrackingPair = !!(lh?.isHand && rh?.isHand && leftPinch && rightPinch);
+    const controllerPair = !!(!lh?.isHand && !rh?.isHand && lh?.rawTrig && rh?.rawTrig);
+    const rightFirstResize = S.pinchOrder === 'R' && (handTrackingPair || controllerPair);
+    const normalControllerResize = !S.sculptOn && !S.busy && !lh?.isHand && !rh?.isHand && controllerPair;
+    const bothTriggersOn = !!(APP.xrMode !== 'none' && bothHandsTracked && !S.busy &&
+      !areBothHandsGrabbing() && (rightFirstResize || normalControllerResize) &&
+      !uiHoveredSides.has('L') && !uiHoveredSides.has('R'));
     if (bothTriggersOn) {
       for (const [id, st] of Array.from(S.cur.entries())) {
         if (st.pts.length <= 4) {
@@ -1766,10 +1788,10 @@
     const usingHandTracking = ins.some((i) => i.isHand);
     const eraseQuickStart = (S.mode === 'ERASE') && ins.some((i) => i.trig && !uiHoveredSides.has(i.side));
     const startGrip = usingHandTracking
-      ? !!(lh && lh.grip && !uiHoveredSides.has('L') && !S.uiPressGrip.L)
+      ? !!(lh && lh.grip && S.pinchOrder === 'L' && !uiHoveredSides.has('L') && !S.uiPressGrip.L)
       : (ins.some((i) => i.grip && !uiHoveredSides.has(i.side) && !S.uiPressGrip[i.side]) || eraseQuickStart || S.keyG);
     const keepGrip = usingHandTracking
-      ? !!(lh && lh.grip && !S.uiPressGrip.L)
+      ? !!(lh && lh.grip && S.pinchOrder === 'L' && !S.uiPressGrip.L)
       : (ins.some((i) => i.grip && !S.uiPressGrip[i.side]) || (S.mode === 'ERASE' && ins.some((i) => i.trig)) || S.keyG);
 
     if (S.state === 0 && startGrip) {
@@ -1823,15 +1845,16 @@
       if (keepGrip) {
         ins.forEach((i) => { if (i.h.heldEntity && (i.grip || i.isHand)) { try { APP.releaseEntity?.(i.h); } catch (_) {} } });
         if (usingHandTracking) {
-          if (rh && rh.tip && !uiHoveredSides.has('R')) {
-            let dispPos = rh.tip;
-            if (rh.trig) {
-              if (S.mode === 'ERASE') { const hp = eraseStep(rh.tip, null, null); if (hp) dispPos = hp; }
-              else if (S.mode === 'COLOR') { colorTraceStep('R_HAND', rh.tip, 1); const hp = paintStep('R_HAND', rh.tip, null, null); if (hp) dispPos = hp; }
-              else { const s = S.cur.get('R_HAND'); s ? addPoint(s, rh.tip, 1) : startStroke('R_HAND', rh.tip, 1); }
-            } else if (S.cur.has('R_HAND')) endStroke('R_HAND');
-            cursorAt('R_HAND', dispPos, true, cursorR);
-          } else { cursorAt('R_HAND', null, false); if (S.cur.has('R_HAND')) endStroke('R_HAND'); }
+          if (lh && lh.tip && !uiHoveredSides.has('L')) {
+            let dispPos = lh.tip;
+            if (lh.grip && S.pinchOrder === 'L') {
+              if (S.mode === 'ERASE') { const hp = eraseStep(lh.tip, null, null); if (hp) dispPos = hp; }
+              else if (S.mode === 'COLOR') { colorTraceStep('L_HAND', lh.tip, 1); const hp = paintStep('L_HAND', lh.tip, null, null); if (hp) dispPos = hp; }
+              else { const st = S.cur.get('L_HAND'); st ? addPoint(st, lh.tip, 1) : startStroke('L_HAND', lh.tip, 1); }
+            } else if (S.cur.has('L_HAND')) endStroke('L_HAND');
+            cursorAt('L_HAND', dispPos, true, cursorR);
+          } else { cursorAt('L_HAND', null, false); if (S.cur.has('L_HAND')) endStroke('L_HAND'); }
+          // Right hand is reserved for the second pinch in a right-first resize gesture.
         } else {
           ins.forEach((i) => {
             if (uiHoveredSides.has(i.side)) { cursorAt(i.side, null, false); if (S.cur.has(i.side)) endStroke(i.side); return; }
@@ -1866,7 +1889,7 @@
   function faceHead() { const h = headPos(); P.root.rotation.set(0, Math.atan2(h.x - P.root.position.x, h.z - P.root.position.z), 0); }
   function toggleSculpt(force) {
     S.sculptOn = typeof force === 'boolean' ? force : !S.sculptOn; S.dirty = true;
-    if (!S.sculptOn) { endAllStrokes(); S.state = 0; }
+    if (!S.sculptOn) { endAllStrokes(); S.state = 0; S.pinchOrder = null; APP._drawingHands?.delete?.('left'); }
     if (S.sculptOn && APP.xrMode !== 'none' && !S.panelMoved) placePanel();
     setStatus(S.sculptOn ? `Sculpt ON (${MODES.find((m) => m.id === S.mode)?.name})` : 'Sculpt OFF', 'ok');
     toast(S.sculptOn ? 'Sculpt ON: Select Brush & draw!' : 'Sculpt OFF');
