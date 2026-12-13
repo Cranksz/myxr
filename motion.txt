@@ -763,6 +763,15 @@
       const side = (mask.freeR && mask.freeL) ? (Math.random() > 0.45 ? 'right' : 'left') : (mask.freeR ? 'right' : (mask.freeL ? 'left' : null));
       const armK = side === 'left' ? 'left_arm' : 'right_arm', otherK = side === 'left' ? 'right_arm' : 'left_arm';
 
+      if (/wave|greet/.test(k)) {
+        return activateProceduralKeyframesLayer(k, [
+          { duration: 0.28, lean_side: side === 'left' ? -0.035 : 0.035, head: { roll: side === 'left' ? -0.06 : 0.06 }, [armK]: armK ? { forward: 0.25, side: 0.30, up: 1.48, palm: 'forward', fingers: 'open' } : undefined },
+          { duration: 0.24, [armK]: armK ? { forward: 0.27, side: 0.36, up: 1.52, palm: 'forward', fingers: 'open' } : undefined },
+          { duration: 0.24, [armK]: armK ? { forward: 0.23, side: 0.24, up: 1.46, palm: 'forward', fingers: 'open' } : undefined },
+          { duration: 0.30, lean_side: 0, head: { roll: 0 } }
+        ], opts, mask);
+      }
+
       if (/annoy|irritat|frustrat|grump/.test(k)) {
         return activateProceduralKeyframesLayer(k, [
           { duration: 0.24, lean_forward: -0.05, twist: side === 'left' ? -0.14 : 0.14, head: { yaw: side === 'left' ? 0.24 : -0.24, roll: 0.12, pitch: -0.04 }, [armK]: armK ? { forward: 0.26, side: 0.34, up: 1.32, palm: 'forward', fingers: 'open' } : undefined },
@@ -908,12 +917,13 @@
     }
 
     const _aiImprovPending = new Set();
-    function improviseGestureWithAI(concept, mask) {
+    function improviseGestureWithAI(concept, mask, context = '') {
       const clean = String(concept || '').toLowerCase().replace(/[^a-z0-9_ ]+/g, '').trim();
       if (!clean || clean.length < 3 || _aiImprovPending.has(clean) || robot.aiImprovCache.has(clean)) return;
       if (!APP.ai?.chat || (APP.ai?.getSelectedModel?.()?.supportsLiveWS && !APP.ai?.getSelectedModel?.()?.supportsRest)) return;
       _aiImprovPending.add(clean);
-      const prompt = `Design a short expressive 2-3 keyframe robot gesture JSON array for "${clean}". Return ONLY valid JSON array: [{"duration":0.3,"lean_forward":0.05,"twist":0.1,"head":{"yaw":0.1,"pitch":-0.05,"roll":0.1},"left_arm":{"forward":0.3,"side":0.25,"up":1.2,"palm":"up","fingers":"open"},"right_arm":{"forward":0.2,"side":0.2,"up":1.0,"palm":"inward","fingers":"relaxed"}}].`;
+      const cleanContext = String(context || '').replace(/\s+/g, ' ').trim().slice(0, 180);
+      const prompt = `Design a short expressive 2-3 keyframe robot gesture JSON array for "${clean}"${cleanContext ? `, fitted to this spoken sentence: "${cleanContext}"` : ''}. Match its emotion and meaning, use natural human timing, and keep the motion conversational. Return ONLY valid JSON array: [{"duration":0.3,"lean_forward":0.05,"twist":0.1,"head":{"yaw":0.1,"pitch":-0.05,"roll":0.1},"left_arm":{"forward":0.3,"side":0.25,"up":1.2,"palm":"up","fingers":"open"},"right_arm":{"forward":0.2,"side":0.2,"up":1.0,"palm":"inward","fingers":"relaxed"}}].`;
       APP.ai.chat({ ignoreInstructions: true, systemPrompt: 'You output compact JSON keyframe arrays for humanoid robot gestures.', messages: [{ role: 'user', content: prompt }], maxSteps: 1 })
         .then((res) => {
           const txt = String(res?.text || '').trim().replace(/^```(?:json)?/i, '').replace(/```$/i, '').trim();
@@ -935,7 +945,8 @@
       if (opts.preloaded?.tracks) { activateOverlayClip(opts.preloaded, q, opts, mask); return { status: 'layered_fbx', fbx: opts.preloaded.match.path, mask: mask.summary, mirror: robot.animLayer.overlay.mirror }; }
 
       const cleanKey = q.replace(/[^a-z0-9_ ]+/g, '').trim();
-      const memHits = C.fn.queryTrainingMemory?.(`${q} ${emo} gesture keyframes`, 4, 'Learned Gestures') || [];
+      const context = String(opts.context || '').trim();
+      const memHits = C.fn.queryTrainingMemory?.(`${q} ${emo} ${context} gesture keyframes`, 4, 'Learned Gestures') || [];
       for (const mh of memHits) {
         const jm = String(mh.text || '').match(/(\[\s*\{[\s\S]*\}\s*\])/);
         if (jm) { try { const parsed = JSON.parse(jm[1]); if (Array.isArray(parsed) && parsed.length) { robot.aiImprovCache.set(cleanKey, parsed); return Object.assign({ status: 'layered_memory', mask: mask.summary }, activateProceduralKeyframesLayer(cleanKey, parsed, opts, mask)); } } catch (_) {} }
@@ -946,7 +957,7 @@
       }
 
       if (fbxState.catalog.length && !opts.proceduralOnly) {
-        const ranked = searchAnimations(q, { emotion: emo, excludeLocomotion: !robot.walkTarget.active || !/walk|run|sneak|march|limp/.test(q), excludeInteraction: !/grab|pick/.test(q), preferEmotionGesture: true, minScore: 4.5 });
+        const ranked = searchAnimations(q, { emotion: emo, context, excludeLocomotion: !robot.walkTarget.active || !/walk|run|sneak|march|limp/.test(q), excludeInteraction: !/grab|pick/.test(q), preferEmotionGesture: true, minScore: 4.5 });
         const recentPaths = robot.animLayer.recentFbxPaths || [];
         const cachedMatch = ranked.find((r) => fbxState.clipCache.has(r.entry.path) && !recentPaths.slice(-2).includes(r.entry.path) && (performance.now() - (r.entry.lastUsedMs || 0) > 6500));
         if (cachedMatch) {
@@ -963,10 +974,10 @@
             }
           }).catch(() => {});
         } else if (!ranked.length && !/^(explain|talk|talking|speak|chat)$/.test(q)) {
-          improviseGestureWithAI(cleanKey, mask);
+          improviseGestureWithAI(cleanKey, mask, context);
         }
       } else if (!/^(explain|talk|talking|speak|chat)$/.test(q) && !opts.proceduralOnly) {
-        improviseGestureWithAI(cleanKey, mask);
+        improviseGestureWithAI(cleanKey, mask, context);
       }
 
       const procRes = synthesizeRichProceduralGesture(q, opts, mask);
