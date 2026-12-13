@@ -1,15 +1,14 @@
 # ======================================================================
 # instruction1.txt — Dimensional Smoky Portals & Viggle .vsplat Engine
 #   - Trigger-to-place 3D Portals with dancing volumetric smoky edges
-#   - Renders 360° photos (assets/360/*) OR .vsplat/.spz/.ply scenes
-#     (assets/splat/scenes/*) strictly inside the portal doorway
+#   - Renders 360° photos, GLB scenes, and splat scenes inside the portal doorway
 #   - Leaves Matrix / Construct / Studio / AR environments intact behind portal
 #   - Native GLSL1-safe VIGGCHAR .vsplat parser & Gaussian splat renderer
 # ======================================================================
 
 @ability: portal_and_vsplat_core
 @autorun
-@desc: Trigger-to-place smoky 3D portals (360° & .vsplat scenes, strictly clipped to portal) and Viggle .vsplat world scene & character/model spawner.
+@desc: Trigger-to-place portals with smoke edges and 360°, GLB, or splat interiors from assets/scenes and supported asset folders; includes Viggle model, scene, and animation controls.
 @match: portal | open portal | portal mode | portal trigger | close portals | vsplat | splat scene | splat world | splat model | بوابة | افتح بوابة
 @code:
 (async function () {
@@ -491,15 +490,17 @@
   }
 
   // ------------------------------------------------------------------
-  // 2. ASSET DISCOVERY: assets/360/, assets/splat/scenes/, assets/splat/models/
+  // 2. ASSET DISCOVERY: portal assets, splat models, and Viggle motion clips
   // ------------------------------------------------------------------
   const EXT_IMG = /\.(png|jpe?g|webp)$/i;
   const EXT_SPLAT = /\.(vsplat|spz|ply|sog|splat|ksplat)$/i;
+  const EXT_GLB = /\.(glb|gltf)$/i;
   const EXT_CLIP = /\.(glb|gltf)$/i;
 
   const catalog = {
     img360: [],
     splatScenes: [],
+    glbScenes: [],
     splatModels: [],
     clips: []
   };
@@ -636,20 +637,27 @@
   }
 
   async function scanAllAssets() {
-    const [imgs, scenes, models, clips] = await Promise.all([
+    const [imgs360, imgsScenes, imgsGlb360, splatScenes, splatAssets, glbScenes, glbAssets, models, clips] = await Promise.all([
       listFolderFiles('assets/360', EXT_IMG),
+      listFolderFiles('assets/scenes', EXT_IMG),
+      listFolderFiles('assets/glb/360', EXT_IMG),
       listFolderFiles('assets/splat/scenes', EXT_SPLAT),
+      listFolderFiles('assets/scenes', EXT_SPLAT),
+      listFolderFiles('assets/glb/scenes', EXT_GLB),
+      listFolderFiles('assets/scenes', EXT_GLB),
       listFolderFiles('assets/splat/models', EXT_SPLAT),
       listFolderFiles('assets/splat/motions', EXT_CLIP)
     ]);
 
     catalog.img360 = [];
     catalog.splatScenes = [];
+    catalog.glbScenes = [];
     catalog.splatModels = [];
     catalog.clips = [];
 
-    imgs.forEach((x) => addUniqueItem(catalog.img360, { ...x, type: '360' }));
-    scenes.forEach((x) => addUniqueItem(catalog.splatScenes, { ...x, type: 'splat_scene' }));
+    [...imgs360, ...imgsScenes, ...imgsGlb360].forEach((x) => addUniqueItem(catalog.img360, { ...x, type: '360' }));
+    [...splatScenes, ...splatAssets].forEach((x) => addUniqueItem(catalog.splatScenes, { ...x, type: 'splat_scene' }));
+    [...glbScenes, ...glbAssets].forEach((x) => addUniqueItem(catalog.glbScenes, { ...x, type: 'glb_scene' }));
     models.forEach((x) => addUniqueItem(catalog.splatModels, { ...x, type: 'splat_model' }));
     clips.forEach((x) => addUniqueItem(catalog.clips, { ...x, type: 'clip' }));
     if (S.selectedClipIdx >= catalog.clips.length) S.selectedClipIdx = 0;
@@ -657,6 +665,13 @@
     if (APP.importedImages) {
       for (const rec of APP.importedImages.values()) {
         addUniqueItem(catalog.img360, { name: rec.name, cleanName: rec.cleanName, url: rec.url, type: '360' });
+      }
+    }
+    if (APP.importedGLBs) {
+      for (const rec of APP.importedGLBs.values()) {
+        if (/(^|\/)(scenes?)(\/|$)/i.test(rec.relPath || '')) {
+          addUniqueItem(catalog.glbScenes, { name: rec.name, cleanName: rec.cleanName, url: rec.url, type: 'glb_scene' });
+        }
       }
     }
     localSplats.forEach((x) => addUniqueItem(catalog.splatModels, { ...x, type: 'splat_model' }));
@@ -673,7 +688,8 @@
   function getAllPortalOptions() {
     const out = [
       ...catalog.img360.map((x) => ({ ...x, label: `360° · ${x.name}` })),
-      ...catalog.splatScenes.map((x) => ({ ...x, type: 'splat_scene', label: `Splat · ${x.name}` }))
+      ...catalog.splatScenes.map((x) => ({ ...x, type: 'splat_scene', label: `Splat · ${x.name}` })),
+      ...catalog.glbScenes.map((x) => ({ ...x, type: 'glb_scene', label: `GLB · ${x.name}` }))
     ];
     for (const m of catalog.splatModels) {
       if (!out.some((o) => o.type === 'splat_scene' && o.cleanName === m.cleanName)) {
@@ -901,15 +917,18 @@
         '  vec2 d = (vUv - 0.5) * 2.0;',
         '  float r = length(d);',
         '  float ang = atan(d.y, d.x);',
-        '  float waveA = sin(ang * 5.0 + uTime * 2.9) * 0.032 + cos(ang * 8.0 - uTime * 3.7) * 0.022;',
+        '  float waveA = sin(ang * 5.0 + uTime * 2.9) * 0.052 + cos(ang * 8.0 - uTime * 3.7) * 0.034;',
         '  float sm = texture2D(uSmokeTex, vec2(ang * 0.318 + uTime * 0.09, r - uTime * 0.16)).r;',
-        '  float rimR = r + waveA + (sm - 0.5) * 0.11;',
+        '  float sm2 = texture2D(uSmokeTex, vec2(ang * 0.61 - uTime * 0.07, r * 1.8 + uTime * 0.13)).g;',
+        '  float edgeNoise = (sm - 0.5) * 0.16 + (sm2 - 0.5) * 0.08;',
+        '  float rimR = r + waveA + edgeNoise;',
         '  float maxR = max(0.001, uOpen);',
-        '  if (rimR > maxR) discard;',
+        '  if (rimR > maxR + 0.08) discard;',
         '  vec2 pUv = (vPortalClip.xy / max(0.0001, vPortalClip.w)) * 0.5 + 0.5;',
         '  vec3 sceneCol = texture2D(uPortalTex, clamp(pUv, 0.002, 0.998)).rgb;',
-        '  float edgeBand = smoothstep(maxR - 0.16, maxR - 0.015, rimR);',
-        '  float alphaMask = 1.0 - smoothstep(maxR - 0.075, maxR, rimR);',
+        '  float edgeBand = smoothstep(maxR - 0.18, maxR - 0.015, rimR);',
+        '  float alphaMask = 1.0 - smoothstep(maxR - 0.045, maxR + 0.08, rimR);',
+        '  alphaMask *= 0.86 + 0.14 * smoothstep(0.2, 0.85, sm2);',
         '  vec3 rimGlow = mix(uColRimA, uColRimB, 0.5 + 0.5 * sin(ang * 3.0 - uTime * 2.4 + sm * 4.0));',
         '  vec3 outCol = mix(sceneCol, rimGlow * (1.25 + sm * 0.8), edgeBand * 0.82);',
         '  gl_FragColor = vec4(outCol, alphaMask);',
@@ -924,7 +943,7 @@
     return new THREE.ShaderMaterial({
       uniforms: { uMap: { value: tex } },
       vertexShader: 'varying vec2 vUv; void main(){ vUv = uv; vec4 p = projectionMatrix * modelViewMatrix * vec4(position, 1.0); gl_Position = vec4(p.xy, p.w * 0.99999, p.w); }',
-      fragmentShader: 'uniform sampler2D uMap; varying vec2 vUv; void main(){ gl_FragColor = vec4(texture2D(uMap, vUv).rgb, 1.0); #include <colorspace_fragment> }',
+      fragmentShader: 'uniform sampler2D uMap; varying vec2 vUv; void main(){ gl_FragColor = vec4(texture2D(uMap, vUv).rgb, 1.0);\n#include <colorspace_fragment>\n}',
       side: THREE.DoubleSide, depthWrite: false, depthTest: true
     });
   }
@@ -932,7 +951,7 @@
   function makeDomeMat() {
     return new THREE.ShaderMaterial({
       vertexShader: 'varying vec3 vObj; void main(){ vObj = position; vec4 p = projectionMatrix * modelViewMatrix * vec4(position, 1.0); gl_Position = vec4(p.xy, p.w * 0.99999, p.w); }',
-      fragmentShader: 'varying vec3 vObj; void main(){ float h = normalize(vObj).y; vec3 col = mix(vec3(0.02, 0.17, 0.21), vec3(0.004, 0.012, 0.05), smoothstep(0.0, 0.85, h)); col = mix(col, vec3(0.0, 0.04, 0.06), smoothstep(0.0, -0.35, h)); gl_FragColor = vec4(col, 1.0); #include <colorspace_fragment> }',
+      fragmentShader: 'varying vec3 vObj; void main(){ float h = normalize(vObj).y; vec3 col = mix(vec3(0.02, 0.17, 0.21), vec3(0.004, 0.012, 0.05), smoothstep(0.0, 0.85, h)); col = mix(col, vec3(0.0, 0.04, 0.06), smoothstep(0.0, -0.35, h)); gl_FragColor = vec4(col, 1.0);\n#include <colorspace_fragment>\n}',
       side: THREE.DoubleSide, depthWrite: false, depthTest: true
     });
   }
@@ -945,10 +964,33 @@
     if (q) {
       const m = pickMatchingItem(allOpts, q);
       if (m) return m;
-      const p360 = await probeDirectFile('assets/360', q, ['jpg', 'jpeg', 'png', 'webp']);
-      if (p360) return { ...p360, type: '360', label: `360° · ${p360.name}` };
-      const pSplat = await probeDirectFile('assets/splat/scenes', q, ['vsplat', 'spz', 'ply', 'sog']);
-      if (pSplat) return { ...pSplat, type: 'splat_scene', label: `Splat · ${pSplat.name}` };
+      const assetPath = q.replace(/^\/+/, '').split('/');
+      if (assetPath[0] === 'assets' && assetPath.length > 1 && assetPath.every((part) => part && part !== '.' && part !== '..')) {
+        const ext = assetPath[assetPath.length - 1].split('.').pop().toLowerCase();
+        const type = EXT_IMG.test('.' + ext) ? '360' : EXT_GLB.test('.' + ext) ? 'glb_scene' : EXT_SPLAT.test('.' + ext) ? 'splat_scene' : '';
+        if (type) {
+          const url = './' + assetPath.map((part) => encodeURIComponent(part)).join('/');
+          return { name: assetPath[assetPath.length - 1], cleanName: q.toLowerCase(), url, type, label: `${type === '360' ? '360°' : type === 'glb_scene' ? 'GLB' : 'Splat'} · ${assetPath[assetPath.length - 1]}` };
+        }
+      }
+      if (/^(https?:|blob:|data:|\.\/)/i.test(q)) {
+        const ext = q.split(/[?#]/)[0].split('.').pop().toLowerCase();
+        const type = EXT_IMG.test('.' + ext) ? '360' : EXT_GLB.test('.' + ext) ? 'glb_scene' : EXT_SPLAT.test('.' + ext) ? 'splat_scene' : '';
+        if (type) return { name: q.split('/').pop(), cleanName: q, url: q, type, label: `${type === '360' ? '360°' : type === 'glb_scene' ? 'GLB' : 'Splat'} · ${q.split('/').pop()}` };
+      }
+      const candidates = [
+        ['assets/scenes', ['glb', 'gltf'], 'glb_scene'],
+        ['assets/glb/scenes', ['glb', 'gltf'], 'glb_scene'],
+        ['assets/scenes', ['vsplat', 'spz', 'ply', 'sog', 'splat', 'ksplat'], 'splat_scene'],
+        ['assets/splat/scenes', ['vsplat', 'spz', 'ply', 'sog', 'splat', 'ksplat'], 'splat_scene'],
+        ['assets/scenes', ['jpg', 'jpeg', 'png', 'webp'], '360'],
+        ['assets/glb/360', ['jpg', 'jpeg', 'png', 'webp'], '360'],
+        ['assets/360', ['jpg', 'jpeg', 'png', 'webp'], '360']
+      ];
+      for (const [folder, exts, type] of candidates) {
+        const found = await probeDirectFile(folder, q, exts);
+        if (found) return { ...found, type, label: `${type === '360' ? '360°' : type === 'glb_scene' ? 'GLB' : 'Splat'} · ${found.name}` };
+      }
     }
 
     if (allOpts.length) {
@@ -1099,9 +1141,24 @@
           addFallback();
           sceneLabel = 'Ether Void';
         }
+      } else if (item && item.type === 'glb_scene') {
+        if (!APP.gltfLoader) throw new Error('GLTFLoader unavailable; cannot open GLB portal scene.');
+        const gltf = await new Promise((resolve, reject) => APP.gltfLoader.load(item.url, resolve, undefined, reject));
+        const root = gltf.scene || gltf.scenes?.[0];
+        if (!root) throw new Error(`GLB "${item.name}" contains no scene.`);
+        root.updateMatrixWorld(true);
+        const bounds = new THREE.Box3().setFromObject(root);
+        if (bounds.isEmpty() || !Number.isFinite(bounds.min.y)) throw new Error(`GLB "${item.name}" has no usable geometry bounds.`);
+        const center = new THREE.Vector3();
+        bounds.getCenter(center);
+        root.position.x -= center.x;
+        root.position.y += -RY - bounds.min.y;
+        root.position.z -= center.z;
+        content.add(root);
+        markSkipRealism(root);
       } else {
         addFallback();
-        toast('No files found in assets/360 or assets/splat/scenes — opened Ether Portal', 2800);
+        toast('No portal scene assets found in assets/scenes/, assets/360/, assets/glb/scenes/, or assets/splat/scenes/.', 3200);
       }
 
       // Portal Window Disc (ONLY covers the oval doorway — never touches outer environment!)
@@ -1241,12 +1298,13 @@
                 p.content.scale.set(1, 1, 1);
                 p.group.add(p.content);
                 p.winMesh.visible = false;
-                if (p.splatObj?.setClip) p.splatObj.setClip(0, p.clipPlane);
+                  if (p.splatObj?.setClip) p.splatObj.setClip(0, p.clipPlane);
                 toast('🌍 Entered portal world', 1800);
               } else {
                 p.group.remove(p.content);
                 p.portalScene.add(p.content);
                 p.winMesh.visible = true;
+                  if (p.splatObj?.setClip) p.splatObj.setClip(1, p.clipPlane);
                 toast('↩️ Returned from portal', 1800);
               }
             }
@@ -1800,7 +1858,7 @@
     const pOpts = getAllPortalOptions();
     elPortalSel.innerHTML = pOpts.length
       ? pOpts.map((o, i) => `<option value="${i}" ${i === S.selectedPortalIdx ? 'selected' : ''}>${o.label}</option>`).join('')
-      : '<option>(Empty: assets/360 or splat/scenes)</option>';
+      : '<option>(Empty: assets/scenes, assets/360, glb/scenes, or splat/scenes)</option>';
 
     elSceneSel.innerHTML = catalog.splatScenes.length
       ? catalog.splatScenes.map((o, i) => `<option value="${i}" ${i === S.selectedSceneIdx ? 'selected' : ''}>${o.name}</option>`).join('')
@@ -1857,12 +1915,12 @@
     APP.bot.registerTool(
       {
         name: 'portal_control',
-        description: 'Open or close a smoky 3D portal containing a 360 image or .vsplat scene, or toggle click-trigger portal mode.',
+        description: 'Open or close a smoky walk-through portal containing a 360 image, GLB/GLTF scene, or Gaussian-splat scene from supported asset folders; or toggle click-trigger portal mode.',
         parameters: {
           type: 'object',
           properties: {
             action: { type: 'string', description: 'open | trigger_on | trigger_off | close_all' },
-            scene: { type: 'string', description: 'Optional name of 360 image or splat scene' }
+            scene: { type: 'string', description: 'Optional scene name or asset path for a 360 image, GLB/GLTF, or Gaussian-splat scene' }
           },
           required: ['action']
         }
@@ -1982,7 +2040,7 @@
 
 @ability: portal_open_now
 @pin: Open Portal
-@desc: Open a smoky 3D portal in front of you (to a 360 image or vsplat scene)
+@desc: Open a smoky walk-through portal in front of you (to a 360 image, GLB/GLTF scene, or Gaussian-splat scene)
 @match: open portal | show portal | portal to | افتح بوابة
 @code:
 (async function () {
