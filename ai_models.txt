@@ -749,23 +749,217 @@
     return { ok: true, id: ent.id, name: ent.name, message: `Activated ${name}.` };
   }
 
+  function getFXSpawnPoint() {
+    const THREE = APP.THREE, head = APP.headPos?.isVector3 ? APP.headPos : new THREE.Vector3(0, 1.5, 0);
+    const forward = APP.headFwd?.isVector3 ? APP.headFwd.clone() : APP.camera?.getWorldDirection(new THREE.Vector3()) || new THREE.Vector3(0, 0, -1);
+    forward.y = 0;
+    if (forward.lengthSq() < 1e-5) forward.set(0, 0, -1);
+    forward.normalize();
+    return { position: head.clone().addScaledVector(forward, 1.6), floorY: Math.max(0, head.y - 1.55), forward };
+  }
+
+  function createClothSimulation(opts = {}) {
+    const THREE = APP.THREE, width = THREE.MathUtils.clamp(Number(opts.size) || 1.4, 0.5, 3.0);
+    const height = THREE.MathUtils.clamp(Number(opts.height) || 1.8, 0.5, 3.0), cols = 16, rows = 20;
+    const group = new THREE.Group(); group.name = 'Cloth Simulation';
+    const { position, floorY, forward } = getFXSpawnPoint();
+    group.position.set(position.x, floorY, position.z);
+    group.rotation.y = Math.atan2(-forward.x, -forward.z);
+    const geo = new THREE.PlaneGeometry(width, height, cols - 1, rows - 1);
+    const posAttr = geo.getAttribute('position'), count = posAttr.count;
+    const px = new Float32Array(count), py = new Float32Array(count), pz = new Float32Array(count);
+    const ox = new Float32Array(count), oy = new Float32Array(count), oz = new Float32Array(count);
+    const pinned = new Uint8Array(count), constraints = [];
+    for (let r = 0; r < rows; r++) for (let c = 0; c < cols; c++) {
+      const i = r * cols + c;
+      px[i] = (c / (cols - 1) - 0.5) * width; py[i] = height - r / (rows - 1) * height;
+      pz[i] = (r / (rows - 1)) * 0.025 * Math.sin(c * 0.7);
+      ox[i] = px[i]; oy[i] = py[i]; oz[i] = pz[i];
+      if (r === 0) pinned[i] = 1;
+    }
+    const addConstraint = (a, b) => constraints.push({ a, b, rest: Math.hypot(px[b] - px[a], py[b] - py[a], pz[b] - pz[a]) });
+    for (let r = 0; r < rows; r++) for (let c = 0; c < cols; c++) {
+      const i = r * cols + c;
+      if (c + 1 < cols) addConstraint(i, i + 1);
+      if (r + 1 < rows) addConstraint(i, i + cols);
+      if (c + 1 < cols && r + 1 < rows) addConstraint(i, i + cols + 1);
+      if (c > 0 && r + 1 < rows) addConstraint(i, i + cols - 1);
+      if (c + 2 < cols) addConstraint(i, i + 2);
+      if (r + 2 < rows) addConstraint(i, i + cols * 2);
+    }
+    const material = new THREE.MeshStandardMaterial({ color: 0x9b6b4d, roughness: 0.92, side: THREE.DoubleSide });
+    const cloth = new THREE.Mesh(geo, material); cloth.castShadow = true; cloth.receiveShadow = true; group.add(cloth);
+    const support = new THREE.Mesh(new THREE.BoxGeometry(width + 0.12, 0.045, 0.05), new THREE.MeshStandardMaterial({ color: 0x4b5563, roughness: 0.72, metalness: 0.16 }));
+    support.position.y = height + 0.04; group.add(support);
+    let accumulator = 0, elapsed = 0;
+    const fixed = 1 / 60;
+    const update = (dt) => {
+      elapsed += dt;
+      accumulator = Math.min(accumulator + dt, fixed * 3);
+      while (accumulator >= fixed) {
+        for (let i = 0; i < count; i++) if (!pinned[i]) {
+          const vx = (px[i] - ox[i]) * 0.992, vy = (py[i] - oy[i]) * 0.992, vz = (pz[i] - oz[i]) * 0.992;
+          ox[i] = px[i]; oy[i] = py[i]; oz[i] = pz[i];
+          px[i] += vx + Math.sin(elapsed * 1.4 + py[i] * 2.1) * 0.18 * fixed * fixed;
+          py[i] += vy - 9.81 * fixed * fixed;
+          pz[i] += vz + Math.cos(elapsed * 1.1 + px[i] * 1.7) * 0.22 * fixed * fixed;
+          if (py[i] < 0.035) { py[i] = 0.035; oy[i] = py[i] + vy * 0.18; }
+        }
+        for (let pass = 0; pass < 6; pass++) {
+          for (const link of constraints) {
+            const { a, b, rest } = link, dx = px[b] - px[a], dy = py[b] - py[a], dz = pz[b] - pz[a];
+            const d = Math.max(1e-6, Math.hypot(dx, dy, dz)), correction = (d - rest) / d * 0.5;
+            const cx = dx * correction, cy = dy * correction, cz = dz * correction;
+            if (!pinned[a]) { px[a] += cx; py[a] += cy; pz[a] += cz; }
+            if (!pinned[b]) { px[b] -= cx; py[b] -= cy; pz[b] -= cz; }
+          }
+          for (let c = 0; c < cols; c++) { const i = c; px[i] = (c / (cols - 1) - 0.5) * width; py[i] = height; pz[i] = 0; }
+        }
+        accumulator -= fixed;
+      }
+      const vertices = posAttr.array;
+      for (let i = 0; i < count; i++) { vertices[i * 3] = px[i]; vertices[i * 3 + 1] = py[i]; vertices[i * 3 + 2] = pz[i]; }
+      posAttr.needsUpdate = true; geo.computeVertexNormals();
+    };
+    return registerWorldFXGroup('Cloth Simulation', group, update);
+  }
+
+  function createWaterSimulation(opts = {}) {
+    const THREE = APP.THREE, size = THREE.MathUtils.clamp(Number(opts.size) || 2.4, 0.6, 8);
+    const segments = 28, side = segments + 1, count = side * side, cell = size / segments;
+    const group = new THREE.Group(); group.name = 'Water Surface Simulation';
+    const { position, floorY } = getFXSpawnPoint();
+    group.position.set(position.x, floorY + 0.14, position.z);
+    const basinMaterial = new THREE.MeshStandardMaterial({ color: 0x334155, roughness: 0.58, metalness: 0.12 });
+    const basinBottom = new THREE.Mesh(new THREE.BoxGeometry(size + 0.12, 0.12, size + 0.12), basinMaterial);
+    basinBottom.position.y = -0.13; group.add(basinBottom);
+    for (const [x, z, w, d] of [[-size / 2, 0, 0.08, size + 0.12], [size / 2, 0, 0.08, size + 0.12], [0, -size / 2, size, 0.08], [0, size / 2, size, 0.08]]) {
+      const wall = new THREE.Mesh(new THREE.BoxGeometry(w, 0.18, d), basinMaterial); wall.position.set(x, 0.02, z); group.add(wall);
+    }
+    const geo = new THREE.PlaneGeometry(size, size, segments, segments);
+    geo.rotateX(-Math.PI / 2);
+    const posAttr = geo.getAttribute('position'), heights = new Float32Array(count), velocity = new Float32Array(count);
+    for (let r = 0; r < side; r++) for (let c = 0; c < side; c++) {
+      const i = r * side + c, dx = (c / segments - 0.5) * size, dz = (r / segments - 0.5) * size;
+      heights[i] = 0.018 * Math.exp(-(dx * dx + dz * dz) * 7);
+    }
+    const material = new THREE.MeshPhysicalMaterial({ color: 0x1689a7, roughness: 0.2, metalness: 0.02, transparent: true, opacity: 0.84, clearcoat: 0.65, side: THREE.DoubleSide });
+    const water = new THREE.Mesh(geo, material); water.position.y = 0.04; water.receiveShadow = true; group.add(water);
+    let accumulator = 0, elapsed = 0, nextRipple = 0;
+    const fixed = 1 / 120, waveSpeed = 0.85, damping = 1.5;
+    const update = (dt) => {
+      elapsed += dt;
+      if (elapsed >= nextRipple) {
+        const c0 = Math.round(segments * (0.5 + 0.14 * Math.sin(elapsed * 0.37)));
+        const r0 = Math.round(segments * (0.5 + 0.14 * Math.cos(elapsed * 0.31)));
+        for (let r = Math.max(1, r0 - 3); r <= Math.min(segments - 1, r0 + 3); r++) {
+          for (let c = Math.max(1, c0 - 3); c <= Math.min(segments - 1, c0 + 3); c++) {
+            const d2 = (r - r0) ** 2 + (c - c0) ** 2;
+            velocity[r * side + c] += 0.18 * Math.exp(-d2 * 0.28);
+          }
+        }
+        nextRipple = elapsed + 2.4;
+      }
+      accumulator = Math.min(accumulator + dt, fixed * 6);
+      while (accumulator >= fixed) {
+        for (let r = 1; r < segments; r++) for (let c = 1; c < segments; c++) {
+          const i = r * side + c, lap = (heights[i - 1] + heights[i + 1] + heights[i - side] + heights[i + side] - 4 * heights[i]) / (cell * cell);
+          velocity[i] += (waveSpeed * waveSpeed * lap - damping * velocity[i]) * fixed;
+        }
+        for (let r = 1; r < segments; r++) for (let c = 1; c < segments; c++) {
+          const i = r * side + c; heights[i] = THREE.MathUtils.clamp(heights[i] + velocity[i] * fixed, -0.12, 0.12);
+        }
+        accumulator -= fixed;
+      }
+      for (let i = 0; i < count; i++) posAttr.array[i * 3 + 1] = heights[i];
+      posAttr.needsUpdate = true; geo.computeVertexNormals();
+    };
+    return registerWorldFXGroup('Water Surface Simulation', group, update);
+  }
+
+  function createGranularSimulation(opts = {}) {
+    const THREE = APP.THREE, size = THREE.MathUtils.clamp(Number(opts.size) || 1.2, 0.5, 3);
+    const particleCount = Math.round(THREE.MathUtils.clamp(Number(opts.particle_count) || 144, 24, 200));
+    const group = new THREE.Group(); group.name = 'Granular Simulation';
+    const { position, floorY } = getFXSpawnPoint(); group.position.set(position.x, floorY, position.z);
+    const halfX = size * 0.5, halfZ = size * 0.34, radius = THREE.MathUtils.clamp(size * 0.028, 0.022, 0.05), diameter = radius * 2;
+    const wallMat = new THREE.MeshStandardMaterial({ color: 0x475569, roughness: 0.66, metalness: 0.22 });
+    const floor = new THREE.Mesh(new THREE.BoxGeometry(size, 0.08, size * 0.68), wallMat); floor.position.y = -0.04; group.add(floor);
+    for (const [x, z, w, d] of [[-halfX, 0, 0.06, size * 0.68], [halfX, 0, 0.06, size * 0.68], [0, -halfZ, size, 0.06], [0, halfZ, size, 0.06]]) {
+      const wall = new THREE.Mesh(new THREE.BoxGeometry(w, 0.7, d), wallMat); wall.position.set(x, 0.31, z); group.add(wall);
+    }
+    const grainMat = new THREE.MeshStandardMaterial({ color: 0xb18a54, roughness: 0.96, metalness: 0 });
+    const grains = new THREE.InstancedMesh(new THREE.IcosahedronGeometry(radius, 1), grainMat, particleCount);
+    grains.instanceMatrix.setUsage(THREE.DynamicDrawUsage); group.add(grains);
+    const px = new Float32Array(particleCount), py = new Float32Array(particleCount), pz = new Float32Array(particleCount);
+    const vx = new Float32Array(particleCount), vy = new Float32Array(particleCount), vz = new Float32Array(particleCount);
+    const cols = Math.max(3, Math.floor((size - diameter) / (diameter * 1.12)));
+    const rows = Math.max(3, Math.floor((size * 0.68 - diameter) / (diameter * 1.12)));
+    const perLayer = cols * rows;
+    for (let i = 0; i < particleCount; i++) {
+      const layer = Math.floor(i / perLayer), slot = i % perLayer, c = slot % cols, r = Math.floor(slot / cols);
+      px[i] = (c - (cols - 1) / 2) * diameter * 1.12 + Math.sin(i * 2.17) * diameter * 0.12;
+      pz[i] = (r - (rows - 1) / 2) * diameter * 1.12 + Math.cos(i * 1.73) * diameter * 0.12;
+      py[i] = 0.35 + layer * diameter * 1.1;
+      vx[i] = Math.sin(i * 1.31) * 0.12; vz[i] = Math.cos(i * 1.91) * 0.12;
+    }
+    const dummy = new THREE.Object3D(); let accumulator = 0;
+    const fixed = 1 / 60;
+    const update = (dt) => {
+      accumulator = Math.min(accumulator + dt, fixed * 3);
+      while (accumulator >= fixed) {
+        for (let i = 0; i < particleCount; i++) {
+          vy[i] -= 9.81 * fixed; px[i] += vx[i] * fixed; py[i] += vy[i] * fixed; pz[i] += vz[i] * fixed;
+          if (py[i] < radius) { py[i] = radius; vy[i] = Math.max(0, -vy[i] * 0.12); vx[i] *= 0.88; vz[i] *= 0.88; }
+          if (px[i] < -halfX + radius || px[i] > halfX - radius) { px[i] = THREE.MathUtils.clamp(px[i], -halfX + radius, halfX - radius); vx[i] *= -0.12; }
+          if (pz[i] < -halfZ + radius || pz[i] > halfZ - radius) { pz[i] = THREE.MathUtils.clamp(pz[i], -halfZ + radius, halfZ - radius); vz[i] *= -0.12; }
+        }
+        for (let pass = 0; pass < 2; pass++) for (let i = 0; i < particleCount; i++) for (let j = i + 1; j < particleCount; j++) {
+          let dx = px[j] - px[i], dy = py[j] - py[i], dz = pz[j] - pz[i], d2 = dx * dx + dy * dy + dz * dz;
+          if (d2 >= diameter * diameter || d2 < 1e-10) continue;
+          const d = Math.sqrt(d2), nx = dx / d, ny = dy / d, nz = dz / d, overlap = (diameter - d) * 0.5;
+          px[i] -= nx * overlap; py[i] -= ny * overlap; pz[i] -= nz * overlap;
+          px[j] += nx * overlap; py[j] += ny * overlap; pz[j] += nz * overlap;
+          const rel = (vx[j] - vx[i]) * nx + (vy[j] - vy[i]) * ny + (vz[j] - vz[i]) * nz;
+          if (rel < 0) { const impulse = -rel * 0.54; vx[i] -= nx * impulse; vy[i] -= ny * impulse; vz[i] -= nz * impulse; vx[j] += nx * impulse; vy[j] += ny * impulse; vz[j] += nz * impulse; }
+        }
+        for (let i = 0; i < particleCount; i++) {
+          if (py[i] < radius) { py[i] = radius; vy[i] = Math.max(0, vy[i]); }
+          if (py[i] > 0.66 - radius) { py[i] = 0.66 - radius; vy[i] = Math.min(0, vy[i]); }
+          px[i] = THREE.MathUtils.clamp(px[i], -halfX + radius, halfX - radius);
+          pz[i] = THREE.MathUtils.clamp(pz[i], -halfZ + radius, halfZ - radius);
+        }
+        accumulator -= fixed;
+      }
+      for (let i = 0; i < particleCount; i++) { dummy.position.set(px[i], py[i], pz[i]); dummy.updateMatrix(); grains.setMatrixAt(i, dummy.matrix); }
+      grains.instanceMatrix.needsUpdate = true;
+    };
+    return registerWorldFXGroup('Granular Simulation', group, update);
+  }
+
   APP.fx = {
     clear(name) { removeExistingWorldFX(name || ''); return { ok: true, message: 'Cleared world effects.' }; },
-    water(opts = {}) {
-      const THREE = APP.THREE; if (!THREE || !APP.scene) return { ok: false, error: 'Scene not ready.' };
-      removeExistingWorldFX('Water Simulation');
-      const size = Number(opts.size || 10), yLevel = Number(opts.y || 0.035), group = new THREE.Group(); group.name = 'Water Simulation';
-      const uniforms = { uTime: { value: 0 }, uDeepCol: { value: new THREE.Color(0x042b44) }, uShallowCol: { value: new THREE.Color(0x0ea5e9) } };
-      const mat = new THREE.ShaderMaterial({
-        uniforms, transparent: true, side: THREE.DoubleSide,
-        vertexShader: 'uniform float uTime; varying vec3 vWorldPos; varying vec3 vNormalW; void main(){ vec3 p=position; p.z+=sin(p.x*2.2+uTime*2.1)*cos(p.y*1.9+uTime*1.7)*0.04; vec4 wp=modelMatrix*vec4(p,1.0); vWorldPos=wp.xyz; vNormalW=normalize(mat3(modelMatrix)*vec3(0.0,0.0,1.0)); gl_Position=projectionMatrix*viewMatrix*wp; }',
-        fragmentShader: 'uniform vec3 uDeepCol; uniform vec3 uShallowCol; varying vec3 vWorldPos; varying vec3 vNormalW; void main(){ vec3 V=normalize(cameraPosition-vWorldPos); float fres=pow(1.0-max(0.0,dot(V,normalize(vNormalW))),3.0); gl_FragColor=vec4(mix(uDeepCol,uShallowCol,0.35+fres*0.65),0.82); }'
-      });
-      const m = new THREE.Mesh(new THREE.PlaneGeometry(size, size, 64, 64), mat); m.rotation.x = -Math.PI / 2; m.position.y = yLevel; group.add(m);
-      const hp = APP.headPos || new THREE.Vector3(0, 1.5, 0); group.position.set(hp.x, 0, hp.z);
-      return registerWorldFXGroup('Water Simulation', group, (dt, elapsed) => { uniforms.uTime.value = elapsed; });
-    }
+    simulate(kind, opts = {}) {
+      if (!APP.THREE || !APP.scene) return { ok: false, error: 'Scene not ready.' };
+      const type = String(kind || '').toLowerCase().replace(/[\s_-]+/g, '');
+      if (type === 'cloth' || type === 'fabric') { removeExistingWorldFX('Cloth Simulation'); return createClothSimulation(opts); }
+      if (type === 'water' || type === 'fluid') { removeExistingWorldFX('Water Surface Simulation'); return createWaterSimulation(opts); }
+      if (type === 'granular' || type === 'sand' || type === 'grains') { removeExistingWorldFX('Granular Simulation'); return createGranularSimulation(opts); }
+      return { ok: false, error: `Unsupported simulation "${kind}". Use cloth, water, or granular.` };
+    },
+    water(opts = {}) { return this.simulate('water', opts); }
   };
+
+  const PHYSICS_SIMULATION_TOOL = {
+    name: 'run_physics_simulation',
+    description: 'Immediately create a bounded, real-time cloth, water-surface, or granular-particle simulation. Do not refuse because it is complex; choose the matching built-in simulation and report its approximation honestly.',
+    parameters: { type: 'object', properties: { material: { type: 'string', enum: ['cloth', 'water', 'granular'] }, size: { type: 'number' }, height: { type: 'number' }, particle_count: { type: 'integer' } }, required: ['material'] }
+  };
+
+  function executePhysicsSimulation(args = {}) {
+    if (!APP.fx?.simulate) return { ok: false, error: 'Built-in physics simulations are unavailable.' };
+    return APP.fx.simulate(args.material, args);
+  }
 
   const WORLD_FX_TOOL_PURE = {
     name: 'run_world_fx',
@@ -811,7 +1005,8 @@
     '- Read and follow modeling.txt for real-world metres, class-appropriate scale, in-front placement, realistic PBR material choices, simulation limits, and tool selection.',
     '- Match detail to the object: recognizable silhouette and correct proportions first; use a coherent multi-part assembly where needed, not arbitrary 8–25-part overbuilding.',
     '- Generated geometry uses metres, is centered in X/Z, rests at Y=0, and spawns in front of the user. Preserve semantic scale (a horse stays horse-sized; a light bulb stays hand-sized).',
-    '- Use create_procedural_object for a new object or self-contained simulation; modify_entity for voice edits to an existing model; run_world_fx for room-scale effects; set_environment for a 360 photo/video or GLB/splat scene.',
+    '- When asked for cloth, water/fluid, sand, gravel, or grain physics, call run_physics_simulation immediately with material=cloth|water|granular. Never answer that it is too complicated; the app has bounded real-time built-in solvers. Describe these as practical approximations, not full CFD/FEM.',
+    '- Use create_procedural_object for a new object; modify_entity for voice edits to an existing model; run_world_fx for custom room-scale effects; set_environment for a 360 photo/video or GLB/splat scene.',
     '- Keep PBR materials and procedural textures physically plausible, animations dt-based, simulations bounded, and claims honest about visual approximations.'
   ].join('\n');
 
@@ -820,9 +1015,12 @@
     if (!is3DSession) return opts;
     const nextTools = opts.tools.map((t) => (t && t.name === 'run_world_fx' ? WORLD_FX_TOOL_PURE : t));
     if (!nextTools.some((t) => t.name === 'run_world_fx')) nextTools.push(WORLD_FX_TOOL_PURE);
+    if (!nextTools.some((t) => t.name === 'run_physics_simulation')) nextTools.push(PHYSICS_SIMULATION_TOOL);
     const origOnToolCall = opts.onToolCall;
     const wrappedOnToolCall = async (name, args) => {
-      const out = name === 'run_world_fx' ? executeWorldFX(args || {}) : (typeof origOnToolCall === 'function' ? await origOnToolCall(name, args) : { ok: false, error: 'No tool handler.' });
+      const out = name === 'run_world_fx' ? executeWorldFX(args || {}) :
+        name === 'run_physics_simulation' ? executePhysicsSimulation(args || {}) :
+        (typeof origOnToolCall === 'function' ? await origOnToolCall(name, args) : { ok: false, error: 'No tool handler.' });
       if (out && out.ok === false && out.error) {
         learnLesson({ type: 'error_fix', taskType: '3d_build', rule: `Tool "${name}" failed: ${out.error.slice(0, 120)}`, source: 'tool_error' });
       }

@@ -941,11 +941,13 @@
       { name: 'spawn_fbx', description: 'Spawn an .fbx character/prop into the room.', parameters: { type: 'object', properties: { filename: { type: 'string' }, x: { type: 'number' }, y: { type: 'number' }, z: { type: 'number' } }, required: ['filename'] } },
       { name: 'learn_skill', description: 'Save current pose as a named skill.', parameters: { type: 'object', properties: { name: { type: 'string' }, description: { type: 'string' }, duration: { type: 'number' } }, required: ['name', 'description'] } },
       { name: 'play_clip', description: 'Replay a saved skill by name.', parameters: { type: 'object', properties: { name: { type: 'string' }, speed: { type: 'number' } }, required: ['name'] } },
+      { name: 'run_physics_simulation', description: 'Immediately run the built-in real-time cloth, water-surface, or granular-particle solver. Do not refuse as too complicated; these bounded simulations are implemented in the app.', parameters: { type: 'object', properties: { material: { type: 'string', enum: ['cloth', 'water', 'granular'] }, size: { type: 'number' }, height: { type: 'number' }, particle_count: { type: 'integer' } }, required: ['material'] } },
       { name: 'create_procedural_object', description: 'Build a 3D model or simulation in Three.js js_code using real-world metre dimensions. Models spawn in front of the user; provide target_height_m when the desired height is explicit.', parameters: { type: 'object', properties: { name: { type: 'string' }, js_code: { type: 'string' }, holdable: { type: 'boolean' }, gravity: { type: 'boolean' }, is_static: { type: 'boolean' }, target_height_m: { type: 'number' } }, required: ['name', 'js_code'] } },
       { name: 'modify_entity', description: 'Edit a named existing scene model in place via js_code; preserve its identity, position, and scale unless asked otherwise. Use for real-time voice edits instead of spawning a duplicate.', parameters: { type: 'object', properties: { entity_id: { type: 'string' }, action: { type: 'string' }, js_code: { type: 'string' } }, required: ['entity_id', 'js_code'] } },
       { name: 'run_world_fx', description: 'Execute room-scale custom Three.js js_code.', parameters: { type: 'object', properties: { name: { type: 'string' }, js_code: { type: 'string' } }, required: ['name', 'js_code'] } },
       { name: 'generate_or_show_picture', description: 'Generate or edit a picture via free Qwen AI as a 3D frame.', parameters: { type: 'object', properties: { mode: { type: 'string' }, prompt: { type: 'string' } }, required: ['mode', 'prompt'] } },
       { name: 'open_portal', description: 'Open a walk-through portal using a 360 image, GLB scene, or Gaussian-splat scene from assets/scenes/ or supported asset folders. Set world to the scene name/path.', parameters: { type: 'object', properties: { world: { type: 'string' }, style: { type: 'string' } } } },
+      { name: 'set_portal_scene', description: 'Change the interior of the latest open portal to a selected 360 image, GLB/GLTF, or Gaussian-splat scene. Use scene name/path from the asset folders.', parameters: { type: 'object', properties: { scene: { type: 'string' } }, required: ['scene'] } },
       { name: 'set_environment', description: 'Change the active VR environment (default, matrix_black, construct_gray, 360:<photo/video name or URL>, glb:<scene>, splat:<scene>). Resolve names from repository/imported assets and report load errors.', parameters: { type: 'object', properties: { environment: { type: 'string' } }, required: ['environment'] } },
       { name: 'run_instruction', description: 'Run any built-in instruction ability.', parameters: { type: 'object', properties: { command: { type: 'string' } }, required: ['command'] } },
       { name: 'spawn_repo_asset', description: 'Spawn a repository/imported GLB model, image, video, or splat model by name. GLBs appear in front of the user at a class-appropriate scale; set target_height_m when the desired height is explicit.', parameters: { type: 'object', properties: { name: { type: 'string' }, target_height_m: { type: 'number' } }, required: ['name'] } },
@@ -1232,9 +1234,15 @@
           return res;
         } finally { stopMagicGenerationPose(); }
       }
+      if (name === 'run_physics_simulation') {
+        startMagicGenerationPose();
+        try { return APP.fx?.simulate ? APP.fx.simulate(a.material, a) : { ok: false, error: 'Built-in physics simulations unavailable.' }; }
+        finally { stopMagicGenerationPose(); }
+      }
       if (name === 'modify_entity') { startMagicGenerationPose(); try { return modifyExistingEntity(a.entity_id, a.action || 'attach', a.js_code, a.summary || a.action); } finally { stopMagicGenerationPose(); } }
       if (name === 'run_world_fx') { startMagicGenerationPose(); try { return APP.ai?.executeWorldFX ? APP.ai.executeWorldFX(a, pureAI) : { ok: false, error: 'World FX unavailable.' }; } finally { stopMagicGenerationPose(); } }
       if (name === 'open_portal') return typeof APP.openPortal === 'function' ? await APP.openPortal(a.world || '', a.style) : (await APP.runInstructionMatch?.('portal ' + (a.world || '')) || { ok: false });
+      if (name === 'set_portal_scene') return APP._inst1?.setPortalScene ? await APP._inst1.setPortalScene(undefined, a.scene || '') : { ok: false, error: 'Portal scene selector unavailable.' };
       if (name === 'set_environment') return APP.visual?.setEnvironment ? { ok: true, environment: APP.visual.setEnvironment(a.environment || 'default') } : { ok: false };
       if (name === 'run_instruction') return pureAI ? { ok: false, error: '100% AI mode active.' } : (await APP.runInstructionMatch?.(a.command || '') || { ok: false, error: 'No matching instruction.' });
       if (name === 'spawn_repo_asset') { const sp = APP.spawnAsset || APP.spawnAssetByName; return sp ? await sp(a.name || '', { targetHeight: a.target_height_m }) : { ok: false }; }
@@ -1537,7 +1545,15 @@
     }
 
     function looksLikePhysicalTask(low) {
-      return /\b(walk|run|jog|sprint|sneak|tiptoe|limp|march|swagger|jump|hop|leap|go|move|step|come|turn|pivot|spin|pick|grab|take|get|fetch|lift|put|place|stack|set|drop|release|give|hand|pass|toss|throw|kick|push|hit|slap|punch|poke|touch|pet|point|show|sit|stand|crouch|squat|kneel|lie|lay|follow|shake|handshake|lean|mount|climb|hang|dance|wave|bow|swap|switch|rotate|spar|fight|box|wear|hat|create|make|build|spawn|open|set_posture|argu|confus|refus|excit|disappoint|annoy|relief|shy|proud|skeptic|hologram|cyberpunk|gold|chrome|wireframe|ghost|matrix|lava|امش|امشي|اركض|اقفز|نط|تسلل|تقدم|تعال|استدر|امسك|خذ|ضع|حط|اعطني|اترك|ارم|اركل|ادفع|اضرب|المس|أشر|اجلس|قف|انهض|انحن|استلق|اتبعني|صافحني|ارقص|لوح|اصنع|ابني|هولوجرام)\b/i.test(low);
+      return /\b(walk|run|jog|sprint|sneak|tiptoe|limp|march|swagger|jump|hop|leap|go|move|step|come|turn|pivot|spin|pick|grab|take|get|fetch|lift|put|place|stack|set|drop|release|give|hand|pass|toss|throw|kick|push|hit|slap|punch|poke|touch|pet|point|show|sit|stand|crouch|squat|kneel|lie|lay|follow|shake|handshake|lean|mount|climb|hang|dance|wave|bow|swap|switch|rotate|spar|fight|box|wear|hat|create|make|build|spawn|open|set_posture|argu|confus|refus|excit|disappoint|annoy|relief|shy|proud|skeptic|hologram|cyberpunk|gold|chrome|wireframe|ghost|matrix|lava|physics|simulate|simulation|cloth|fabric|fluid|granular|grain|grains|sand|gravel|collision|soft.?body|امش|امشي|اركض|اقفز|نط|تسلل|تقدم|تعال|استدر|امسك|خذ|ضع|حط|اعطني|اترك|ارم|اركل|ادفع|اضرب|المس|أشر|اجلس|قف|انهض|انحن|استلق|اتبعني|صافحني|ارقص|لوح|اصنع|ابني|هولوجرام)\b/i.test(low);
+    }
+
+    function requestedSimulationKind(text) {
+      const low = String(text || '').toLowerCase();
+      if (/\b(cloth|fabric|drape|curtain)\b|قماش/.test(low)) return 'cloth';
+      if (/\b(water|fluid|liquid)\b|ماء|مياه/.test(low)) return 'water';
+      if (/\b(granular|grain|grains|sand|gravel)\b|رمل|حصى|حبيبات/.test(low)) return 'granular';
+      return '';
     }
 
     async function handleCommand(userText, opts = {}) {
@@ -1552,6 +1568,29 @@
       C.fn.claimPriority?.(4, 'user_command', clean.slice(0, 40));
       const myEpoch = ++turnRequestEpoch;
       const pureAI = opts.ignoreInstructions !== undefined ? !!opts.ignoreInstructions : (APP.instWeight <= 0);
+
+      const simulationKind = requestedSimulationKind(clean);
+      if (simulationKind && /^(stop|clear|remove|turn off|disable)\b/i.test(low)) {
+        if (!APP.fx?.clear) return { ok: false, error: 'Simulation controls are unavailable.' };
+        const names = { cloth: 'Cloth Simulation', water: 'Water Surface Simulation', granular: 'Granular Simulation' };
+        APP.fx.clear(names[simulationKind]);
+        const text = `Stopped the ${simulationKind} simulation.`;
+        APP.ui?.toast?.(text, 3000);
+        return { ok: true, text };
+      }
+      if (simulationKind && /\b(make|create|build|generate|spawn|start|run|simulate|simulation|physics|want)\b|اصنع|ابني|شغّل/.test(low) && APP.fx?.simulate) {
+        const sizeMatch = low.match(/\b(\d+(?:\.\d+)?)\s*(?:m|meters?|metres?)\b/);
+        const simulation = APP.fx.simulate(simulationKind, sizeMatch ? { size: Number(sizeMatch[1]) } : {});
+        if (!simulation.ok) { APP.ui?.toast?.(simulation.error || 'Simulation failed.', 4500); return simulation; }
+        const descriptions = {
+          cloth: 'real-time cloth constraint simulation (bounded approximation)',
+          water: 'real-time water-surface wave simulation (not full volumetric fluid)',
+          granular: 'real-time granular particle collision simulation'
+        };
+        const text = `Started ${descriptions[simulationKind]}.`;
+        APP.ui?.toast?.(text, 3500);
+        return { ...simulation, text };
+      }
 
       if (/^(remember that|always |never |from now on|note that|don't |do not |please always|when i )/i.test(clean) && clean.length >= 16 && clean.length <= 220) {
         developTrainingMemory(clean, /don't|never|not /i.test(clean) ? 'Corrections' : 'User Preferences');
@@ -1621,10 +1660,14 @@
         });
         if (myEpoch !== turnRequestEpoch) return { ok: false, superseded: true };
 
-        if (res.ok && (!res.toolTrace || res.toolTrace.length === 0) && looksLikePhysicalTask(low) && !/\b(cannot|can't|impossible|missing|not found|لا أستطيع)\b/i.test(res.text || '')) {
+        const simulationBuild = /\b(physics|simulate|simulation|cloth|fabric|water|fluid|granular|grain|sand|gravel|soft.?body|collision)\b/i.test(low);
+        if (res.ok && (!res.toolTrace || res.toolTrace.length === 0) && looksLikePhysicalTask(low) &&
+          (simulationBuild || !/\b(cannot|can't|impossible|missing|not found|لا أستطيع)\b/i.test(res.text || ''))) {
           const retryMsgs = [
             ...chatHistory,
-            { role: 'user', content: `[SYSTEM: You replied only with text and called ZERO tools for a physical/expressive request ("${clean}"). Immediately invoke perform_sequence, set_sparring, set_emotion, express_gesture, set_robot_appearance, or the exact physical tool(s) right now.]` }
+            { role: 'user', content: simulationBuild
+              ? `[SYSTEM: You replied only with text and called ZERO tools for a physics/modeling request ("${clean}"). Do not defer as complicated. Call run_physics_simulation for cloth, water, or granular; for another simulation, immediately execute bounded Three.js solver code through create_procedural_object or run_world_fx. Include real per-frame integration, collisions/constraints where relevant, and cleanup.]`
+              : `[SYSTEM: You replied only with text and called ZERO tools for a physical/expressive request ("${clean}"). Immediately invoke perform_sequence, set_sparring, set_emotion, express_gesture, set_robot_appearance, or the exact physical tool(s) right now.]` }
           ];
           const retryRes = await APP.ai.chat({
             ignoreInstructions: pureAI, instWeight: opts.instWeight,
